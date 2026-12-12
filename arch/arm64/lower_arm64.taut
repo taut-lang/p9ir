@@ -40,6 +40,16 @@ impl Arm64Lower {
         if core.is_arm64_sp(name) {
             return Ok(self.fb.load_slot_i64(self.sp_slot))
         }
+        if name == "NZCV" {
+            let n = self.fb.shl_i64_imm(self.fb.load_slot_i64(self.flag_n), 31)
+            let z = self.fb.shl_i64_imm(self.fb.load_slot_i64(self.flag_z), 30)
+            let c = self.fb.shl_i64_imm(self.fb.load_slot_i64(self.flag_c), 29)
+            let v = self.fb.shl_i64_imm(self.fb.load_slot_i64(self.flag_v), 28)
+            return Ok(self.fb.or_i64(self.fb.or_i64(n, z), self.fb.or_i64(c, v)))
+        }
+        if name == "FPSR" || name == "FPCR" {
+            return Ok(self.fb.const_i64(0))
+        }
         let idx = core.arm64_gpr_index(name)
         if idx == 31 {
             return Ok(self.fb.const_i64(0))
@@ -53,6 +63,17 @@ impl Arm64Lower {
     fn write_gpr(inout self, name Text, val Int) Result[Bool, core.P9Error] {
         if core.is_arm64_sp(name) {
             self.fb.store_slot_i64(self.sp_slot, val)
+            return Ok(true)
+        }
+        if name == "NZCV" {
+            let c1 = self.fb.const_i64(1)
+            self.fb.store_slot_i64(self.flag_n, self.fb.and_i64(self.fb.lshr_i64_imm(val, 31), c1))
+            self.fb.store_slot_i64(self.flag_z, self.fb.and_i64(self.fb.lshr_i64_imm(val, 30), c1))
+            self.fb.store_slot_i64(self.flag_c, self.fb.and_i64(self.fb.lshr_i64_imm(val, 29), c1))
+            self.fb.store_slot_i64(self.flag_v, self.fb.and_i64(self.fb.lshr_i64_imm(val, 28), c1))
+            return Ok(true)
+        }
+        if name == "FPSR" || name == "FPCR" {
             return Ok(true)
         }
         let idx = core.arm64_gpr_index(name)
@@ -966,6 +987,19 @@ impl Arm64Lower {
                 // Tail-jump to another Go/Plan 9 function or Darwin libc symbol!
                 return self.lower_arm64_tailjump(target, mb, line, mn)
             }
+            if target.kind == core.OperandKind.Reg || target.kind == core.OperandKind.Mem {
+                let fn_addr = if target.kind == core.OperandKind.Reg {
+                    self.read_gpr(target.reg)?
+                } else {
+                    self.eval_mem_addr(target, false, false, line, mn)?
+                }
+                let a0 = self.fb.load_slot_i64(self.gpr_slots[0])
+                let a1 = self.fb.load_slot_i64(self.gpr_slots[1])
+                let r = self.fb.emit_call_indirect(core.KirTy.I64, fn_addr, [a0, a1])
+                self.fb.store_slot_i64(self.gpr_slots[0], r)
+                self.emit_epilogue_ret()
+                return Ok(true)
+            }
             let dst_bb = self.resolve_branch_bb(target, idx, line, mn)?
             self.fb.emit_jmp(dst_bb)
             return Ok(true)
@@ -1097,8 +1131,11 @@ impl Arm64Lower {
             return Ok(true)
         }
 
-        // ---- 8 & 9. Scalar Floating Point & Core ARM64 NEON (`lower_arm64_vec.taut`) ----
+        // ---- 8 & 9. Scalar Floating Point, NEON & Extended Crypto (`lower_arm64_vec.taut`, `lower_arm64_crypto.taut`) ----
         if self.lower_arm64_fp_neon(ins)? {
+            return Ok(true)
+        }
+        if self.lower_arm64_ext(ins, mb)? {
             return Ok(true)
         }
 
@@ -1110,113 +1147,6 @@ impl Arm64Lower {
                 mn,
                 f"ARM64 {spec.family.name()} instruction `{mn}` is not lowered by p9ir (fallback to *_generic.go)",
         ))
-    }
-
-    fn lower_arm64_tailjump(
-        inout self,
-        target core.Operand,
-        inout mb core.KirModuleBuilder,
-        line Int,
-        mn Text
-    ) Result[Bool, core.P9Error] {
-        // Check Darwin `libc_*` tailcall
-        if self.ctx.darwin_libc && target.reg.starts_with("libc_") {
-            match core.resolve_darwin_libc_sym(target.reg) {
-                Some(dsig) => {
-                    mb.add_extern(core.KirExternDecl {
-                            name = dsig.c_sym,
-                            param_tys = dsig.param_tys,
-                            ret_tys = dsig.ret_tys,
-                            cc = "c",
-                            is_variadic = dsig.is_variadic,
-                    })
-                    var cargs List[Int] = []
-                    var ai = 0
-                    while ai < len(dsig.param_tys) {
-                        let raw = self.fb.load_slot_i64(self.gpr_slots[ai])
-                        cargs.push(self.fb.coerce_i64_to_ty(raw, dsig.param_tys[ai]))
-                        ai += 1
-                    }
-                    let r = self.fb.emit_call(
-                        if len(dsig.ret_tys) > 0 { dsig.ret_tys[0] } else { core.KirTy.Void },
-                        dsig.c_sym,
-                        cargs
-                    )
-                    if r >= 0 {
-                        let as_i64 = self.fb.coerce_ty_to_i64(r, dsig.ret_tys[0])
-                        self.fb.store_slot_i64(self.gpr_slots[0], as_i64)
-                    }
-                    self.emit_epilogue_ret()
-                    return Ok(true)
-                }
-                None => {}
-            }
-        }
-
-        // Tail-jump to another Go/Plan 9 function (e.g. `B ·IndexByteString<ABIInternal>(SB)` or `B cmpbody<>(SB)`)
-        let callee_sym = core.sanitize_kir_sym(target.reg, target.is_local, self.ctx.pkg_prefix)
-        match self.ctx.known_sigs.get(callee_sym) {
-            Some(csig) => {
-                var cargs List[Int] = []
-                if csig.abi == core.GoAbi.Abi0 && self.sig.abi == core.GoAbi.Abi0
-                    && len(csig.params) == len(self.sig.params) {
-                    var pi = 0
-                    while pi < len(csig.params) {
-                        let ps = csig.params[pi]
-                        let p = self.fb.ptr_add_imm(self.fp_frame_ptr, ps.offset)
-                        let raw = self.fb.load_mem_ptr(p, ps.size, false)
-                        cargs.push(self.fb.coerce_i64_to_ty(raw, ps.ty))
-                        pi += 1
-                    }
-                } else {
-                    var pi = 0
-                    while pi < len(csig.params) {
-                        let ridx = if csig.params[pi].reg_idx >= 0 { csig.params[pi].reg_idx } else { pi }
-                        let raw = self.fb.load_slot_i64(self.gpr_slots[ridx])
-                        cargs.push(self.fb.coerce_i64_to_ty(raw, csig.params[pi].ty))
-                        pi += 1
-                    }
-                }
-                if core.abi_slot_tys_match(csig.rets, self.sig.rets) {
-                    self.fb.emit_tailcall(callee_sym, cargs)
-                } else {
-                    let rty = if len(csig.rets) > 0 { csig.rets[0] } else { core.AbiSlot { name = "", offset = 0, ty = core.KirTy.Void, size = 0, is_ret = true, reg_idx = 0 } }
-                    let r = self.fb.emit_call(rty.ty, callee_sym, cargs)
-                    if r >= 0 {
-                        let v64 = self.fb.coerce_ty_to_i64(r, rty.ty)
-                        self.fb.store_slot_i64(self.gpr_slots[0], v64)
-                        if self.sig.abi == core.GoAbi.Abi0 && len(self.sig.rets) > 0 {
-                            let rp = self.fb.ptr_add_imm(self.fp_frame_ptr, self.sig.rets[0].offset)
-                            self.fb.store_mem_ptr(rp, v64, self.sig.rets[0].size)
-                        }
-                    }
-                    self.emit_epilogue_ret()
-                }
-                Ok(true)
-            }
-            None => {
-                // Unknown external function target: declare extern matching our signature & tailcall!
-                var ptys List[core.KirTy] = []
-                var rtys List[core.KirTy] = []
-                var cargs List[Int] = []
-                var pi = 0
-                while pi < len(self.sig.params) {
-                    ptys.push(self.sig.params[pi].ty)
-                    let ridx = if self.sig.params[pi].reg_idx >= 0 { self.sig.params[pi].reg_idx } else { pi }
-                    let raw = self.fb.load_slot_i64(self.gpr_slots[ridx])
-                    cargs.push(self.fb.coerce_i64_to_ty(raw, self.sig.params[pi].ty))
-                    pi += 1
-                }
-                var ri = 0
-                while ri < len(self.sig.rets) {
-                    rtys.push(self.sig.rets[ri].ty)
-                    ri += 1
-                }
-                mb.add_extern(core.KirExternDecl { name = callee_sym, param_tys = ptys, ret_tys = rtys, cc = "c", is_variadic = false })
-                self.fb.emit_tailcall(callee_sym, cargs)
-                Ok(true)
-            }
-        }
     }
 
     fn get_fallthrough_bb(self, cur_idx Int) Int {
@@ -1304,10 +1234,8 @@ pub fn lower_arm64_func(
     let flag_v = fb.alloc_slot(8, 8)
     let excl = core.ExclusiveTracker.init(fb)
 
-    var fp_frame_ptr = -1
-    if sig.abi == core.GoAbi.Abi0 {
-        fp_frame_ptr = fb.alloc_slot(sig.fp_frame_bytes(), 8)
-    }
+    let fp_sz = if sig.abi == core.GoAbi.Abi0 { sig.fp_frame_bytes() } else { 64 }
+    let fp_frame_ptr = fb.alloc_slot(fp_sz, 8)
 
     // Initialize SP, TLS, flags = 0, and incoming parameters!
     let sp_top_ptr = fb.ptr_add_imm(raw_sp_buf, local_sz - 16)

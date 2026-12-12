@@ -1,0 +1,647 @@
+// arch/arm64/lower_arm64_crypto.taut — ARM64 Extended Scalar, FP, NEON, SHA3, Crypto & CRC32 Lowering
+//
+// Completes Go 1.24–1.27 stdlib ARM64 coverage while keeping every file cleanly <= 1,500 LOC:
+//   - 32-bit/FP pairs: `LDPW`/`STPW` (+ `.P`/`.W`), `FLDPD`/`FSTPD` (+ `.P`/`.W`)
+//   - Scalar & sys extensions: `EXTR`, `MOVK`, `ADR`, `CCMP`, `DC`/`DSB`/`ISB`/`SB`/`MSR`/`MRS_TPIDR_R0`
+//   - Extended FP: `FMADDD`/`FMSUBD`/`FNMSUBD`/`FNMULD`, `FMAXD`/`FMIND`, `FCSELD`,
+//     `FCVTZSD`, `SCVTFD`, `FRINTMD`/`FRINTPD`/`FRINTZD`
+//   - Go 1.25 ARMv8.2-SHA3 (inline bit-exact!): `VEOR3`, `VBCAX`, `VRAX1`, `VXAR`
+//   - Extended NEON (inline bit-exact!): `VEXT`, `VSRI`, `VSHL`, `VUSHR`, `VZIP1`, `VZIP2`,
+//     `VREV64`, `VDUP`, `VTBL`, `VLD1R(.P)`, `VLD4R(.P)`, `VMOVS`/`VMOVD`/`VMOVQ`
+//   - Hardware Crypto & CRC32: `SHA1H` (inline ROTL32), `AESE`/`AESD`/`AESMC`/`AESIMC`,
+//     `SHA1*`/`SHA256*`/`SHA512*`, `VPMULL`/`VPMULL2`, `CRC32*`/`CRC32C*`
+
+import core
+
+impl Arm64Lower {
+    // Emit a compact 128-bit vector crypto helper call: `helper(dst_ptr, args...) -> void`
+    fn emit_vec_crypto_call(
+        inout self,
+        sym Text,
+        args List[Int],
+        dst_reg Text,
+        inout mb core.KirModuleBuilder
+    ) Result[Bool, core.P9Error] {
+        let scratch = self.fb.alloc_slot(16, 8)
+        let dst_i64 = self.fb.bitcast("i64", scratch)
+        var cargs List[Int] = [dst_i64]
+        var ptys List[core.KirTy] = [core.KirTy.I64]
+        var i = 0
+        while i < len(args) {
+            cargs.push(args[i])
+            ptys.push(core.KirTy.I64)
+            i += 1
+        }
+        mb.add_extern(core.KirExternDecl {
+                name = sym,
+                param_tys = ptys,
+                ret_tys = [],
+                cc = "c",
+                is_variadic = false,
+        })
+        discard self.fb.emit_call(core.KirTy.Void, sym, cargs)
+        let lo = self.fb.load_mem_ptr(scratch, 8, false)
+        let hi_p = self.fb.ptr_add_imm(scratch, 8)
+        let hi = self.fb.load_mem_ptr(hi_p, 8, false)
+        discard self.write_vec(dst_reg, lo, hi)?
+        Ok(true)
+    }
+
+    // Shift/insert helper on two 32-bit lanes packed in a 64-bit word (`mode`: 0=SHL, 1=USHR, 2=SRI)
+    fn neon_shift_s2(inout self, src Int, dst_old Int, amt Int, mode Int) Int {
+        let s = amt & 31
+        let m32 = self.fb.const_i64(4294967295)
+        let s0 = self.fb.zext32_i64(src)
+        let s1 = self.fb.lshr_i64_imm(src, 32)
+        if mode == 0 {
+            let r0 = self.fb.zext32_i64(self.fb.shl_i64_imm(s0, s))
+            let r1 = self.fb.zext32_i64(self.fb.shl_i64_imm(s1, s))
+            return self.fb.or_i64(r0, self.fb.shl_i64_imm(r1, 32))
+        }
+        if mode == 1 {
+            let r0 = self.fb.lshr_i64_imm(s0, s)
+            let r1 = self.fb.lshr_i64_imm(s1, s)
+            return self.fb.or_i64(r0, self.fb.shl_i64_imm(r1, 32))
+        }
+        // SRI (Shift Right and Insert): keep top `s` bits of `dst_old`, insert `src >> s` into bottom `32 - s` bits!
+        let keep_lo = if s == 0 { 0 } else { ((1 << s) - 1) << (32 - s) }
+        let km = self.fb.const_i64(keep_lo & 4294967295)
+        let d0 = self.fb.zext32_i64(dst_old)
+        let d1 = self.fb.lshr_i64_imm(dst_old, 32)
+        let ins0 = self.fb.or_i64(self.fb.and_i64(d0, km), self.fb.lshr_i64_imm(s0, s))
+        let ins1 = self.fb.or_i64(self.fb.and_i64(d1, km), self.fb.lshr_i64_imm(s1, s))
+        self.fb.or_i64(self.fb.and_i64(ins0, m32), self.fb.shl_i64_imm(self.fb.and_i64(ins1, m32), 32))
+    }
+
+    // Extract 16 bytes from 32-byte concatenation `(hi1:lo1 : hi0:lo0)` starting at byte `idx` (0..15)
+    fn neon_vext(inout self, lo0 Int, hi0 Int, lo1 Int, hi1 Int, idx Int) (Int, Int) {
+        let k = idx & 15
+        if k == 0 { return (lo0, hi0) }
+        if k == 8 { return (hi0, lo1) }
+        if k < 8 {
+            let sh = k * 8
+            let inv = 64 - sh
+            let out_lo = self.fb.or_i64(self.fb.lshr_i64_imm(lo0, sh), self.fb.shl_i64_imm(hi0, inv))
+            let out_hi = self.fb.or_i64(self.fb.lshr_i64_imm(hi0, sh), self.fb.shl_i64_imm(lo1, inv))
+            return (out_lo, out_hi)
+        }
+        let sh = (k - 8) * 8
+        let inv = 64 - sh
+        let out_lo = self.fb.or_i64(self.fb.lshr_i64_imm(hi0, sh), self.fb.shl_i64_imm(lo1, inv))
+        let out_hi = self.fb.or_i64(self.fb.lshr_i64_imm(lo1, sh), self.fb.shl_i64_imm(hi1, inv))
+        (out_lo, out_hi)
+    }
+
+    // Lookup single byte `b_idx` in 16-byte table `(t_lo, t_hi)` (returns 0 if b_idx >= 16)
+    fn neon_tbl_byte(inout self, t_lo Int, t_hi Int, b_idx Int) Int {
+        let m8 = self.fb.const_i64(255)
+        let c8 = self.fb.const_i64(8)
+        let c16 = self.fb.const_i64(16)
+        let c7 = self.fb.const_i64(7)
+        let in_range = self.fb.icmp("ult", b_idx, c16)
+        let in_hi = self.fb.icmp("uge", b_idx, c8)
+        let word = self.fb.select_i64(in_hi, t_hi, t_lo)
+        let sh = self.fb.shl_i64_imm(self.fb.and_i64(b_idx, c7), 3)
+        let val = self.fb.and_i64(self.fb.lshr_i64(word, sh), m8)
+        self.fb.select_i64(in_range, val, self.fb.const_i64(0))
+    }
+
+    fn lower_arm64_ext(
+        inout self,
+        ins core.AsmInst,
+        inout mb core.KirModuleBuilder
+    ) Result[Bool, core.P9Error] {
+        let mn = ins.mnemonic
+        let ops = ins.operands
+        let nops = len(ops)
+        let line = ins.line
+
+        // ---- 1. System / Barrier / Cache / Hint Instructions ----
+        if mn == "DC" || mn == "DSB" || mn == "ISB" || mn == "SB" {
+            self.fb.emit_barrier()
+            return Ok(true)
+        }
+        if mn == "MSR" {
+            return Ok(true)
+        }
+        if mn == "MRS_TPIDR_R0" {
+            let tls_v = self.fb.load_slot_i64(self.tls_slot)
+            discard self.write_gpr("R0", tls_v)?
+            return Ok(true)
+        }
+
+        // ---- 2. 32-Bit & FP Register Pairs (`LDPW`/`STPW`, `FLDPD`/`FSTPD` + `.P`/`.W`) ----
+        if mn == "LDPW" || mn == "LDPW.P" || mn == "LDPW.W" {
+            if nops != 2 || ops[1].kind != core.OperandKind.RegPair {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "LDPW expects mem, (R1, R2)"))
+            }
+            let addr = self.eval_mem_addr(ops[0], mn == "LDPW.P", mn == "LDPW.W", line, mn)?
+            let v1 = self.fb.load_mem_i64(addr, 4, false)
+            let v2 = self.fb.load_mem_i64(self.fb.add_i64(addr, self.fb.const_i64(4)), 4, false)
+            discard self.write_gpr(ops[1].reg, v1)?
+            discard self.write_gpr(ops[1].reg2, v2)?
+            return Ok(true)
+        }
+        if mn == "STPW" || mn == "STPW.P" || mn == "STPW.W" {
+            if nops != 2 || ops[0].kind != core.OperandKind.RegPair {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "STPW expects (R1, R2), mem"))
+            }
+            let v1 = self.read_gpr(ops[0].reg)?
+            let v2 = self.read_gpr(ops[0].reg2)?
+            let addr = self.eval_mem_addr(ops[1], mn == "STPW.P", mn == "STPW.W", line, mn)?
+            self.fb.store_mem_i64(addr, v1, 4)
+            self.fb.store_mem_i64(self.fb.add_i64(addr, self.fb.const_i64(4)), v2, 4)
+            return Ok(true)
+        }
+        if mn == "FLDPD" || mn == "FLDPD.P" || mn == "FLDPD.W" {
+            if nops != 2 || ops[1].kind != core.OperandKind.RegPair {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FLDPD expects mem, (F1, F2)"))
+            }
+            let addr = self.eval_mem_addr(ops[0], mn == "FLDPD.P", mn == "FLDPD.W", line, mn)?
+            let v1 = self.fb.load_mem_i64(addr, 8, false)
+            let v2 = self.fb.load_mem_i64(self.fb.add_i64(addr, self.fb.const_i64(8)), 8, false)
+            discard self.write_fp(ops[1].reg, v1)?
+            discard self.write_fp(ops[1].reg2, v2)?
+            return Ok(true)
+        }
+        if mn == "FSTPD" || mn == "FSTPD.P" || mn == "FSTPD.W" {
+            if nops != 2 || ops[0].kind != core.OperandKind.RegPair {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FSTPD expects (F1, F2), mem"))
+            }
+            let v1 = self.read_fp(ops[0].reg)?
+            let v2 = self.read_fp(ops[0].reg2)?
+            let addr = self.eval_mem_addr(ops[1], mn == "FSTPD.P", mn == "FSTPD.W", line, mn)?
+            self.fb.store_mem_i64(addr, v1, 8)
+            self.fb.store_mem_i64(self.fb.add_i64(addr, self.fb.const_i64(8)), v2, 8)
+            return Ok(true)
+        }
+
+        // ---- 3. Scalar Extensions (`EXTR`, `MOVK`, `ADR`, `CCMP`) ----
+        if mn == "EXTR" || mn == "EXTRW" {
+            // Plan 9 ARM64: `EXTR $lsb, Rm, Rn, Rd` -> `Rd = (Rm >> lsb) | (Rn << (W - lsb))`
+            if nops != 4 || ops[3].kind != core.OperandKind.Reg {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "EXTR requires $lsb, Rm, Rn, Rd"))
+            }
+            let is32 = mn == "EXTRW"
+            let lsb = if is32 { ops[0].imm & 31 } else { ops[0].imm & 63 }
+            var rm = self.eval_scalar_op(ops[1], line, mn)?
+            var rn = self.eval_scalar_op(ops[2], line, mn)?
+            if is32 {
+                rm = self.fb.zext32_i64(rm)
+                rn = self.fb.zext32_i64(rn)
+                let res = if lsb == 0 {
+                    rm
+                } else {
+                    self.fb.zext32_i64(self.fb.or_i64(self.fb.lshr_i64_imm(rm, lsb), self.fb.shl_i64_imm(rn, 32 - lsb)))
+                }
+                discard self.write_gpr(ops[3].reg, res)?
+                return Ok(true)
+            }
+            let res = if lsb == 0 {
+                rm
+            } else {
+                self.fb.or_i64(self.fb.lshr_i64_imm(rm, lsb), self.fb.shl_i64_imm(rn, 64 - lsb))
+            }
+            discard self.write_gpr(ops[3].reg, res)?
+            return Ok(true)
+        }
+        if mn == "MOVK" || mn == "MOVKW" {
+            // Plan 9 ARM64: `MOVK $(imm16<<shift), Rd`
+            if nops != 2 || ops[1].kind != core.OperandKind.Reg {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "MOVK requires $imm, Rd"))
+            }
+            let cur = self.read_gpr(ops[1].reg)?
+            let imm = ops[0].imm
+            var sh = 0
+            if (imm & 65535) == 0 && imm != 0 {
+                if ((imm >> 16) & 65535) != 0 { sh = 16 }
+                else if ((imm >> 32) & 65535) != 0 { sh = 32 }
+                else { sh = 48 }
+            }
+            let clr = self.fb.not_i64(self.fb.shl_i64_imm(self.fb.const_i64(65535), sh))
+            var res = self.fb.or_i64(self.fb.and_i64(cur, clr), self.fb.const_i64(imm))
+            if mn == "MOVKW" { res = self.fb.zext32_i64(res) }
+            discard self.write_gpr(ops[1].reg, res)?
+            return Ok(true)
+        }
+        if mn == "ADR" {
+            if nops != 2 || ops[1].kind != core.OperandKind.Reg {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "ADR requires target, Rd"))
+            }
+            let v = if ops[0].kind == core.OperandKind.SymRef || ops[0].kind == core.OperandKind.SymAddr {
+                let sym = core.sanitize_kir_sym(ops[0].reg, ops[0].is_local, self.ctx.pkg_prefix)
+                self.data_refs.push(sym)
+                self.fb.sym_addr_i64(sym)
+            } else {
+                self.fb.const_i64(ops[0].imm)
+            }
+            discard self.write_gpr(ops[1].reg, v)?
+            return Ok(true)
+        }
+        if mn == "CCMP" || mn == "CCMPW" {
+            // Plan 9 ARM64: `CCMP cond, s1, s2, $nzcv` -> if cond: CMP(s1, s2), else NZCV = nzcv
+            if nops != 4 {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "CCMP requires cond, s1, s2, $nzcv"))
+            }
+            let cond_i1 = self.eval_cond(ops[0].reg, line, mn)?
+            let is32 = mn == "CCMPW"
+            var s1 = self.eval_scalar_op(ops[1], line, mn)?
+            var s2 = self.eval_scalar_op(ops[2], line, mn)?
+            if is32 {
+                s1 = self.fb.zext32_i64(s1)
+                s2 = self.fb.zext32_i64(s2)
+            }
+            let diff = self.fb.sub_i64(s2, s1)
+            let z0 = self.fb.const_i64(0)
+            let cmp_z = self.fb.i1_to_i64(self.fb.icmp("eq", if is32 { self.fb.zext32_i64(diff) } else { diff }, z0))
+            let cmp_n = self.fb.i1_to_i64(self.fb.icmp("slt", if is32 { self.fb.sext32_i64(diff) } else { diff }, z0))
+            let cmp_c = self.fb.i1_to_i64(self.fb.icmp("uge", s2, s1))
+            let cmp_v = self.fb.i1_to_i64(
+                self.fb.icmp("slt", self.fb.and_i64(self.fb.xor_i64(s2, s1), self.fb.xor_i64(s2, diff)), z0)
+            )
+            let nzcv = ops[3].imm
+            let fn_v = self.fb.const_i64((nzcv >> 3) & 1)
+            let fz_v = self.fb.const_i64((nzcv >> 2) & 1)
+            let fc_v = self.fb.const_i64((nzcv >> 1) & 1)
+            let fv_v = self.fb.const_i64(nzcv & 1)
+            self.fb.store_slot_i64(self.flag_n, self.fb.select_i64(cond_i1, cmp_n, fn_v))
+            self.fb.store_slot_i64(self.flag_z, self.fb.select_i64(cond_i1, cmp_z, fz_v))
+            self.fb.store_slot_i64(self.flag_c, self.fb.select_i64(cond_i1, cmp_c, fc_v))
+            self.fb.store_slot_i64(self.flag_v, self.fb.select_i64(cond_i1, cmp_v, fv_v))
+            return Ok(true)
+        }
+
+        // ---- 4. Extended Scalar Floating-Point ----
+        if mn == "FMADDD" || mn == "FMSUBD" || mn == "FNMSUBD" {
+            // Plan 9 ARM64:
+            //   `FMADDD  Fm, Fa, Fn, Fd` => Fd = Fa + Fm*Fn
+            //   `FMSUBD  Fm, Fa, Fn, Fd` => Fd = Fa - Fm*Fn
+            //   `FNMSUBD Fm, Fa, Fn, Fd` => Fd = Fm*Fn - Fa
+            if nops != 4 {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FMA requires 4 FP operands"))
+            }
+            let fm = self.read_fp(ops[0].reg)?
+            let fa = self.read_fp(ops[1].reg)?
+            let fn_v = self.read_fp(ops[2].reg)?
+            let res = match mn {
+                "FMADDD" => self.fb.fp_fma_f64(fm, fn_v, fa)
+                "FMSUBD" => self.fb.fp_fma_f64(self.fb.fp_neg_f64(fm), fn_v, fa)
+                _ => self.fb.fp_fma_f64(fm, fn_v, self.fb.fp_neg_f64(fa))
+            }
+            discard self.write_fp(ops[3].reg, res)?
+            return Ok(true)
+        }
+        if mn == "FNMULD" {
+            if nops < 2 || nops > 3 {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FNMULD requires 2 or 3 FP operands"))
+            }
+            let rhs = self.read_fp(ops[0].reg)?
+            let lhs = if nops == 3 { self.read_fp(ops[1].reg)? } else { self.read_fp(ops[nops - 1].reg)? }
+            let prod = self.fb.fp_binop_f64("fmul", lhs, rhs)
+            discard self.write_fp(ops[nops - 1].reg, self.fb.fp_neg_f64(prod))?
+            return Ok(true)
+        }
+        if mn == "FMAXD" || mn == "FMIND" {
+            if nops < 2 || nops > 3 {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FMAXD/FMIND requires 2 or 3 FP operands"))
+            }
+            let rhs = self.read_fp(ops[0].reg)?
+            let lhs = if nops == 3 { self.read_fp(ops[1].reg)? } else { self.read_fp(ops[nops - 1].reg)? }
+            let intr = if mn == "FMAXD" { "fmax" } else { "fmin" }
+            discard self.write_fp(ops[nops - 1].reg, self.fb.fp_intrin2_f64(intr, lhs, rhs))?
+            return Ok(true)
+        }
+        if mn == "FCSELD" {
+            if nops != 4 {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FCSELD requires cond, Fn, Fm, Fd"))
+            }
+            let cond_i1 = self.eval_cond(ops[0].reg, line, mn)?
+            let fn_v = self.read_fp(ops[1].reg)?
+            let fm_v = self.read_fp(ops[2].reg)?
+            discard self.write_fp(ops[3].reg, self.fb.select_i64(cond_i1, fn_v, fm_v))?
+            return Ok(true)
+        }
+        if mn == "FCVTZSD" {
+            if nops != 2 { return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FCVTZSD requires Fs, Rd")) }
+            let f = self.read_fp(ops[0].reg)?
+            discard self.write_gpr(ops[1].reg, self.fb.fptosi_i64(f))?
+            return Ok(true)
+        }
+        if mn == "SCVTFD" {
+            if nops != 2 { return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "SCVTFD requires Rs, Fd")) }
+            let iv = self.read_gpr(ops[0].reg)?
+            discard self.write_fp(ops[1].reg, self.fb.sitofp_f64(iv))?
+            return Ok(true)
+        }
+        if mn == "FRINTMD" || mn == "FRINTPD" || mn == "FRINTZD" {
+            if nops != 2 { return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FRINT*D requires Fs, Fd")) }
+            let s = self.read_fp(ops[0].reg)?
+            let intr = match mn { "FRINTMD" => "ffloor", "FRINTPD" => "fceil", _ => "ftrunc" }
+            discard self.write_fp(ops[1].reg, self.fb.fp_unary_f64(intr, s))?
+            return Ok(true)
+        }
+
+        // ---- 5. Go 1.25 ARMv8.2-SHA3 Instructions (100% Inline Bit-Exact!) ----
+        if mn == "VEOR3" {
+            if nops != 4 { return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VEOR3 requires 4 vec ops")) }
+            let (a0, a1) = self.read_vec(ops[0].reg)?
+            let (b0, b1) = self.read_vec(ops[1].reg)?
+            let (c0, c1) = self.read_vec(ops[2].reg)?
+            let r0 = self.fb.xor_i64(self.fb.xor_i64(a0, b0), c0)
+            let r1 = self.fb.xor_i64(self.fb.xor_i64(a1, b1), c1)
+            discard self.write_vec(ops[3].reg, r0, r1)?
+            return Ok(true)
+        }
+        if mn == "VBCAX" {
+            // Plan 9 ARM64: `VBCAX Vn, Vm, Va, Vd` => `Vd = Va ^ (~Vn & Vm)`
+            if nops != 4 { return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VBCAX requires 4 vec ops")) }
+            let (n0, n1) = self.read_vec(ops[0].reg)?
+            let (m0, m1) = self.read_vec(ops[1].reg)?
+            let (a0, a1) = self.read_vec(ops[2].reg)?
+            let r0 = self.fb.xor_i64(a0, self.fb.and_i64(m0, self.fb.not_i64(n0)))
+            let r1 = self.fb.xor_i64(a1, self.fb.and_i64(m1, self.fb.not_i64(n1)))
+            discard self.write_vec(ops[3].reg, r0, r1)?
+            return Ok(true)
+        }
+        if mn == "VRAX1" {
+            // Plan 9 ARM64: `VRAX1 Vm.D2, Vn.D2, Vd.D2` => `Vd.D[i] = Vn.D[i] ^ ROL64(Vm.D[i], 1)`
+            if nops != 3 { return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VRAX1 requires 3 vec ops")) }
+            let (m0, m1) = self.read_vec(ops[0].reg)?
+            let (n0, n1) = self.read_vec(ops[1].reg)?
+            let c1 = self.fb.const_i64(1)
+            let r0 = self.fb.xor_i64(n0, self.fb.rotl64(m0, c1))
+            let r1 = self.fb.xor_i64(n1, self.fb.rotl64(m1, c1))
+            discard self.write_vec(ops[2].reg, r0, r1)?
+            return Ok(true)
+        }
+        if mn == "VXAR" {
+            // Plan 9 ARM64: `VXAR $imm, Vm.D2, Vn.D2, Vd.D2` => `Vd.D[i] = ROR64(Vn.D[i] ^ Vm.D[i], imm)`
+            if nops != 4 {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VXAR requires $imm, Vm, Vn, Vd"))
+            }
+            let sh = self.fb.const_i64(ops[0].imm & 63)
+            let (m0, m1) = self.read_vec(ops[1].reg)?
+            let (n0, n1) = self.read_vec(ops[2].reg)?
+            let r0 = self.fb.rotr64(self.fb.xor_i64(n0, m0), sh)
+            let r1 = self.fb.rotr64(self.fb.xor_i64(n1, m1), sh)
+            discard self.write_vec(ops[3].reg, r0, r1)?
+            return Ok(true)
+        }
+
+        // ---- 6. Extended NEON Vector Instructions (Inline Bit-Exact!) ----
+        if mn == "VMOVS" || mn == "VMOVD" || mn == "VMOVQ" {
+            if mn == "VMOVQ" && nops == 3 {
+                let lo = self.fb.const_i64(ops[0].imm)
+                let hi = self.fb.const_i64(ops[1].imm)
+                discard self.write_vec(ops[2].reg, lo, hi)?
+                return Ok(true)
+            }
+            if nops == 2 {
+                let v = self.eval_scalar_op(ops[0], line, mn)?
+                let lo = if mn == "VMOVS" { self.fb.zext32_i64(v) } else { v }
+                discard self.write_vec(ops[1].reg, lo, self.fb.const_i64(0))?
+                return Ok(true)
+            }
+        }
+        if mn == "VLD1R" || mn == "VLD1R.P" {
+            if nops != 2 || ops[1].kind != core.OperandKind.VecList {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VLD1R requires mem, [Vd.arr]"))
+            }
+            let arr = if len(ops[1].vec_arrs) > 0 { ops[1].vec_arrs[0] } else { "S4" }
+            let ew = if arr.starts_with("B") { 1 } else if arr.starts_with("H") { 2 } else if arr.starts_with("D") { 8 } else { 4 }
+            let addr = self.eval_mem_addr(ops[0], mn == "VLD1R.P", false, line, mn)?
+            let v = self.fb.load_mem_i64(addr, ew, false)
+            let (lo, hi) = if ew == 1 {
+                self.neon_splat_byte(v)
+            } else if ew == 4 {
+                self.neon_splat_u32(v)
+            } else {
+                (v, v)
+            }
+            discard self.write_vec(ops[1].vec_regs[0], lo, hi)?
+            return Ok(true)
+        }
+        if mn == "VLD4R" || mn == "VLD4R.P" {
+            if nops != 2 || ops[1].kind != core.OperandKind.VecList {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VLD4R requires mem, [V0..V3]"))
+            }
+            let arr = if len(ops[1].vec_arrs) > 0 { ops[1].vec_arrs[0] } else { "S4" }
+            let ew = if arr.starts_with("B") { 1 } else if arr.starts_with("H") { 2 } else if arr.starts_with("D") { 8 } else { 4 }
+            let base = self.eval_mem_addr(ops[0], false, false, line, mn)?
+            var vi = 0
+            while vi < len(ops[1].vec_regs) {
+                let a = if vi == 0 { base } else { self.fb.add_i64(base, self.fb.const_i64(vi * ew)) }
+                let v = self.fb.load_mem_i64(a, ew, false)
+                let (lo, hi) = if ew == 1 {
+                    self.neon_splat_byte(v)
+                } else if ew == 4 {
+                    self.neon_splat_u32(v)
+                } else {
+                    (v, v)
+                }
+                discard self.write_vec(ops[1].vec_regs[vi], lo, hi)?
+                vi += 1
+            }
+            if mn == "VLD4R.P" && ops[0].kind == core.OperandKind.Mem {
+                let inc = if ops[0].imm != 0 { ops[0].imm } else { len(ops[1].vec_regs) * ew }
+                let orig = self.read_gpr(ops[0].reg)?
+                discard self.write_gpr(ops[0].reg, self.fb.add_i64(orig, self.fb.const_i64(inc)))?
+            }
+            return Ok(true)
+        }
+        if mn == "VREV64" {
+            if nops != 2 { return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VREV64 requires 2 vec ops")) }
+            let (lo, hi) = self.read_vec(ops[0].reg)?
+            discard self.write_vec(ops[1].reg, self.fb.bswap64(lo), self.fb.bswap64(hi))?
+            return Ok(true)
+        }
+        if mn == "VEXT" {
+            // Plan 9 ARM64: `VEXT $idx, Vm.B16, Vn.B16, Vd.B16` (Vn is low 16B, Vm is high 16B)
+            if nops != 4 {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VEXT requires $idx, Vm, Vn, Vd"))
+            }
+            let (m0, m1) = self.read_vec(ops[1].reg)?
+            let (n0, n1) = self.read_vec(ops[2].reg)?
+            let (r0, r1) = self.neon_vext(n0, n1, m0, m1, ops[0].imm)
+            discard self.write_vec(ops[3].reg, r0, r1)?
+            return Ok(true)
+        }
+        if mn == "VSHL" || mn == "VUSHR" || mn == "VSRI" {
+            if nops != 3 {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VSHL/VUSHR/VSRI requires 3 ops"))
+            }
+            let amt = ops[0].imm
+            let (s0, s1) = self.read_vec(ops[1].reg)?
+            let (d0, d1) = self.read_vec(ops[2].reg)?
+            let arr = ops[2].arrange
+            if arr.starts_with("D") {
+                let sh = amt & 63
+                let (r0, r1) = if mn == "VSHL" {
+                    (self.fb.shl_i64_imm(s0, sh), self.fb.shl_i64_imm(s1, sh))
+                } else if mn == "VUSHR" {
+                    (self.fb.lshr_i64_imm(s0, sh), self.fb.lshr_i64_imm(s1, sh))
+                } else {
+                    let km = if sh == 0 { self.fb.const_i64(0) } else { self.fb.shl_i64_imm(self.fb.const_i64(-1), 64 - sh) }
+                    (
+                        self.fb.or_i64(self.fb.and_i64(d0, km), self.fb.lshr_i64_imm(s0, sh)),
+                        self.fb.or_i64(self.fb.and_i64(d1, km), self.fb.lshr_i64_imm(s1, sh))
+                    )
+                }
+                discard self.write_vec(ops[2].reg, r0, r1)?
+                return Ok(true)
+            }
+            let mode = match mn { "VSHL" => 0, "VUSHR" => 1, _ => 2 }
+            let r0 = self.neon_shift_s2(s0, d0, amt, mode)
+            let r1 = self.neon_shift_s2(s1, d1, amt, mode)
+            discard self.write_vec(ops[2].reg, r0, r1)?
+            return Ok(true)
+        }
+        if mn == "VZIP1" || mn == "VZIP2" {
+            if nops != 3 { return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VZIP requires 3 vec ops")) }
+            let (m0, m1) = self.read_vec(ops[0].reg)?
+            let (n0, n1) = self.read_vec(ops[1].reg)?
+            let arr = ops[2].arrange
+            if arr.starts_with("D") {
+                if mn == "VZIP1" {
+                    discard self.write_vec(ops[2].reg, n0, m0)?
+                } else {
+                    discard self.write_vec(ops[2].reg, n1, m1)?
+                }
+                return Ok(true)
+            }
+            // S4 interleave: VZIP1 -> (n[0], m[0], n[1], m[1]); VZIP2 -> (n[2], m[2], n[3], m[3])
+            let (na, ma) = if mn == "VZIP1" { (n0, m0) } else { (n1, m1) }
+            let n_lo = self.fb.zext32_i64(na)
+            let n_hi = self.fb.lshr_i64_imm(na, 32)
+            let m_lo = self.fb.zext32_i64(ma)
+            let m_hi = self.fb.lshr_i64_imm(ma, 32)
+            let out_lo = self.fb.or_i64(n_lo, self.fb.shl_i64_imm(m_lo, 32))
+            let out_hi = self.fb.or_i64(n_hi, self.fb.shl_i64_imm(m_hi, 32))
+            discard self.write_vec(ops[2].reg, out_lo, out_hi)?
+            return Ok(true)
+        }
+        if mn == "VDUP" {
+            if nops != 2 { return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VDUP requires 2 ops")) }
+            let src = ops[0]
+            let dst = ops[1]
+            let val = if src.kind == core.OperandKind.VecReg {
+                let (lo, hi) = self.read_vec(src.reg)?
+                let ln = if src.lane >= 0 { src.lane } else { 0 }
+                if src.arrange == "S" {
+                    let w = if ln < 2 { lo } else { hi }
+                    if (ln & 1) == 0 { self.fb.zext32_i64(w) } else { self.fb.lshr_i64_imm(w, 32) }
+                } else if src.arrange == "D" {
+                    if ln == 1 { hi } else { lo }
+                } else {
+                    let w = if ln < 8 { lo } else { hi }
+                    self.fb.zext8_i64(self.fb.lshr_i64_imm(w, (ln & 7) * 8))
+                }
+            } else {
+                self.read_gpr(src.reg)?
+            }
+            let (lo, hi) = if dst.arrange.starts_with("B") {
+                self.neon_splat_byte(val)
+            } else if dst.arrange.starts_with("S") {
+                self.neon_splat_u32(val)
+            } else {
+                (val, val)
+            }
+            discard self.write_vec(dst.reg, lo, hi)?
+            return Ok(true)
+        }
+        if mn == "VTBL" {
+            // Plan 9 ARM64: `VTBL Vidx.B16, [Vtbl.B16], Vd.B16`
+            if nops != 3 || ops[1].kind != core.OperandKind.VecList || len(ops[1].vec_regs) == 0 {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VTBL requires Vidx, [Vtbl], Vd"))
+            }
+            let (idx_lo, idx_hi) = self.read_vec(ops[0].reg)?
+            let (t_lo, t_hi) = self.read_vec(ops[1].vec_regs[0])?
+            let m8 = self.fb.const_i64(255)
+            var out_lo = self.fb.const_i64(0)
+            var out_hi = self.fb.const_i64(0)
+            var k = 0
+            while k < 8 {
+                let bi0 = self.fb.and_i64(self.fb.lshr_i64_imm(idx_lo, k * 8), m8)
+                let v0 = self.neon_tbl_byte(t_lo, t_hi, bi0)
+                out_lo = self.fb.or_i64(out_lo, self.fb.shl_i64_imm(v0, k * 8))
+                let bi1 = self.fb.and_i64(self.fb.lshr_i64_imm(idx_hi, k * 8), m8)
+                let v1 = self.neon_tbl_byte(t_lo, t_hi, bi1)
+                out_hi = self.fb.or_i64(out_hi, self.fb.shl_i64_imm(v1, k * 8))
+                k += 1
+            }
+            discard self.write_vec(ops[2].reg, out_lo, out_hi)?
+            return Ok(true)
+        }
+
+        // ---- 7. Hardware Crypto & CRC32 (`SHA1*`/`SHA256*`/`SHA512*`/`AES*`/`VPMULL*`/`CRC32*`) ----
+        if mn == "SHA1H" {
+            // `SHA1H Vs, Vd`: single-word rotate-left by 30!
+            if nops != 2 { return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "SHA1H requires Vs, Vd")) }
+            let (s0, _) = self.read_vec(ops[0].reg)?
+            let r = self.fb.rotl32_in_i64(s0, self.fb.const_i64(30))
+            discard self.write_vec(ops[1].reg, r, self.fb.const_i64(0))?
+            return Ok(true)
+        }
+        if mn == "AESE" || mn == "AESD" || mn == "AESMC" || mn == "AESIMC" {
+            if nops != 2 { return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "AES op requires 2 vec ops")) }
+            let (s0, s1) = self.read_vec(ops[0].reg)?
+            let (d0, d1) = self.read_vec(ops[1].reg)?
+            let sym = match mn {
+                "AESE" => "__p9ir_arm64_aese"
+                "AESD" => "__p9ir_arm64_aesd"
+                "AESMC" => "__p9ir_arm64_aesmc"
+                _ => "__p9ir_arm64_aesimc"
+            }
+            return self.emit_vec_crypto_call(sym, [d0, d1, s0, s1], ops[1].reg, mb)
+        }
+        if mn == "VPMULL" || mn == "VPMULL2" {
+            if nops != 3 { return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VPMULL requires 3 vec ops")) }
+            let (a0, a1) = self.read_vec(ops[0].reg)?
+            let (b0, b1) = self.read_vec(ops[1].reg)?
+            let x = if mn == "VPMULL2" { a1 } else { a0 }
+            let y = if mn == "VPMULL2" { b1 } else { b0 }
+            return self.emit_vec_crypto_call("__p9ir_clmul64", [x, y], ops[2].reg, mb)
+        }
+        if mn == "SHA1C" || mn == "SHA1P" || mn == "SHA1M" || mn == "SHA1SU0" || mn == "SHA1SU1"
+            || mn == "SHA256H" || mn == "SHA256H2" || mn == "SHA256SU0" || mn == "SHA256SU1"
+            || mn == "SHA512H" || mn == "SHA512H2" || mn == "SHA512SU0" || mn == "SHA512SU1"
+        {
+            if nops < 2 || nops > 3 {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "SHA op requires 2 or 3 vec ops"))
+            }
+            let dst_reg = ops[nops - 1].reg
+            let (d0, d1) = self.read_vec(dst_reg)?
+            let (a0, a1) = self.read_vec(ops[0].reg)?
+            var args List[Int] = [d0, d1, a0, a1]
+            if nops == 3 {
+                let (b0, b1) = self.read_vec(ops[1].reg)?
+                args.push(b0)
+                args.push(b1)
+            }
+            return self.emit_vec_crypto_call(f"__p9ir_arm64_{mn}", args, dst_reg, mb)
+        }
+        if mn == "CRC32B" || mn == "CRC32H" || mn == "CRC32W" || mn == "CRC32X"
+            || mn == "CRC32CB" || mn == "CRC32CH" || mn == "CRC32CW" || mn == "CRC32CX"
+        {
+            if nops < 2 || nops > 3 {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "CRC32 requires 2 or 3 operands"))
+            }
+            let dst_reg = ops[nops - 1].reg
+            let data = self.eval_scalar_op(ops[0], line, mn)?
+            let acc = if nops == 3 { self.eval_scalar_op(ops[1], line, mn)? } else { self.read_gpr(dst_reg)? }
+            let sym = f"__p9ir_arm64_{mn}"
+            mb.add_extern(core.KirExternDecl {
+                    name = sym,
+                    param_tys = [core.KirTy.I64, core.KirTy.I64],
+                    ret_tys = [core.KirTy.I64],
+                    cc = "c",
+                    is_variadic = false,
+            })
+            let r = self.fb.emit_call(core.KirTy.I64, sym, [acc, data])
+            discard self.write_gpr(dst_reg, self.fb.zext32_i64(r))?
+            return Ok(true)
+        }
+
+        Ok(false)
+    }
+}

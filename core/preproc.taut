@@ -145,10 +145,129 @@ pure fn std_header_content(name Text) Option[Text] {
         tb.push("#ifdef GOAMD64_v4\n#define hasAVX 1\n#define hasAVX2 1\n#define hasAVX512F 1\n#define hasAVX512BW 1\n#define hasAVX512VL 1\n#define hasPOPCNT 1\n#define hasSSE42 1\n#endif\n")
         return Some(tb.finish())
     }
-    if name == "go_asm.h" || name == "go_tls.h"
+    if name == "go_tls.h" {
+        let tb = text.TextBuilder.new()
+        tb.push("#ifdef GOARCH_arm\n#define LR R14\n#endif\n")
+        tb.push("#ifdef GOARCH_amd64\n#define get_tls(r) MOVQ TLS, r\n#define g(r) 0(r)(TLS*1)\n#endif\n")
+        tb.push("#ifdef GOARCH_386\n#define get_tls(r) MOVL TLS, r\n#define g(r) 0(r)(TLS*1)\n#endif\n")
+        return Some(tb.finish())
+    }
+    if name == "time_windows.h" {
+        let tb = text.TextBuilder.new()
+        tb.push("#define _INTERRUPT_TIME 0x7ffe0008\n")
+        tb.push("#define _SYSTEM_TIME 0x7ffe0014\n")
+        tb.push("#define time_lo 0\n")
+        tb.push("#define time_hi1 4\n")
+        tb.push("#define time_hi2 8\n")
+        return Some(tb.finish())
+    }
+    if name == "cgo/abi_arm64.h" || name == "abi_arm64.h" {
+        let tb = text.TextBuilder.new()
+        tb.push("#define SAVE_R19_TO_R28(offset) \\\n")
+        tb.push("\tSTP (R19, R20), ((offset)+0*8)(RSP) \\\n")
+        tb.push("\tSTP (R21, R22), ((offset)+2*8)(RSP) \\\n")
+        tb.push("\tSTP (R23, R24), ((offset)+4*8)(RSP) \\\n")
+        tb.push("\tSTP (R25, R26), ((offset)+6*8)(RSP) \\\n")
+        tb.push("\tSTP (R27, g), ((offset)+8*8)(RSP)\n")
+        tb.push("#define RESTORE_R19_TO_R28(offset) \\\n")
+        tb.push("\tLDP ((offset)+0*8)(RSP), (R19, R20) \\\n")
+        tb.push("\tLDP ((offset)+2*8)(RSP), (R21, R22) \\\n")
+        tb.push("\tLDP ((offset)+4*8)(RSP), (R23, R24) \\\n")
+        tb.push("\tLDP ((offset)+6*8)(RSP), (R25, R26) \\\n")
+        tb.push("\tLDP ((offset)+8*8)(RSP), (R27, g)\n")
+        tb.push("#define SAVE_F8_TO_F15(offset) \\\n")
+        tb.push("\tFSTPD (F8, F9), ((offset)+0*8)(RSP) \\\n")
+        tb.push("\tFSTPD (F10, F11), ((offset)+2*8)(RSP) \\\n")
+        tb.push("\tFSTPD (F12, F13), ((offset)+4*8)(RSP) \\\n")
+        tb.push("\tFSTPD (F14, F15), ((offset)+6*8)(RSP)\n")
+        tb.push("#define RESTORE_F8_TO_F15(offset) \\\n")
+        tb.push("\tFLDPD ((offset)+0*8)(RSP), (F8, F9) \\\n")
+        tb.push("\tFLDPD ((offset)+2*8)(RSP), (F10, F11) \\\n")
+        tb.push("\tFLDPD ((offset)+4*8)(RSP), (F12, F13) \\\n")
+        tb.push("\tFLDPD ((offset)+6*8)(RSP), (F14, F15)\n")
+        return Some(tb.finish())
+    }
+    if name == "cgo/abi_amd64.h" || name == "abi_amd64.h" {
+        let tb = text.TextBuilder.new()
+        tb.push("#define REGS_HOST_TO_ABI0_STACK (6*8)\n")
+        tb.push("#define PUSH_REGS_HOST_TO_ABI0() \\\n")
+        tb.push("\tADJSP $(REGS_HOST_TO_ABI0_STACK) \\\n")
+        tb.push("\tMOVQ BP, (5*8)(SP) \\\n")
+        tb.push("\tLEAQ (5*8)(SP), BP \\\n")
+        tb.push("\tMOVQ BX, (0*8)(SP) \\\n")
+        tb.push("\tMOVQ R12, (1*8)(SP) \\\n")
+        tb.push("\tMOVQ R13, (2*8)(SP) \\\n")
+        tb.push("\tMOVQ R14, (3*8)(SP) \\\n")
+        tb.push("\tMOVQ R15, (4*8)(SP)\n")
+        tb.push("#define POP_REGS_HOST_TO_ABI0() \\\n")
+        tb.push("\tMOVQ (0*8)(SP), BX \\\n")
+        tb.push("\tMOVQ (1*8)(SP), R12 \\\n")
+        tb.push("\tMOVQ (2*8)(SP), R13 \\\n")
+        tb.push("\tMOVQ (3*8)(SP), R14 \\\n")
+        tb.push("\tMOVQ (4*8)(SP), R15 \\\n")
+        tb.push("\tMOVQ (5*8)(SP), BP \\\n")
+        tb.push("\tADJSP $-(REGS_HOST_TO_ABI0_STACK)\n")
+        return Some(tb.finish())
+    }
+    if name == "cgo/abi_riscv64.h" || name == "abi_riscv64.h" {
+        let tb = text.TextBuilder.new()
+        tb.push("#define SAVE_GPR(offset) \\\n")
+        tb.push("\tMOV X8, ((offset)+0*8)(X2) \\\n")
+        tb.push("\tMOV X9, ((offset)+1*8)(X2) \\\n")
+        tb.push("\tMOV X18, ((offset)+2*8)(X2) \\\n")
+        tb.push("\tMOV X19, ((offset)+3*8)(X2) \\\n")
+        tb.push("\tMOV X20, ((offset)+4*8)(X2) \\\n")
+        tb.push("\tMOV X21, ((offset)+5*8)(X2) \\\n")
+        tb.push("\tMOV X22, ((offset)+6*8)(X2) \\\n")
+        tb.push("\tMOV X23, ((offset)+7*8)(X2) \\\n")
+        tb.push("\tMOV X24, ((offset)+8*8)(X2) \\\n")
+        tb.push("\tMOV X25, ((offset)+9*8)(X2) \\\n")
+        tb.push("\tMOV X26, ((offset)+10*8)(X2) \\\n")
+        tb.push("\tMOV g, ((offset)+11*8)(X2)\n")
+        tb.push("#define RESTORE_GPR(offset) \\\n")
+        tb.push("\tMOV ((offset)+0*8)(X2), X8 \\\n")
+        tb.push("\tMOV ((offset)+1*8)(X2), X9 \\\n")
+        tb.push("\tMOV ((offset)+2*8)(X2), X18 \\\n")
+        tb.push("\tMOV ((offset)+3*8)(X2), X19 \\\n")
+        tb.push("\tMOV ((offset)+4*8)(X2), X20 \\\n")
+        tb.push("\tMOV ((offset)+5*8)(X2), X21 \\\n")
+        tb.push("\tMOV ((offset)+6*8)(X2), X22 \\\n")
+        tb.push("\tMOV ((offset)+7*8)(X2), X23 \\\n")
+        tb.push("\tMOV ((offset)+8*8)(X2), X24 \\\n")
+        tb.push("\tMOV ((offset)+9*8)(X2), X25 \\\n")
+        tb.push("\tMOV ((offset)+10*8)(X2), X26 \\\n")
+        tb.push("\tMOV ((offset)+11*8)(X2), g\n")
+        tb.push("#define SAVE_FPR(offset) \\\n")
+        tb.push("\tMOVD F8, ((offset)+0*8)(X2) \\\n")
+        tb.push("\tMOVD F9, ((offset)+1*8)(X2) \\\n")
+        tb.push("\tMOVD F18, ((offset)+2*8)(X2) \\\n")
+        tb.push("\tMOVD F19, ((offset)+3*8)(X2) \\\n")
+        tb.push("\tMOVD F20, ((offset)+4*8)(X2) \\\n")
+        tb.push("\tMOVD F21, ((offset)+5*8)(X2) \\\n")
+        tb.push("\tMOVD F22, ((offset)+6*8)(X2) \\\n")
+        tb.push("\tMOVD F23, ((offset)+7*8)(X2) \\\n")
+        tb.push("\tMOVD F24, ((offset)+8*8)(X2) \\\n")
+        tb.push("\tMOVD F25, ((offset)+9*8)(X2) \\\n")
+        tb.push("\tMOVD F26, ((offset)+10*8)(X2) \\\n")
+        tb.push("\tMOVD F27, ((offset)+11*8)(X2)\n")
+        tb.push("#define RESTORE_FPR(offset) \\\n")
+        tb.push("\tMOVD ((offset)+0*8)(X2), F8 \\\n")
+        tb.push("\tMOVD ((offset)+1*8)(X2), F9 \\\n")
+        tb.push("\tMOVD ((offset)+2*8)(X2), F18 \\\n")
+        tb.push("\tMOVD ((offset)+3*8)(X2), F19 \\\n")
+        tb.push("\tMOVD ((offset)+4*8)(X2), F20 \\\n")
+        tb.push("\tMOVD ((offset)+5*8)(X2), F21 \\\n")
+        tb.push("\tMOVD ((offset)+6*8)(X2), F22 \\\n")
+        tb.push("\tMOVD ((offset)+7*8)(X2), F23 \\\n")
+        tb.push("\tMOVD ((offset)+8*8)(X2), F24 \\\n")
+        tb.push("\tMOVD ((offset)+9*8)(X2), F25 \\\n")
+        tb.push("\tMOVD ((offset)+10*8)(X2), F26 \\\n")
+        tb.push("\tMOVD ((offset)+11*8)(X2), F27\n")
+        return Some(tb.finish())
+    }
+    if name == "go_asm.h"
         || name == "asm_arm64.h" || name == "asm_arm.h" || name == "asm_386.h" || name == "asm_wasm.h"
-        || name == "cgo/abi_arm64.h" || name == "cgo/abi_amd64.h"
-        || name == "cgo/abi_riscv64.h" || name == "cgo/abi_arm.h" || name == "cgo/abi_386.h"
+        || name == "cgo/abi_arm.h" || name == "cgo/abi_386.h"
     {
         return Some("")
     }
@@ -603,6 +722,10 @@ pure fn substitute_macro_params(body Text, params List[Text], args List[Text]) T
             if !matched {
                 tb.push(id)
             }
+        } else if b == 35 && i + 1 < n && (body.byte_at(i + 1) as Int) == 35 {
+            // C preprocessor `##` token pasting
+            i += 2
+            while i < n && pp_is_space(body.byte_at(i) as Int) { i += 1 }
         } else {
             var one = Bytes.new(0)
             one.push(b as UInt8)
@@ -704,6 +827,9 @@ pure fn expand_macros_line(
                     tb.push(id)
                 }
             }
+        } else if b == 35 && i + 1 < n && (line_text.byte_at(i + 1) as Int) == 35 {
+            i += 2
+            while i < n && pp_is_space(line_text.byte_at(i) as Int) { i += 1 }
         } else {
             var one = Bytes.new(0)
             one.push(b as UInt8)
@@ -716,6 +842,67 @@ pure fn expand_macros_line(
         return expand_macros_line(file, line_num, out, defs, depth + 1)
     }
     Ok(out)
+}
+
+// Evaluate embedded `#ifdef`/`#ifndef`/`#if`/`#else`/`#endif` clauses inside a `\`-continued `#define` body
+// (e.g. Go `runtime/asm_arm64.s` `#define BREAK \ #ifdef GOOS_windows ... #endif`).
+pure fn eval_macro_body_conditionals(body Text, defs collections.Map[Text, MacroDef]) Text {
+    if !body.contains("#") {
+        return body
+    }
+    let tb = text.TextBuilder.new()
+    var stack List[Int] = []
+    let n = body.len()
+    var pos = 0
+    var first = true
+    while pos <= n {
+        var end = pos
+        while end < n && (body.byte_at(end) as Int) != 59 {
+            end += 1
+        }
+        let seg = body[pos..end].trim()
+        let active = if len(stack) == 0 {
+            true
+        } else {
+            let top = stack[len(stack) - 1]
+            ((top & 1) != 0) && ((top & 2) != 0)
+        }
+        if seg.starts_with("#") {
+            let ah = seg[1..seg.len()].trim()
+            if ah.starts_with("ifdef ") || ah.starts_with("ifdef\t") {
+                let sym = ah[5..ah.len()].trim()
+                let cond = defs.contains_key(sym)
+                stack.push(pack_if_frame(active, cond, cond))
+            } else if ah.starts_with("ifndef ") || ah.starts_with("ifndef\t") {
+                let sym = ah[6..ah.len()].trim()
+                let cond = !defs.contains_key(sym)
+                stack.push(pack_if_frame(active, cond, cond))
+            } else if ah.starts_with("if ") || ah.starts_with("if\t") || ah.starts_with("if(") {
+                let expr = ah[2..ah.len()].trim()
+                let cond = if active { eval_pp_if(expr, defs) } else { false }
+                stack.push(pack_if_frame(active, cond, cond))
+            } else if ah == "else" || ah.starts_with("else ") || ah.starts_with("else\t") {
+                if len(stack) > 0 {
+                    let idx = len(stack) - 1
+                    let fr = stack[idx]
+                    let p_act = (fr & 1) != 0
+                    let taken = (fr & 4) != 0
+                    stack[idx] = pack_if_frame(p_act, p_act && !taken, true)
+                }
+            } else if ah == "endif" || ah.starts_with("endif ") || ah.starts_with("endif\t") {
+                if len(stack) > 0 {
+                    discard stack.pop()
+                }
+            }
+        } else if active && seg.len() > 0 {
+            if !first { tb.push(" ; ") }
+            tb.push(seg)
+            first = false
+        }
+        if end >= n { break }
+        pos = end + 1
+    }
+    tb.finish()
 }
 
 // Bit-packed #if/#ifdef nesting frame stored in `List[Int]` (bit 0: parent_active, bit 1: this_active, bit 2: any_taken).
@@ -800,7 +987,10 @@ pure fn preprocess_internal(
             } else if active && (after_hash.starts_with("define ") || after_hash.starts_with("define\t")) {
                 let rest = after_hash[6..after_hash.len()]
                 match parse_define_directive(rest) {
-                    Some(m) => defs.set(m.name, m)
+                    Some(m) => {
+                        let clean_body = eval_macro_body_conditionals(m.body, defs)
+                        defs.set(m.name, MacroDef { name = m.name, is_func = m.is_func, params = m.params, body = clean_body })
+                    }
                     None => return Err(P9Error.preproc(file, ln.line_num, "malformed #define directive"))
                 }
             } else if active && (after_hash.starts_with("undef ") || after_hash.starts_with("undef\t")) {

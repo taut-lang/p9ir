@@ -103,3 +103,35 @@ TEXT ·Equal8(SB),NOSPLIT,$0-24
 	I64ExtendI32U
 	I64Store	ret+16(FP)
 	RET
+
+
+// =========================================================================
+// M2.2 Wasm `Not`, `RET0` Virtual Local & Cross-Arch `Andn64`
+// =========================================================================
+
+// Go Wasm `Not` instruction (from `runtime/asm_wasm.s`): `x != 0 ? 1 : 0`
+TEXT ·LogicalNot64(SB),NOSPLIT,$0-16
+	Get	SP
+	I64Load	x+0(FP)
+	I64Eqz
+	Not
+	I64ExtendI32U
+	I64Store	ret+8(FP)
+	RET
+
+// Go Wasm `RET0` virtual register move (from `runtime/asm_wasm.s`)
+TEXT ·WasmRet0Move(SB),NOSPLIT,$0-16
+	MOVD	x+0(FP), RET0
+	MOVD	RET0, ret+8(FP)
+	RET
+
+// Cross-arch bit-clear `(~a) & b` (proved == ARM64 BIC == AMD64 ANDNQ == RV64 Zbb ANDN!)
+TEXT ·Andn64(SB),NOSPLIT,$0-24
+	Get	SP
+	I64Load	a+0(FP)
+	I64Const	$-1
+	I64Xor
+	I64Load	b+8(FP)
+	I64And
+	I64Store	ret+16(FP)
+	RET

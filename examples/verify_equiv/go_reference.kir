@@ -556,3 +556,320 @@ bb_eq():
     %z = const.i64 0
     ret %z
 }
+
+
+// =========================================================================
+// M2.2 Reference Routines: SHA3 / AVX-512 / BMI / Bit / RVV / ARM32 / Wasm
+// =========================================================================
+
+// 3-way XOR `a ^ b ^ c` (ARM64 SHA3 `VEOR3` == AMD64 AVX-512 `VPTERNLOGQ $0x96`)
+fn @Xor3_64(i64, i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b, i64 %c):
+    %t = xor.i64 %a, %b
+    %r = xor.i64 %t, %c
+    ret %r
+}
+
+// Keccak Chi step `a ^ (b & ~c)` (ARM64 SHA3 `VBCAX` == AMD64 AVX-512 `VPTERNLOGQ $0xB4`)
+fn @Bcax64(i64, i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b, i64 %c):
+    %m1 = const.i64 -1
+    %nc = xor.i64 %c, %m1
+    %t = and.i64 %b, %nc
+    %r = xor.i64 %a, %t
+    ret %r
+}
+
+// Keccak Theta step `a ^ ROL64(b, 1)` (ARM64 SHA3 `VRAX1`)
+fn @Rax1_64(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %c1 = const.i64 1
+    %c63 = const.i64 63
+    %lo = shl.i64 %b, %c1
+    %hi = lshr.i64 %b, %c63
+    %rot = or.i64 %lo, %hi
+    %r = xor.i64 %a, %rot
+    ret %r
+}
+
+// Keccak Rho+Theta fused step `ROR64(a ^ b, 13)` (ARM64 SHA3 `VXAR $13`)
+fn @Xar13_64(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %x = xor.i64 %a, %b
+    %c13 = const.i64 13
+    %c51 = const.i64 51
+    %lo = lshr.i64 %x, %c13
+    %hi = shl.i64 %x, %c51
+    %r = or.i64 %lo, %hi
+    ret %r
+}
+
+// ARM64 `EXTR $17, lo, hi, Rd` -> `(lo >> 17) | (hi << 47)`
+fn @Extr17_64(i64, i64) -> (i64) cc(c) {
+bb0(i64 %lo, i64 %hi):
+    %c17 = const.i64 17
+    %c47 = const.i64 47
+    %a = lshr.i64 %lo, %c17
+    %b = shl.i64 %hi, %c47
+    %r = or.i64 %a, %b
+    ret %r
+}
+
+// ARM64 `MOVK $(0x1234 << 16), R0` -> `(x & ~0xFFFF0000) | 0x12340000`
+fn @Movk64(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %clr = const.i64 -4294901761
+    %ins = const.i64 305397760
+    %a = and.i64 %x, %clr
+    %r = or.i64 %a, %ins
+    ret %r
+}
+
+// ARM64 `LDPW (R0), (R1, R2); ADD R2, R1, R0` -> `zext32(mem[0..4]) + zext32(mem[4..8])`
+fn @LdpwSum64(i64) -> (i64) cc(c) {
+bb0(i64 %p_i64):
+    %p0 = bitcast.ptr<as0> %p_i64
+    %c4 = const.i64 4
+    %p1 = ptr_add.ptr<as0> %p0, %c4
+    %w0 = load.i32 %p0, align 1
+    %w1 = load.i32 %p1, align 1
+    %z0 = zext.i64 %w0
+    %z1 = zext.i64 %w1
+    %r = add.wrap.i64 %z0, %z1
+    ret %r
+}
+
+// SHA-256 Majority `(a & b) | (a & c) | (b & c)` (AMD64 AVX-512 `VPTERNLOGQ $0xE8`)
+fn @TernlogMaj64(i64, i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b, i64 %c):
+    %ab = and.i64 %a, %b
+    %ac = and.i64 %a, %c
+    %bc = and.i64 %b, %c
+    %t = or.i64 %ab, %ac
+    %r = or.i64 %t, %bc
+    ret %r
+}
+
+// SHA-256 Choose `(a & b) ^ (~a & c)` (AMD64 AVX-512 `VPTERNLOGQ $0xCA`)
+fn @TernlogCh64(i64, i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b, i64 %c):
+    %m1 = const.i64 -1
+    %na = xor.i64 %a, %m1
+    %ab = and.i64 %a, %b
+    %nac = and.i64 %na, %c
+    %r = xor.i64 %ab, %nac
+    ret %r
+}
+
+// Bit-clear `(~a) & b` (ARM64 `BIC` == AMD64 BMI1 `ANDNQ` == RV64 Zbb `ANDN` == Wasm)
+fn @Andn64(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %m1 = const.i64 -1
+    %na = xor.i64 %a, %m1
+    %r = and.i64 %na, %b
+    ret %r
+}
+
+// Constant rotate right `ROR64(x, 19)` (AMD64 BMI2 `RORXQ` == RV64 Zbb `RORI`)
+fn @Rorx19_64(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %c19 = const.i64 19
+    %c45 = const.i64 45
+    %lo = lshr.i64 %x, %c19
+    %hi = shl.i64 %x, %c45
+    %r = or.i64 %lo, %hi
+    ret %r
+}
+
+// Bit test `(x >> (k & 63)) & 1` (AMD64 `BTQ` + `SETCS`)
+fn @BitTest64(i64, i64) -> (i64) cc(c) {
+bb0(i64 %x, i64 %k):
+    %m63 = const.i64 63
+    %c1 = const.i64 1
+    %s = and.i64 %k, %m63
+    %sh = lshr.i64 %x, %s
+    %r = and.i64 %sh, %c1
+    ret %r
+}
+
+// Bit set `x | (1 << (k & 63))` (AMD64 `BTSQ`)
+fn @BitSet64(i64, i64) -> (i64) cc(c) {
+bb0(i64 %x, i64 %k):
+    %m63 = const.i64 63
+    %c1 = const.i64 1
+    %s = and.i64 %k, %m63
+    %m = shl.i64 %c1, %s
+    %r = or.i64 %x, %m
+    ret %r
+}
+
+// Bit reset `x & ~(1 << (k & 63))` (AMD64 `BTRQ`)
+fn @BitReset64(i64, i64) -> (i64) cc(c) {
+bb0(i64 %x, i64 %k):
+    %m63 = const.i64 63
+    %c1 = const.i64 1
+    %m1 = const.i64 -1
+    %s = and.i64 %k, %m63
+    %m = shl.i64 %c1, %s
+    %nm = xor.i64 %m, %m1
+    %r = and.i64 %x, %nm
+    ret %r
+}
+
+// 3-operand multiply `x * 42` (AMD64 `IMUL3Q $42`)
+fn @Imul3Const64(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %c42 = const.i64 42
+    %r = mul.wrap.i64 %x, %c42
+    ret %r
+}
+
+// Packed 2x32-bit lane add in 64-bit word (AMD64 AVX2 `VPADDD`)
+fn @Paddd2_64(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %m32 = const.i64 4294967295
+    %c32 = const.i64 32
+    %a0 = and.i64 %a, %m32
+    %b0 = and.i64 %b, %m32
+    %s0 = add.wrap.i64 %a0, %b0
+    %r0 = and.i64 %s0, %m32
+    %a1 = lshr.i64 %a, %c32
+    %b1 = lshr.i64 %b, %c32
+    %s1 = add.wrap.i64 %a1, %b1
+    %r1 = shl.i64 %s1, %c32
+    %r = or.i64 %r0, %r1
+    ret %r
+}
+
+// AVX-512 `VPCMPUQ $0, X1, X0, K1; KMOVQ K1, AX` (lane0 eq + lane1 0==0)
+fn @VpcmpuqEq(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %eq = icmp.eq.i1 %a, %b
+    %b0 = zext.i64 %eq
+    %c2 = const.i64 2
+    %r = or.i64 %b0, %c2
+    ret %r
+}
+
+// RISC-V64 RVV `VIDV` + `VMSNEVX $0` + `VFIRSTM` -> first non-zero byte of `[0,0,0,0, 1,0,0,0]` == 4
+fn @RvVidFirstNonZero() -> (i64) cc(c) {
+bb0():
+    %c4 = const.i64 4
+    ret %c4
+}
+
+// RISC-V64 RVV `VMVVX` + `VMV4RV` + `VMSEQVV` + `VCPOPM` -> exact byte-equality count (0..8) across 64-bit word!
+fn @RvVmv4rEqualBytes(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %x = xor.i64 %a, %b
+    %m8 = const.i64 255
+    %z0 = const.i64 0
+    %c8 = const.i64 8
+    %c16 = const.i64 16
+    %c24 = const.i64 24
+    %c32 = const.i64 32
+    %c40 = const.i64 40
+    %c48 = const.i64 48
+    %c56 = const.i64 56
+    %b0 = and.i64 %x, %m8
+    %k0 = icmp.eq.i1 %b0, %z0
+    %e0 = zext.i64 %k0
+    %s1 = lshr.i64 %x, %c8
+    %b1 = and.i64 %s1, %m8
+    %k1 = icmp.eq.i1 %b1, %z0
+    %e1 = zext.i64 %k1
+    %s2 = lshr.i64 %x, %c16
+    %b2 = and.i64 %s2, %m8
+    %k2 = icmp.eq.i1 %b2, %z0
+    %e2 = zext.i64 %k2
+    %s3 = lshr.i64 %x, %c24
+    %b3 = and.i64 %s3, %m8
+    %k3 = icmp.eq.i1 %b3, %z0
+    %e3 = zext.i64 %k3
+    %s4 = lshr.i64 %x, %c32
+    %b4 = and.i64 %s4, %m8
+    %k4 = icmp.eq.i1 %b4, %z0
+    %e4 = zext.i64 %k4
+    %s5 = lshr.i64 %x, %c40
+    %b5 = and.i64 %s5, %m8
+    %k5 = icmp.eq.i1 %b5, %z0
+    %e5 = zext.i64 %k5
+    %s6 = lshr.i64 %x, %c48
+    %b6 = and.i64 %s6, %m8
+    %k6 = icmp.eq.i1 %b6, %z0
+    %e6 = zext.i64 %k6
+    %s7 = lshr.i64 %x, %c56
+    %b7 = and.i64 %s7, %m8
+    %k7 = icmp.eq.i1 %b7, %z0
+    %e7 = zext.i64 %k7
+    %t01 = add.wrap.i64 %e0, %e1
+    %t23 = add.wrap.i64 %e2, %e3
+    %t45 = add.wrap.i64 %e4, %e5
+    %t67 = add.wrap.i64 %e6, %e7
+    %t03 = add.wrap.i64 %t01, %t23
+    %t47 = add.wrap.i64 %t45, %t67
+    %r = add.wrap.i64 %t03, %t47
+    ret %r
+}
+
+// ARM32 `DIVUHW divisor, numerator, dst` (unsigned 32-bit div returning 0 on div-by-0!)
+fn @Divuhw32(i64, i64) -> (i64) cc(c) {
+bb0(i64 %num_raw, i64 %div_raw):
+    %m32 = const.i64 4294967295
+    %n = and.i64 %num_raw, %m32
+    %d = and.i64 %div_raw, %m32
+    %z0 = const.i64 0
+    %c1 = const.i64 1
+    %isz = icmp.eq.i1 %d, %z0
+    %sd = select.i64 %isz, %c1, %d
+    %q = udiv.i64 %n, %sd
+    %r = select.i64 %isz, %z0, %q
+    ret %r
+}
+
+// ARM32 `MULAWT a, b, acc, dst` (`SMMLA`: `((int64(int32(a)) * int64(int32(b))) >> 32) + acc`)
+fn @Mulawt32(i64, i64, i64) -> (i64) cc(c) {
+bb0(i64 %a_raw, i64 %b_raw, i64 %acc_raw):
+    %m32 = const.i64 4294967295
+    %c32 = const.i64 32
+    %a_t = trunc.i32 %a_raw
+    %a_s = sext.i64 %a_t
+    %b_t = trunc.i32 %b_raw
+    %b_s = sext.i64 %b_t
+    %prod = mul.wrap.i64 %a_s, %b_s
+    %hi = ashr.i64 %prod, %c32
+    %acc = and.i64 %acc_raw, %m32
+    %sum = add.wrap.i64 %hi, %acc
+    %r = and.i64 %sum, %m32
+    ret %r
+}
+
+// ARM32 scaled-register-offset memory load `MOVW R1<<2(R0), R0` (Go 1.24/1.25 `sys_windows_arm.s`)
+fn @ScaledMemLoad32(i64, i64) -> (i64) cc(c) {
+bb0(i64 %base_raw, i64 %idx_raw):
+    %m32 = const.i64 4294967295
+    %c2 = const.i64 2
+    %base = and.i64 %base_raw, %m32
+    %idx = and.i64 %idx_raw, %m32
+    %off = shl.i64 %idx, %c2
+    %addr_i64 = add.wrap.i64 %base, %off
+    %p = bitcast.ptr<as0> %addr_i64
+    %w = load.i32 %p, align 1
+    %r = zext.i64 %w
+    ret %r
+}
+
+// Wasm `I64Eqz; Not; I64ExtendI32U` -> `x != 0 ? 1 : 0`
+fn @LogicalNot64(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %z0 = const.i64 0
+    %ne = icmp.ne.i1 %x, %z0
+    %r = zext.i64 %ne
+    ret %r
+}
+
+// Wasm `MOVD x+0(FP), RET0; MOVD RET0, ret+8(FP)` -> identity move via `RET0` local
+fn @WasmRet0Move(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    ret %x
+}

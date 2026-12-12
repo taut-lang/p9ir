@@ -14,7 +14,7 @@ import arch.riscv64
 import arch.arm
 import arch.wasm
 
-pub const P9IR_VERSION Text = "0.2.0"
+pub const P9IR_VERSION Text = "0.3.0"
 
 pub record TranslateConfig {
     arch          Arch
@@ -38,16 +38,18 @@ pub record TranslateResult {
 }
 
 pub record ScanFileReport {
-    file_name        Text
-    arch             Arch
-    parsed           Bool
-    translated       Bool
-    text_count       Int
-    total_insts      Int
-    supported_insts  Int
-    unique_mnemonics List[Text]
-    unsupported_mns  List[Text]
-    error_msg        Text
+    file_name         Text
+    arch              Arch
+    parsed            Bool
+    translated        Bool
+    text_count        Int
+    total_insts       Int
+    supported_insts   Int
+    unique_mnemonics  List[Text]
+    unsupported_mns   List[Text]
+    unique_formats    List[Text]
+    supported_formats List[Text]
+    error_msg         Text
 }
 
 impl TranslateConfig {
@@ -335,6 +337,8 @@ pub fn scan_asm_source(arch Arch, file_name Text, src Text) ScanFileReport {
                 supported_insts = 0,
                 unique_mnemonics = [],
                 unsupported_mns = [],
+                unique_formats = [],
+                supported_formats = [],
                 error_msg = e.format(),
             }
         }
@@ -352,6 +356,8 @@ pub fn scan_asm_source(arch Arch, file_name Text, src Text) ScanFileReport {
                 supported_insts = 0,
                 unique_mnemonics = [],
                 unsupported_mns = [],
+                unique_formats = [],
+                supported_formats = [],
                 error_msg = e.format(),
             }
         }
@@ -359,8 +365,12 @@ pub fn scan_asm_source(arch Arch, file_name Text, src Text) ScanFileReport {
 
     var seen_mn = collections.Set[Text].new()
     var unsup_seen = collections.Set[Text].new()
+    var seen_fmt = collections.Set[Text].new()
+    var supp_fmt_seen = collections.Set[Text].new()
     var unique_mns List[Text] = []
     var unsup_mns List[Text] = []
+    var unique_fmts List[Text] = []
+    var supp_fmts List[Text] = []
     var total_insts = 0
     var supported_insts = 0
 
@@ -373,14 +383,23 @@ pub fn scan_asm_source(arch Arch, file_name Text, src Text) ScanFileReport {
             if it.kind == AsmItemKind.Inst {
                 let mn = it.inst.mnemonic
                 let base_mn = strip_mnemonic_suffixes(mn)
+                let fmt = describe_inst_form(arch, it.inst)
                 total_insts += 1
                 let spec = lookup_op_spec(arch, mn)
                 if !seen_mn.contains(base_mn) {
                     seen_mn.insert(base_mn)
                     unique_mns.push(base_mn)
                 }
+                if !seen_fmt.contains(fmt) {
+                    seen_fmt.insert(fmt)
+                    unique_fmts.push(fmt)
+                }
                 if spec.supported {
                     supported_insts += 1
+                    if !supp_fmt_seen.contains(fmt) {
+                        supp_fmt_seen.insert(fmt)
+                        supp_fmts.push(fmt)
+                    }
                 } else {
                     if !unsup_seen.contains(base_mn) {
                         unsup_seen.insert(base_mn)
@@ -409,6 +428,8 @@ pub fn scan_asm_source(arch Arch, file_name Text, src Text) ScanFileReport {
         supported_insts,
         unique_mnemonics = unique_mns,
         unsupported_mns = unsup_mns,
+        unique_formats = unique_fmts,
+        supported_formats = supp_fmts,
         error_msg = err_msg,
     }
 }

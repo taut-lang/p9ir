@@ -1,0 +1,110 @@
+// core/format.taut — Format-Level `(opcode, operand-shape)` Descriptor for `p9ir scan`
+//
+// Produces canonical instruction format strings (e.g. `MOVD(Mem,Reg)`, `ADD(RegShift,Reg,Reg)`,
+// `LDP.P(Mem,RegPair)`, `VLD1.P(Mem,VecList)`) aligned with `cpunion/p9ir`'s `InstructionDescriptor`
+// so `p9ir scan` measures BOTH unique mnemonics AND unique `(opcode, operand-shape)` formats.
+
+import std.text
+
+pure fn is_vec_reg_name(arch Arch, name Text) Bool {
+    if name.len() < 2 { return false }
+    let c0 = name.byte_at(0) as Int
+    match arch {
+        Arch.Arm64 | Arch.Riscv64 => c0 == 86 // V0..V31
+        Arch.Amd64 | Arch.X86_32 => c0 == 88 || c0 == 89 || c0 == 90 // X/Y/Z
+        _ => false
+    }
+}
+
+pure fn is_fp_reg_name(arch Arch, name Text) Bool {
+    if name.len() < 2 { return false }
+    let c0 = name.byte_at(0) as Int
+    match arch {
+        Arch.Arm64 | Arch.Arm32 | Arch.Wasm => c0 == 70 // F0..F31
+        Arch.Riscv64 => c0 == 70 // F0..F31, FA*/FT*/FS*
+        Arch.Amd64 | Arch.X86_32 => name.starts_with("ST") || (c0 == 70 && name.len() <= 3)
+    }
+}
+
+pure fn is_mask_reg_name(arch Arch, name Text) Bool {
+    (arch == Arch.Amd64 || arch == Arch.X86_32) && name.len() == 2 && (name.byte_at(0) as Int) == 75
+}
+
+pure fn is_sys_reg_name(name Text) Bool {
+    match name {
+        "SP" | "RSP" | "FP" | "TLS" | "FS" | "GS" | "NZCV" | "FPSR" | "FPCR" | "CPSR" | "PAUSE" | "CTXT" | "PC_B" => true
+        _ => false
+    }
+}
+
+/// Classify a single Plan 9 operand into its canonical shape token.
+pub pure fn describe_operand_shape(arch Arch, op Operand) Text {
+    match op.kind {
+        OperandKind.Reg => {
+            if is_mask_reg_name(arch, op.reg) {
+                "Mask"
+            } else if is_vec_reg_name(arch, op.reg) {
+                if (arch == Arch.Amd64 || arch == Arch.X86_32) && op.reg.starts_with("Z") {
+                    "Zmm"
+                } else if (arch == Arch.Amd64 || arch == Arch.X86_32) && op.reg.starts_with("Y") {
+                    "Ymm"
+                } else if arch == Arch.Amd64 || arch == Arch.X86_32 {
+                    "Xmm"
+                } else {
+                    "Vec"
+                }
+            } else if is_fp_reg_name(arch, op.reg) {
+                "Fp"
+            } else if is_sys_reg_name(op.reg) {
+                "Sys"
+            } else {
+                "Reg"
+            }
+        }
+        OperandKind.Imm => "Imm"
+        OperandKind.FloatImm => "FImm"
+        OperandKind.Mem => {
+            if op.reg2.len() > 0 {
+                if op.reg.len() == 0 { "MemScaled" } else { "MemIdx" }
+            } else if op.reg.len() == 0 {
+                "MemAbs"
+            } else {
+                "Mem"
+            }
+        }
+        OperandKind.MemAddr => "MemAddr"
+        OperandKind.FpSlot => "FpSlot"
+        OperandKind.FpAddr => "FpAddr"
+        OperandKind.SpSlot => "SpSlot"
+        OperandKind.SpAddr => "SpAddr"
+        OperandKind.TlsMem => "Tls"
+        OperandKind.SymRef => {
+            if op.reg2.len() > 0 { "SymIdx" } else { "Sym" }
+        }
+        OperandKind.SymAddr => "SymAddr"
+        OperandKind.LabelRef => "Lbl"
+        OperandKind.PcRel => "PcRel"
+        OperandKind.RegShift => "RegShift"
+        OperandKind.RegPair => "RegPair"
+        OperandKind.VecReg => {
+            if op.lane >= 0 { "VecLane" } else { "VecArr" }
+        }
+        OperandKind.VecList => "VecList"
+        OperandKind.RegList => "RegList"
+    }
+}
+
+/// Produce canonical `(opcode, operand-shape)` descriptor string for an instruction.
+pub pure fn describe_inst_form(arch Arch, ins AsmInst) Text {
+    let tb = text.TextBuilder.new()
+    tb.push(ins.mnemonic)
+    tb.push("(")
+    var i = 0
+    while i < len(ins.operands) {
+        if i > 0 { tb.push(",") }
+        tb.push(describe_operand_shape(arch, ins.operands[i]))
+        i += 1
+    }
+    tb.push(")")
+    tb.finish()
+}

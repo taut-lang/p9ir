@@ -8,7 +8,7 @@ on:
 
 jobs:
   verify-and-test:
-    name: Taut Verify + AOT/Kova Tests + 87 Alive2 Z3 Proofs (${{ matrix.os }})
+    name: Taut Verify + AOT/Kova/JIT Tests + 125 Alive2 Z3 Proofs (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     strategy:
@@ -39,12 +39,13 @@ jobs:
           taut check cmd/p9ir
           taut check proofs/p9ir_proofs.taut --strict-overflow
 
-      - name: Pure-Taut unit test suite (LLVM AOT live=0 + Kova native)
+      - name: Pure-Taut unit test suite (LLVM AOT live=0 + Kova native + Cranelift JIT live=0)
         run: |
           taut test . --backend aot
           taut test . --backend kova
+          taut test . --backend jit
 
-      - name: Build CLI & Run 87 Kova Alive2 64-bit Z3 Equivalence Proofs (5 Arches)
+      - name: Build CLI & Run 125 Kova Alive2 64-bit Z3 Equivalence Proofs (5 Arches)
         run: |
           set -euo pipefail
           mkdir -p build/tv
@@ -74,39 +75,48 @@ jobs:
             PROOFS=$((PROOFS + 1))
           }
 
-          # 1. ARM64 & AMD64 == Go Reference + ARM64 == AMD64 (40 proofs)
-          for fn in ReverseBytes64 RotateLeft64 RotateRight64 Add64Carry Sub64Borrow Min64 Abs64 AtomicXchg64 AtomicXadd64 AtomicCas64 Equal8 Compare8; do
+          # 1. ARM64 & AMD64 == Go Reference + ARM64 == AMD64 (63 proofs: SHA3 VEOR3/VBCAX == AVX-512 VPTERNLOGQ!)
+          for fn in ReverseBytes64 RotateLeft64 RotateRight64 Add64Carry Sub64Borrow Min64 Abs64 AtomicXchg64 AtomicXadd64 AtomicCas64 Equal8 Compare8 Xor3_64 Bcax64 Andn64; do
             verify_eq arm64_ref examples/verify_equiv/go_reference.kir build/tv/arm64_tv.kir "$fn"
             verify_eq amd64_ref examples/verify_equiv/go_reference.kir build/tv/amd64_tv.kir "$fn"
             verify_eq arm64_amd64 build/tv/arm64_tv.kir build/tv/amd64_tv.kir "$fn"
           done
-          verify_eq arm64_ref examples/verify_equiv/go_reference.kir build/tv/arm64_tv.kir AtomicLoad64
+          for fn in AtomicLoad64 Rax1_64 Xar13_64 Extr17_64 Movk64 LdpwSum64; do
+            verify_eq arm64_ref examples/verify_equiv/go_reference.kir build/tv/arm64_tv.kir "$fn"
+          done
+          for fn in TernlogMaj64 TernlogCh64 Rorx19_64 BitTest64 BitSet64 BitReset64 Imul3Const64 Paddd2_64 VpcmpuqEq; do
+            verify_eq amd64_ref examples/verify_equiv/go_reference.kir build/tv/amd64_tv.kir "$fn"
+          done
           for fn in LeadingZeros64 TrailingZeros64 MulHi64; do
             verify_eq arm64_amd64 build/tv/arm64_tv.kir build/tv/amd64_tv.kir "$fn"
           done
 
-          # 2. RISC-V64 == Go Reference (11) + RISC-V64 == ARM64/AMD64 (15) = 26 proofs
-          for fn in ReverseBytes64 RotateLeft64 RotateRight64 Add64Carry Sub64Borrow Min64 Abs64 AtomicXchg64 AtomicXadd64 Equal8 Compare8; do
+          # 2. RISC-V64 == Go Reference (15) + RISC-V64 == ARM64/AMD64 (18) = 33 proofs (RV64GC + Zbb + RVV 1.0)
+          for fn in ReverseBytes64 RotateLeft64 RotateRight64 Add64Carry Sub64Borrow Min64 Abs64 AtomicXchg64 AtomicXadd64 Equal8 Compare8 Andn64 Rorx19_64 RvVidFirstNonZero RvVmv4rEqualBytes; do
             verify_eq riscv64_ref examples/verify_equiv/go_reference.kir build/tv/riscv64_tv.kir "$fn"
           done
-          for fn in ReverseBytes64 RotateLeft64 RotateRight64 LeadingZeros64 TrailingZeros64 MulHi64 Add64Carry Sub64Borrow Min64 Abs64 AtomicXchg64 AtomicXadd64 Equal8 Compare8; do
+          for fn in ReverseBytes64 RotateLeft64 RotateRight64 LeadingZeros64 TrailingZeros64 MulHi64 Add64Carry Sub64Borrow Min64 Abs64 AtomicXchg64 AtomicXadd64 Equal8 Compare8 Andn64; do
             verify_eq riscv64_arm64 build/tv/riscv64_tv.kir build/tv/arm64_tv.kir "$fn"
           done
-          verify_eq riscv64_amd64 build/tv/riscv64_tv.kir build/tv/amd64_tv.kir OnesCount64
+          for fn in OnesCount64 Andn64 Rorx19_64; do
+            verify_eq riscv64_amd64 build/tv/riscv64_tv.kir build/tv/amd64_tv.kir "$fn"
+          done
 
-          # 3. ARM32 (ARMv7) == Go 32-bit Reference (12 proofs)
-          for fn in ReverseBytes32 RotateRight32 RotateLeft32 Add32Carry Sub32Borrow Min32 Abs32 MulHi32 BitClear32 ShiftAdd32 Equal4 Compare4; do
+          # 3. ARM32 (ARMv7) == Go 32-bit Reference (15 proofs: DIVUHW, MULAWT, R1<<2(R0) scaled mem!)
+          for fn in ReverseBytes32 RotateRight32 RotateLeft32 Add32Carry Sub32Borrow Min32 Abs32 MulHi32 BitClear32 ShiftAdd32 Equal4 Compare4 Divuhw32 Mulawt32 ScaledMemLoad32; do
             verify_eq arm32_ref examples/verify_equiv/go_reference.kir build/tv/arm_tv.kir "$fn"
           done
 
-          # 4. WebAssembly == Go Reference (6) + Wasm == ARM64/AMD64 (3) = 9 proofs
-          for fn in RotateLeft64 RotateRight64 Sub64Borrow Min64 Abs64 Equal8; do
+          # 4. WebAssembly == Go Reference (9) + Wasm == ARM64/AMD64 (5) = 14 proofs (Not, RET0, cross-arch Andn64)
+          for fn in RotateLeft64 RotateRight64 Sub64Borrow Min64 Abs64 Equal8 LogicalNot64 WasmRet0Move Andn64; do
             verify_eq wasm_ref examples/verify_equiv/go_reference.kir build/tv/wasm_tv.kir "$fn"
           done
-          for fn in LeadingZeros64 TrailingZeros64; do
+          for fn in LeadingZeros64 TrailingZeros64 Andn64; do
             verify_eq wasm_arm64 build/tv/wasm_tv.kir build/tv/arm64_tv.kir "$fn"
           done
-          verify_eq wasm_amd64 build/tv/wasm_tv.kir build/tv/amd64_tv.kir OnesCount64
+          for fn in OnesCount64 Andn64; do
+            verify_eq wasm_amd64 build/tv/wasm_tv.kir build/tv/amd64_tv.kir "$fn"
+          done
 
-          echo "ALL ${PROOFS}/87 ALIVE2 Z3 EQUIVALENCE PROOFS PASSED (unsat)!"
-          test "$PROOFS" -eq 87
+          echo "ALL ${PROOFS}/125 ALIVE2 Z3 EQUIVALENCE PROOFS PASSED (100% unsat)!"
+          test "$PROOFS" -eq 125

@@ -358,35 +358,35 @@ fn test_arm64_and_amd64_fp_and_data_table_lowering() {
 
 @test
 fn test_fail_closed_unsupported_op_for_crypto_and_avx() {
-    let sha_s = join_lines([
+    let sm4_s = join_lines([
             "#include \"textflag.h\"",
-            "TEXT ·blockSHA2(SB),NOSPLIT,$0",
-            "    SHA256H V9.S4, V3, V2",
+            "TEXT ·blockSM4(SB),NOSPLIT,$0",
+            "    SM4E V1.S4, V0.S4",
             "    RET",
     ])
 
-    match translate_arm64("sha256", sha_s) {
+    match translate_arm64("sm4", sm4_s) {
         Ok(_) => { assert false }
         Err(e) => {
             assert e.is_unsupported_op()
-            assert e.mnemonic == "SHA256H"
+            assert e.mnemonic == "SM4E"
             assert e.line == 3
             assert e.format().contains("UnsupportedOp")
         }
     }
 
-    let avx_s = join_lines([
+    let amx_s = join_lines([
             "#include \"textflag.h\"",
-            "TEXT ·avxKernel(SB),NOSPLIT,$0",
-            "    VPBROADCASTB X0, Y1",
+            "TEXT ·amxKernel(SB),NOSPLIT,$0",
+            "    TDPBF16PS X0, X1, X2",
             "    RET",
     ])
 
-    match translate_amd64("avx", avx_s) {
+    match translate_amd64("amx", amx_s) {
         Ok(_) => { assert false }
         Err(e) => {
             assert e.is_unsupported_op()
-            assert e.mnemonic == "VPBROADCASTB"
+            assert e.mnemonic == "TDPBF16PS"
             assert e.line == 3
         }
     }
@@ -397,7 +397,13 @@ fn test_opspec_single_source_5arch() {
     let sp_a64 = lookup_op_spec(Arch.Arm64, "ADDS")
     assert sp_a64.supported && sp_a64.family == OpFamily.Alu && sp_a64.flags_written == FL_ALL
     let sp_sha = lookup_op_spec(Arch.Arm64, "SHA256H")
-    assert !sp_sha.supported && sp_sha.family == OpFamily.Crypto && sp_sha.feature == FEAT_CRYPTO
+    assert sp_sha.supported && sp_sha.family == OpFamily.Crypto && sp_sha.feature == FEAT_CRYPTO
+    let sp_sm4 = lookup_op_spec(Arch.Arm64, "SM4E")
+    assert !sp_sm4.supported && sp_sm4.family == OpFamily.Crypto && sp_sm4.feature == FEAT_CRYPTO
+    let sp_tern = lookup_op_spec(Arch.Amd64, "VPTERNLOGQ")
+    assert sp_tern.supported && sp_tern.feature == FEAT_AVX512
+    let sp_amx = lookup_op_spec(Arch.Amd64, "TDPBF16PS")
+    assert !sp_amx.supported && sp_amx.feature == FEAT_AVX512
 
     let sp_rv = lookup_op_spec(Arch.Riscv64, "VSETVLI")
     assert sp_rv.supported && sp_rv.feature == FEAT_RVV
@@ -619,6 +625,161 @@ fn test_wasm_stack_control_flow_and_simd128_lowering() {
             assert len(res.funcs) == 3
             assert res.kir.contains("intrin.ffloor.f64")
             assert res.kir.contains("add.wrap.i64")
+        }
+        Err(_) => { assert false }
+    }
+}
+
+@test
+fn test_format_descriptors_and_scan_coverage() {
+    let src = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·Sha3Step(SB),NOSPLIT,$0-32",
+            "    MOVD a+0(FP), R0",
+            "    VMOV R0, V0.D[0]",
+            "    VEOR3 V0.B16, V1.B16, V2.B16, V3.B16",
+            "    RET",
+    ])
+    let rep = scan_asm_source(Arch.Arm64, "sha3_scan.s", src)
+    assert rep.parsed
+    assert rep.translated
+    assert rep.total_insts == 4
+    assert rep.supported_insts == 4
+    assert len(rep.unique_formats) == 4
+    assert len(rep.supported_formats) == 4
+    assert rep.unique_formats[0] == "MOVD(FpSlot,Reg)"
+    assert rep.unique_formats[1] == "VMOV(Reg,VecLane)"
+    assert rep.unique_formats[2] == "VEOR3(VecArr,VecArr,VecArr,VecArr)"
+}
+
+@test
+fn test_m22_arm64_sha3_and_amd64_avx512_x87_mmx() {
+    let a64_s = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·Arm64M22(SB),NOSPLIT,$0-32",
+            "    MOVD a+0(FP), R0",
+            "    MOVD b+8(FP), R1",
+            "    MOVD c+16(FP), R2",
+            "    VMOV R0, V0.D[0]",
+            "    VMOV R1, V1.D[0]",
+            "    VMOV R2, V2.D[0]",
+            "    VEOR3 V0.B16, V1.B16, V2.B16, V3.B16",
+            "    VBCAX V2.B16, V1.B16, V0.B16, V4.B16",
+            "    VRAX1 V1.D2, V0.D2, V5.D2",
+            "    VXAR $13, V1.D2, V0.D2, V6.D2",
+            "    VMOV V6.D[0], R0",
+            "    MOVD R0, ret+24(FP)",
+            "    RET",
+    ])
+    match translate_arm64("arm64_m22", a64_s) {
+        Ok(res) => {
+            assert len(res.funcs) == 1
+            assert res.kir.contains("xor.i64")
+        }
+        Err(_) => { assert false }
+    }
+
+    let x64_s = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·Amd64Avx512(SB),NOSPLIT,$0-32",
+            "    MOVQ a+0(FP), X0",
+            "    MOVQ b+8(FP), X1",
+            "    MOVQ c+16(FP), X2",
+            "    VPTERNLOGQ $0x96, X2, X1, X0",
+            "    VPCMPUQ $0, X1, X0, K1",
+            "    KMOVQ K1, AX",
+            "    VPOPCNTB X0, X3",
+            "    MOVQ AX, ret+24(FP)",
+            "    RET",
+    ])
+    match translate_amd64("amd64_m22", x64_s) {
+        Ok(res) => {
+            assert len(res.funcs) == 1
+            assert res.kir.contains("intrin.popcnt.i64")
+        }
+        Err(_) => { assert false }
+    }
+
+    let x87_s = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·Floor386Mmx(SB),NOSPLIT,$8-16",
+            "    MOVL ptr+0(FP), AX",
+            "    MOVQ (AX), M0",
+            "    MOVQ M0, 0(SP)",
+            "    FMOVD 0(SP), F0",
+            "    FSTCW 0(SP)",
+            "    FLDCW 0(SP)",
+            "    FRNDINT",
+            "    FMOVDP F0, ret+8(FP)",
+            "    EMMS",
+            "    RET",
+    ])
+    match translate_386("x87_m22", x87_s) {
+        Ok(res) => {
+            assert len(res.funcs) == 1
+            assert res.kir.contains("intrin.ffloor.f64")
+        }
+        Err(_) => { assert false }
+    }
+}
+
+@test
+fn test_m22_riscv64_rvv_arm32_and_wasm_formats() {
+    let rv_s = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·RvM22(SB),NOSPLIT,$0-24",
+            "    MOV ptr+0(FP), A0",
+            "    MOV stride+8(FP), A1",
+            "    VLSSEG4E32V (A0), A1, V0",
+            "    VIDV V8",
+            "    VMV4RV V0, V4",
+            "    VADDVV V4, V8, V12",
+            "    MOV A0, ret+16(FP)",
+            "    RET",
+    ])
+    match translate_riscv64("rv_m22", rv_s) {
+        Ok(res) => { assert len(res.funcs) == 1 }
+        Err(_) => { assert false }
+    }
+
+    let arm_s = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·ArmM22(SB),NOSPLIT,$0-16",
+            "    MOVW a+0(FP), R0",
+            "    MOVW b+4(FP), R1",
+            "    MOVW acc+8(FP), R2",
+            "    DIVUHW R1, R0, R3",
+            "    MULAWT R0, R1, R2, R4",
+            "    MOVW R1<<2(R0), R5",
+            "    ADD R4, R3, R0",
+            "    ADD R5, R0, R0",
+            "    MOVW R0, ret+12(FP)",
+            "    RET",
+    ])
+    match translate_arm32("arm_m22", arm_s) {
+        Ok(res) => {
+            assert len(res.funcs) == 1
+            assert res.kir.contains("udiv.i64")
+        }
+        Err(_) => { assert false }
+    }
+
+    let wasm_s = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·WasmM22(SB),NOSPLIT,$0-16",
+            "    F64Const $0xfffffffffffff800p0",
+            "    F64Const $0.",
+            "    F64Ne",
+            "    Not",
+            "    Drop",
+            "    MOVD x+0(FP), RET0",
+            "    MOVD RET0, ret+8(FP)",
+            "    RET",
+    ])
+    match translate_wasm("wasm_m22", wasm_s) {
+        Ok(res) => {
+            assert len(res.funcs) == 1
+            assert res.kir.contains("fcmp.oeq.i1")
         }
         Err(_) => { assert false }
     }

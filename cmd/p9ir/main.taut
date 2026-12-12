@@ -183,6 +183,8 @@ record ArchScanAgg {
     insts_supported  Int
     mn_all           collections.Set[Text]
     mn_supported     collections.Set[Text]
+    fmt_all          collections.Set[Text]
+    fmt_supported    collections.Set[Text]
     mn_unsup_counts  collections.Map[Text, Int]
 }
 
@@ -197,6 +199,8 @@ impl ArchScanAgg {
             insts_supported = 0,
             mn_all = collections.Set[Text].new(),
             mn_supported = collections.Set[Text].new(),
+            fmt_all = collections.Set[Text].new(),
+            fmt_supported = collections.Set[Text].new(),
             mn_unsup_counts = collections.Map[Text, Int].new(),
         }
     }
@@ -334,6 +338,16 @@ fn run_scan(argv List[Text]) Int {
             }
             mi += 1
         }
+        var fmi = 0
+        while fmi < len(rep.unique_formats) {
+            agg.fmt_all.insert(rep.unique_formats[fmi])
+            fmi += 1
+        }
+        var sfi = 0
+        while sfi < len(rep.supported_formats) {
+            agg.fmt_supported.insert(rep.supported_formats[sfi])
+            sfi += 1
+        }
         var ui = 0
         while ui < len(rep.unsupported_mns) {
             let u = rep.unsupported_mns[ui]
@@ -349,19 +363,28 @@ fn run_scan(argv List[Text]) Int {
         if verbose && !rep.translated {
             io.println(f"  MISS [{arch_goarch_name(arch)}] {path} -> {rep.error_msg}")
         }
+        if verbose && len(rep.unsupported_mns) > 0 {
+            var u_i = 0
+            while u_i < len(rep.unsupported_mns) {
+                io.println(f"  UNSPEC [{arch_goarch_name(arch)}] {path} -> {rep.unsupported_mns[u_i]}")
+                u_i += 1
+            }
+        }
         fi += 1
     }
 
     io.println(f"p9ir {p9ir.P9IR_VERSION} GOROOT Plan 9 `.s` Coverage Scan: {root_dir}")
-    io.println("---------------------------------------------------------------------------------------")
-    io.println("ARCH      FILES   PARSED    TRANSLATED       MNEMONICS (UNIQ)      INST OCCURRENCES")
-    io.println("---------------------------------------------------------------------------------------")
+    io.println("------------------------------------------------------------------------------------------------------------")
+    io.println("ARCH      FILES   PARSED    TRANSLATED       MNEMONICS (UNIQ)      FORMATS (OP,SHAPE)    INST OCCURRENCES")
+    io.println("------------------------------------------------------------------------------------------------------------")
 
     var tot_files = 0
     var tot_parsed = 0
     var tot_trans = 0
     var tot_insts = 0
     var tot_supp_insts = 0
+    var tot_fmts = 0
+    var tot_supp_fmts = 0
 
     var ai = 0
     while ai < len(aggs) {
@@ -370,20 +393,24 @@ fn run_scan(argv List[Text]) Int {
             let an = arch_goarch_name(ag.arch)
             let mn_tot = ag.mn_all.len()
             let mn_sup = ag.mn_supported.len()
+            let fmt_tot = ag.fmt_all.len()
+            let fmt_sup = ag.fmt_supported.len()
             io.println(
-                f"{an}  files={ag.files_total}  parsed={ag.files_parsed} ({pct_str(ag.files_parsed, ag.files_total)})  translated={ag.files_translated}/{ag.files_total} ({pct_str(ag.files_translated, ag.files_total)})  mns={mn_sup}/{mn_tot} ({pct_str(mn_sup, mn_tot)})  insts={ag.insts_supported}/{ag.insts_total} ({pct_str(ag.insts_supported, ag.insts_total)})"
+                f"{an}  files={ag.files_total}  parsed={ag.files_parsed} ({pct_str(ag.files_parsed, ag.files_total)})  translated={ag.files_translated}/{ag.files_total} ({pct_str(ag.files_translated, ag.files_total)})  mns={mn_sup}/{mn_tot} ({pct_str(mn_sup, mn_tot)})  fmts={fmt_sup}/{fmt_tot} ({pct_str(fmt_sup, fmt_tot)})  insts={ag.insts_supported}/{ag.insts_total} ({pct_str(ag.insts_supported, ag.insts_total)})"
             )
             tot_files += ag.files_total
             tot_parsed += ag.files_parsed
             tot_trans += ag.files_translated
             tot_insts += ag.insts_total
             tot_supp_insts += ag.insts_supported
+            tot_fmts += fmt_tot
+            tot_supp_fmts += fmt_sup
         }
         ai += 1
     }
-    io.println("---------------------------------------------------------------------------------------")
+    io.println("------------------------------------------------------------------------------------------------------------")
     io.println(
-        f"TOTAL  files={tot_files}  parsed={tot_parsed} ({pct_str(tot_parsed, tot_files)})  translated={tot_trans}/{tot_files} ({pct_str(tot_trans, tot_files)})  insts={tot_supp_insts}/{tot_insts} ({pct_str(tot_supp_insts, tot_insts)})"
+        f"TOTAL  files={tot_files}  parsed={tot_parsed} ({pct_str(tot_parsed, tot_files)})  translated={tot_trans}/{tot_files} ({pct_str(tot_trans, tot_files)})  fmts={tot_supp_fmts}/{tot_fmts} ({pct_str(tot_supp_fmts, tot_fmts)})  insts={tot_supp_insts}/{tot_insts} ({pct_str(tot_supp_insts, tot_insts)})"
     )
     0
 }

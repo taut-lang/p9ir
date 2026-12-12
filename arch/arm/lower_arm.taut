@@ -91,6 +91,16 @@ record Arm32Lower {
 
 impl Arm32Lower {
     fn read_gpr(inout self, name Text, line Int, mn Text) Result[Int, P9Error] {
+        if name == "CPSR" {
+            let n = self.fb.shl_i64_imm(self.fb.load_slot_i64(self.flag_n), 31)
+            let z = self.fb.shl_i64_imm(self.fb.load_slot_i64(self.flag_z), 30)
+            let c = self.fb.shl_i64_imm(self.fb.load_slot_i64(self.flag_c), 29)
+            let v = self.fb.shl_i64_imm(self.fb.load_slot_i64(self.flag_v), 28)
+            return Ok(self.fb.or_i64(self.fb.or_i64(n, z), self.fb.or_i64(c, v)))
+        }
+        if name == "FPCR" || name == "FPSR" {
+            return Ok(self.fb.const_i64(0))
+        }
         let idx = arm32_gpr_index(name)
         if idx >= 0 && idx < 16 {
             return Ok(self.fb.load_slot_i64(self.gpr_slots[idx]))
@@ -99,6 +109,17 @@ impl Arm32Lower {
     }
 
     fn write_gpr(inout self, name Text, val Int, line Int, mn Text) Result[Bool, P9Error] {
+        if name == "CPSR" {
+            let c1 = self.fb.const_i64(1)
+            self.fb.store_slot_i64(self.flag_n, self.fb.and_i64(self.fb.lshr_i64_imm(val, 31), c1))
+            self.fb.store_slot_i64(self.flag_z, self.fb.and_i64(self.fb.lshr_i64_imm(val, 30), c1))
+            self.fb.store_slot_i64(self.flag_c, self.fb.and_i64(self.fb.lshr_i64_imm(val, 29), c1))
+            self.fb.store_slot_i64(self.flag_v, self.fb.and_i64(self.fb.lshr_i64_imm(val, 28), c1))
+            return Ok(true)
+        }
+        if name == "FPCR" || name == "FPSR" {
+            return Ok(true)
+        }
         let idx = arm32_gpr_index(name)
         if idx >= 0 && idx < 16 {
             self.fb.store_slot_i64(self.gpr_slots[idx], val)
@@ -669,6 +690,45 @@ impl Arm32Lower {
             discard self.write_gpr(ops[3].reg, r, line, raw_mn)?
             return Ok(true)
         }
+        if base == "MULAWT" {
+            // Go Plan 9 ARM `MULAWT a, b, acc, dst` (`SMMLA`): `dst = ((int64(int32(a)) * int64(int32(b))) >> 32) + acc`
+            if nops != 4 || ops[3].kind != OperandKind.Reg {
+                return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "MULAWT requires 4 operands"))
+            }
+            let a = self.fb.sext32_i64(self.eval_scalar32(ops[0], line, raw_mn)?)
+            let b = self.fb.sext32_i64(self.eval_scalar32(ops[1], line, raw_mn)?)
+            let acc = self.eval_scalar32(ops[2], line, raw_mn)?
+            let prod = self.fb.mul_i64(a, b)
+            let hi = self.fb.ashr_i64_imm(prod, 32)
+            let r = self.fb.zext32_i64(self.fb.add_i64(hi, acc))
+            discard self.write_gpr(ops[3].reg, r, line, raw_mn)?
+            return Ok(true)
+        }
+        if base == "DIVUHW" {
+            // ARMv7 hardware UDIV: `DIVUHW divisor, numerator, dst` (returns 0 on divide-by-zero)
+            if nops != 3 || ops[2].kind != OperandKind.Reg {
+                return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "DIVUHW requires divisor, numerator, dst"))
+            }
+            let d = self.fb.zext32_i64(self.eval_scalar32(ops[0], line, raw_mn)?)
+            let n = self.fb.zext32_i64(self.eval_scalar32(ops[1], line, raw_mn)?)
+            let z0 = self.fb.const_i64(0)
+            let c1 = self.fb.const_i64(1)
+            let is_z = self.fb.icmp("eq", d, z0)
+            let safe_d = self.fb.select_i64(is_z, c1, d)
+            let q = self.fb.udiv_i64(n, safe_d)
+            let res = self.fb.zext32_i64(self.fb.select_i64(is_z, z0, q))
+            discard self.write_gpr(ops[2].reg, res, line, raw_mn)?
+            return Ok(true)
+        }
+        if base == "MRC" {
+            // ARMv7 coprocessor read (`MRC 15, 0, Rd, C13, C0, 3` -> TLS pointer!)
+            if nops >= 3 && ops[2].kind == OperandKind.Reg {
+                let tls_v = self.fb.load_slot_i64(self.tls_slot)
+                discard self.write_gpr(ops[2].reg, tls_v, line, raw_mn)?
+                return Ok(true)
+            }
+            return Ok(true)
+        }
         if base == "MULLU" || base == "MULL" || base == "MULALU" || base == "MULAL" {
             if nops != 3 || ops[2].kind != OperandKind.RegPair {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "MULLU/MULALU requires s1, s2, (Rhi, Rlo)"))
@@ -751,6 +811,19 @@ impl Arm32Lower {
                 return self.lower_tailjump(target, mb)
             }
             if target.kind == OperandKind.Reg && (target.reg == "LR" || target.reg == "R14") {
+                self.emit_epilogue_ret()
+                return Ok(true)
+            }
+            if target.kind == OperandKind.Reg || target.kind == OperandKind.Mem {
+                let fn_addr = if target.kind == OperandKind.Reg {
+                    self.read_gpr(target.reg, line, raw_mn)?
+                } else {
+                    self.eval_mem_addr(target, false, false, line, raw_mn)?
+                }
+                let r0 = self.fb.load_slot_i64(self.gpr_slots[0])
+                let r1 = self.fb.load_slot_i64(self.gpr_slots[1])
+                let res = self.fb.emit_call_indirect(KirTy.I64, fn_addr, [r0, r1])
+                self.fb.store_slot_i64(self.gpr_slots[0], res)
                 self.emit_epilogue_ret()
                 return Ok(true)
             }

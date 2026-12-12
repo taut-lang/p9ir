@@ -132,8 +132,12 @@ impl Arm64Lower {
                 discard self.write_gpr(dst.reg, bits)?
                 return Ok(true)
             }
-            if src.kind == core.OperandKind.FloatImm && dst_fp && (src.reg == "0.0" || src.reg == "0") {
-                discard self.write_fp(dst.reg, self.fb.const_i64(0))?
+            if src.kind == core.OperandKind.FloatImm && dst_fp {
+                discard self.write_fp(dst.reg, self.fb.const_f64_lit_bits(src.reg))?
+                return Ok(true)
+            }
+            if src.kind == core.OperandKind.Imm && dst_fp {
+                discard self.write_fp(dst.reg, self.fb.const_i64(src.imm))?
                 return Ok(true)
             }
         }
@@ -165,7 +169,13 @@ impl Arm64Lower {
             if nops != 2 {
                 return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FCMPD requires 2 operands"))
             }
-            let s1 = self.read_fp(ops[0].reg)?
+            let s1 = if ops[0].kind == core.OperandKind.FloatImm {
+                self.fb.const_f64_lit_bits(ops[0].reg)
+            } else if ops[0].kind == core.OperandKind.Imm {
+                self.fb.const_i64(ops[0].imm)
+            } else {
+                self.read_fp(ops[0].reg)?
+            }
             let s2 = self.read_fp(ops[1].reg)?
             let eq = self.fb.fp_cmp_f64("oeq", s2, s1)
             let lt = self.fb.fp_cmp_f64("olt", s2, s1)
@@ -178,6 +188,32 @@ impl Arm64Lower {
         }
 
         if mn == "VLD1" || mn == "VLD1.P" {
+            if nops == 2 && ops[1].kind == core.OperandKind.VecReg {
+                // Single-lane load: `VLD1.P 8(R0), V2.D[0]`, `VLD1.P 4(R0), V2.S[2]`, `VLD1.P 2(R0), V2.H[6]`, `VLD1.P 1(R0), V2.B[14]`
+                let dst = ops[1]
+                let ew = match dst.arrange { "D" => 8, "S" => 4, "H" => 2, _ => 1 }
+                let addr = self.eval_mem_addr(ops[0], mn == "VLD1.P", false, line, mn)?
+                let v = self.fb.load_mem_i64(addr, ew, false)
+                let (cur_lo, cur_hi) = self.read_vec(dst.reg)?
+                let ln = if dst.lane >= 0 { dst.lane } else { 0 }
+                if ew == 8 {
+                    if ln == 0 { discard self.write_vec(dst.reg, v, cur_hi)? }
+                    else { discard self.write_vec(dst.reg, cur_lo, v)? }
+                } else {
+                    let bits = ew * 8
+                    let mask_v = if ew == 4 { 4294967295 } else if ew == 2 { 65535 } else { 255 }
+                    let per_half = if ew == 4 { 2 } else if ew == 2 { 4 } else { 8 }
+                    let sh = (ln & (per_half - 1)) * bits
+                    let clr = self.fb.not_i64(self.fb.shl_i64_imm(self.fb.const_i64(mask_v), sh))
+                    let ins_v = self.fb.shl_i64_imm(self.fb.and_i64(v, self.fb.const_i64(mask_v)), sh)
+                    if ln < per_half {
+                        discard self.write_vec(dst.reg, self.fb.or_i64(self.fb.and_i64(cur_lo, clr), ins_v), cur_hi)?
+                    } else {
+                        discard self.write_vec(dst.reg, cur_lo, self.fb.or_i64(self.fb.and_i64(cur_hi, clr), ins_v))?
+                    }
+                }
+                return Ok(true)
+            }
             if nops != 2 || ops[1].kind != core.OperandKind.VecList {
                 return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VLD1 expects mem, [V...]"))
             }
@@ -245,6 +281,39 @@ impl Arm64Lower {
                     discard self.write_vec(dst.reg, lo, if dst.arrange == "S2" { self.fb.const_i64(0) } else { hi })?
                     return Ok(true)
                 }
+                if dst.arrange == "S" && dst.lane >= 0 && dst.lane <= 3 {
+                    let (cur_lo, cur_hi) = self.read_vec(dst.reg)?
+                    let m32 = self.fb.const_i64(4294967295)
+                    let w32 = self.fb.zext32_i64(sv)
+                    let nlo = if dst.lane == 0 {
+                        self.fb.or_i64(self.fb.and_i64(cur_lo, self.fb.not_i64(m32)), w32)
+                    } else if dst.lane == 1 {
+                        self.fb.or_i64(self.fb.and_i64(cur_lo, m32), self.fb.shl_i64_imm(w32, 32))
+                    } else { cur_lo }
+                    let nhi = if dst.lane == 2 {
+                        self.fb.or_i64(self.fb.and_i64(cur_hi, self.fb.not_i64(m32)), w32)
+                    } else if dst.lane == 3 {
+                        self.fb.or_i64(self.fb.and_i64(cur_hi, m32), self.fb.shl_i64_imm(w32, 32))
+                    } else { cur_hi }
+                    discard self.write_vec(dst.reg, nlo, nhi)?
+                    return Ok(true)
+                }
+                if (dst.arrange == "B" || dst.arrange == "H") && dst.lane >= 0 {
+                    let (cur_lo, cur_hi) = self.read_vec(dst.reg)?
+                    let is_h = dst.arrange == "H"
+                    let bits = if is_h { 16 } else { 8 }
+                    let mask_v = if is_h { 65535 } else { 255 }
+                    let per_half = if is_h { 4 } else { 8 }
+                    let sh = (dst.lane % per_half) * bits
+                    let clr = self.fb.not_i64(self.fb.shl_i64_imm(self.fb.const_i64(mask_v), sh))
+                    let ins_v = self.fb.shl_i64_imm(self.fb.and_i64(sv, self.fb.const_i64(mask_v)), sh)
+                    if dst.lane < per_half {
+                        discard self.write_vec(dst.reg, self.fb.or_i64(self.fb.and_i64(cur_lo, clr), ins_v), cur_hi)?
+                    } else {
+                        discard self.write_vec(dst.reg, cur_lo, self.fb.or_i64(self.fb.and_i64(cur_hi, clr), ins_v))?
+                    }
+                    return Ok(true)
+                }
                 if dst.arrange == "D2" || dst.arrange == "D" {
                     if dst.lane == 0 {
                         let (_, cur_hi) = self.read_vec(dst.reg)?
@@ -260,13 +329,35 @@ impl Arm64Lower {
             }
             if src.kind == core.OperandKind.VecReg && dst.kind == core.OperandKind.Reg {
                 let (lo, hi) = self.read_vec(src.reg)?
-                let v = if src.arrange == "D" && src.lane == 1 { hi } else { lo }
-                discard self.write_gpr(dst.reg, v)?
+                let v = if src.arrange == "D" && src.lane == 1 {
+                    hi
+                } else if src.arrange == "S" && src.lane >= 0 {
+                    let w = if src.lane < 2 { lo } else { hi }
+                    if (src.lane & 1) == 0 { self.fb.zext32_i64(w) } else { self.fb.lshr_i64_imm(w, 32) }
+                } else {
+                    lo
+                }
+                if core.arm64_vec_index(dst.reg) >= 0 {
+                    discard self.write_vec(dst.reg, v, self.fb.const_i64(0))?
+                } else {
+                    discard self.write_gpr(dst.reg, v)?
+                }
                 return Ok(true)
             }
             if src.kind == core.OperandKind.VecReg && dst.kind == core.OperandKind.VecReg {
                 let (lo, hi) = self.read_vec(src.reg)?
                 discard self.write_vec(dst.reg, lo, hi)?
+                return Ok(true)
+            }
+            if src.kind == core.OperandKind.Reg && dst.kind == core.OperandKind.Reg
+                && core.arm64_vec_index(dst.reg) >= 0 {
+                if core.arm64_vec_index(src.reg) >= 0 {
+                    let (lo, hi) = self.read_vec(src.reg)?
+                    discard self.write_vec(dst.reg, lo, hi)?
+                } else {
+                    let v = self.read_gpr(src.reg)?
+                    discard self.write_vec(dst.reg, v, self.fb.const_i64(0))?
+                }
                 return Ok(true)
             }
         }
@@ -384,8 +475,10 @@ impl Arm64Lower {
         line Int,
         mn Text
     ) Result[Bool, core.P9Error] {
-        // Indirect call `BL (R11)`
-        if target.kind == core.OperandKind.Mem && target.imm == 0 && target.reg2.len() == 0 {
+        // Indirect call `BL (R11)` or `BL R3`
+        if target.kind == core.OperandKind.Reg
+            || (target.kind == core.OperandKind.Mem && target.imm == 0 && target.reg2.len() == 0)
+        {
             let fn_addr = self.read_gpr(target.reg)?
             let a0 = self.fb.load_slot_i64(self.gpr_slots[0])
             let a1 = self.fb.load_slot_i64(self.gpr_slots[1])
@@ -448,6 +541,112 @@ impl Arm64Lower {
                 mb.add_extern(core.KirExternDecl { name = callee_sym, param_tys = [], ret_tys = [core.KirTy.I64], cc = "c", is_variadic = false })
                 let r = self.fb.emit_call(core.KirTy.I64, callee_sym, [])
                 self.fb.store_slot_i64(self.gpr_slots[0], r)
+                Ok(true)
+            }
+        }
+    }
+
+    fn lower_arm64_tailjump(
+        inout self,
+        target core.Operand,
+        inout mb core.KirModuleBuilder,
+        line Int,
+        mn Text
+    ) Result[Bool, core.P9Error] {
+        // Check Darwin `libc_*` tailcall
+        if self.ctx.darwin_libc && target.reg.starts_with("libc_") {
+            match core.resolve_darwin_libc_sym(target.reg) {
+                Some(dsig) => {
+                    mb.add_extern(core.KirExternDecl {
+                            name = dsig.c_sym,
+                            param_tys = dsig.param_tys,
+                            ret_tys = dsig.ret_tys,
+                            cc = "c",
+                            is_variadic = dsig.is_variadic,
+                    })
+                    var cargs List[Int] = []
+                    var ai = 0
+                    while ai < len(dsig.param_tys) {
+                        let raw = self.fb.load_slot_i64(self.gpr_slots[ai])
+                        cargs.push(self.fb.coerce_i64_to_ty(raw, dsig.param_tys[ai]))
+                        ai += 1
+                    }
+                    let r = self.fb.emit_call(
+                        if len(dsig.ret_tys) > 0 { dsig.ret_tys[0] } else { core.KirTy.Void },
+                        dsig.c_sym,
+                        cargs
+                    )
+                    if r >= 0 {
+                        let as_i64 = self.fb.coerce_ty_to_i64(r, dsig.ret_tys[0])
+                        self.fb.store_slot_i64(self.gpr_slots[0], as_i64)
+                    }
+                    self.emit_epilogue_ret()
+                    return Ok(true)
+                }
+                None => {}
+            }
+        }
+
+        // Tail-jump to another Go/Plan 9 function
+        let callee_sym = core.sanitize_kir_sym(target.reg, target.is_local, self.ctx.pkg_prefix)
+        match self.ctx.known_sigs.get(callee_sym) {
+            Some(csig) => {
+                var cargs List[Int] = []
+                if csig.abi == core.GoAbi.Abi0 && self.sig.abi == core.GoAbi.Abi0
+                    && len(csig.params) == len(self.sig.params) {
+                    var pi = 0
+                    while pi < len(csig.params) {
+                        let ps = csig.params[pi]
+                        let p = self.fb.ptr_add_imm(self.fp_frame_ptr, ps.offset)
+                        let raw = self.fb.load_mem_ptr(p, ps.size, false)
+                        cargs.push(self.fb.coerce_i64_to_ty(raw, ps.ty))
+                        pi += 1
+                    }
+                } else {
+                    var pi = 0
+                    while pi < len(csig.params) {
+                        let ridx = if csig.params[pi].reg_idx >= 0 { csig.params[pi].reg_idx } else { pi }
+                        let raw = self.fb.load_slot_i64(self.gpr_slots[ridx])
+                        cargs.push(self.fb.coerce_i64_to_ty(raw, csig.params[pi].ty))
+                        pi += 1
+                    }
+                }
+                if core.abi_slot_tys_match(csig.rets, self.sig.rets) {
+                    self.fb.emit_tailcall(callee_sym, cargs)
+                } else {
+                    let rty = if len(csig.rets) > 0 { csig.rets[0] } else { core.AbiSlot { name = "", offset = 0, ty = core.KirTy.Void, size = 0, is_ret = true, reg_idx = 0 } }
+                    let r = self.fb.emit_call(rty.ty, callee_sym, cargs)
+                    if r >= 0 {
+                        let v64 = self.fb.coerce_ty_to_i64(r, rty.ty)
+                        self.fb.store_slot_i64(self.gpr_slots[0], v64)
+                        if self.sig.abi == core.GoAbi.Abi0 && len(self.sig.rets) > 0 {
+                            let rp = self.fb.ptr_add_imm(self.fp_frame_ptr, self.sig.rets[0].offset)
+                            self.fb.store_mem_ptr(rp, v64, self.sig.rets[0].size)
+                        }
+                    }
+                    self.emit_epilogue_ret()
+                }
+                Ok(true)
+            }
+            None => {
+                var ptys List[core.KirTy] = []
+                var rtys List[core.KirTy] = []
+                var cargs List[Int] = []
+                var pi = 0
+                while pi < len(self.sig.params) {
+                    ptys.push(self.sig.params[pi].ty)
+                    let ridx = if self.sig.params[pi].reg_idx >= 0 { self.sig.params[pi].reg_idx } else { pi }
+                    let raw = self.fb.load_slot_i64(self.gpr_slots[ridx])
+                    cargs.push(self.fb.coerce_i64_to_ty(raw, self.sig.params[pi].ty))
+                    pi += 1
+                }
+                var ri = 0
+                while ri < len(self.sig.rets) {
+                    rtys.push(self.sig.rets[ri].ty)
+                    ri += 1
+                }
+                mb.add_extern(core.KirExternDecl { name = callee_sym, param_tys = ptys, ret_tys = rtys, cc = "c", is_variadic = false })
+                self.fb.emit_tailcall(callee_sym, cargs)
                 Ok(true)
             }
         }

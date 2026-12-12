@@ -144,3 +144,87 @@ TEXT ·Compare8(SB),NOSPLIT,$0-24
 	CNEG	LO, R0, R0
 	MOVD	R0, ret+16(FP)
 	RET
+
+
+// =========================================================================
+// M2.2 ARM64 SHA3, EXTR, MOVK, LDPW & BIC Routines
+// =========================================================================
+
+// Go 1.25 SHA3 VEOR3: a ^ b ^ c
+TEXT ·Xor3_64(SB),NOSPLIT,$0-32
+	MOVD	a+0(FP), R0
+	MOVD	b+8(FP), R1
+	MOVD	c+16(FP), R2
+	VMOV	R0, V0.D[0]
+	VMOV	R1, V1.D[0]
+	VMOV	R2, V2.D[0]
+	VEOR3	V0.B16, V1.B16, V2.B16, V3.B16
+	VMOV	V3.D[0], R0
+	MOVD	R0, ret+24(FP)
+	RET
+
+// Go 1.25 SHA3 VBCAX: a ^ (b & ~c)
+TEXT ·Bcax64(SB),NOSPLIT,$0-32
+	MOVD	a+0(FP), R0
+	MOVD	b+8(FP), R1
+	MOVD	c+16(FP), R2
+	VMOV	R0, V0.D[0]
+	VMOV	R1, V1.D[0]
+	VMOV	R2, V2.D[0]
+	VBCAX	V2.B16, V1.B16, V0.B16, V3.B16
+	VMOV	V3.D[0], R0
+	MOVD	R0, ret+24(FP)
+	RET
+
+// Go 1.25 SHA3 VRAX1: a ^ ROL64(b, 1)
+TEXT ·Rax1_64(SB),NOSPLIT,$0-24
+	MOVD	a+0(FP), R0
+	MOVD	b+8(FP), R1
+	VMOV	R0, V0.D[0]
+	VMOV	R1, V1.D[0]
+	VRAX1	V1.D2, V0.D2, V2.D2
+	VMOV	V2.D[0], R0
+	MOVD	R0, ret+16(FP)
+	RET
+
+// Go 1.25 SHA3 VXAR $13: ROR64(a ^ b, 13)
+TEXT ·Xar13_64(SB),NOSPLIT,$0-24
+	MOVD	a+0(FP), R0
+	MOVD	b+8(FP), R1
+	VMOV	R0, V0.D[0]
+	VMOV	R1, V1.D[0]
+	VXAR	$13, V1.D2, V0.D2, V2.D2
+	VMOV	V2.D[0], R0
+	MOVD	R0, ret+16(FP)
+	RET
+
+// ARM64 EXTR $17, lo, hi, Rd
+TEXT ·Extr17_64(SB),NOSPLIT,$0-24
+	MOVD	lo+0(FP), R0
+	MOVD	hi+8(FP), R1
+	EXTR	$17, R0, R1, R0
+	MOVD	R0, ret+16(FP)
+	RET
+
+// ARM64 MOVK $(0x1234<<16), R0
+TEXT ·Movk64(SB),NOSPLIT,$0-16
+	MOVD	x+0(FP), R0
+	MOVK	$(0x1234<<16), R0
+	MOVD	R0, ret+8(FP)
+	RET
+
+// ARM64 LDPW (R0), (R1, R2); ADD R2, R1, R0
+TEXT ·LdpwSum64(SB),NOSPLIT,$0-16
+	MOVD	ptr+0(FP), R0
+	LDPW	(R0), (R1, R2)
+	ADD	R2, R1, R0
+	MOVD	R0, ret+8(FP)
+	RET
+
+// ARM64 BIC (~a) & b
+TEXT ·Andn64(SB),NOSPLIT,$0-24
+	MOVD	a+0(FP), R0
+	MOVD	b+8(FP), R1
+	BIC	R0, R1, R0
+	MOVD	R0, ret+16(FP)
+	RET
