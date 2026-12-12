@@ -527,10 +527,12 @@ impl Arm64Lower {
                 } else {
                     raw
                 }
-                let (rlo, rhi) = if has_p {
-                    self.sve_apply_pred(pm, ew, true, v64, v64, v64, v64)
-                } else {
-                    (v64, v64)
+                var rlo = v64
+                var rhi = v64
+                if has_p {
+                    let pred_r = self.sve_apply_pred(pm, ew, true, v64, v64, v64, v64)
+                    rlo = pred_r.0
+                    rhi = pred_r.1
                 }
                 self.write_zreg(dst.reg, rlo, rhi)
                 return Ok(true)
@@ -547,10 +549,12 @@ impl Arm64Lower {
                 let base_a = if ti == 0 { addr } else { self.fb.add_i64(addr, self.fb.const_i64(ti * 16)) }
                 let lo = self.fb.load_mem_i64(base_a, 8, false)
                 let hi = self.fb.load_mem_i64(self.fb.add_i64(base_a, self.fb.const_i64(8)), 8, false)
-                let (rlo, rhi) = if has_p {
-                    self.sve_apply_pred(pm, ew, true, lo, hi, lo, hi)
-                } else {
-                    (lo, hi)
+                var rlo = lo
+                var rhi = hi
+                if has_p {
+                    let pred_r = self.sve_apply_pred(pm, ew, true, lo, hi, lo, hi)
+                    rlo = pred_r.0
+                    rhi = pred_r.1
                 }
                 self.write_zreg(targets[ti], rlo, rhi)
                 ti += 1
@@ -669,13 +673,24 @@ impl Arm64Lower {
                 }
                 oi += 1
             }
-            let (slo, shi) = if core.arm64_sve_z_index(src_op.reg) >= 0 {
-                self.read_zreg(src_op.reg)
+            var slo = 0
+            var shi = 0
+            if core.arm64_sve_z_index(src_op.reg) >= 0 {
+                let zv = self.read_zreg(src_op.reg)
+                slo = zv.0
+                shi = zv.1
             } else {
                 let sv = self.eval_scalar_op(src_op, line, mn)?
-                (sv, sv)
+                slo = sv
+                shi = sv
             }
-            let (rlo, rhi) = if has_p { self.sve_apply_pred(pm, ew, is_z, dlo, dhi, slo, shi) } else { (slo, shi) }
+            var rlo = slo
+            var rhi = shi
+            if has_p {
+                let pred_r = self.sve_apply_pred(pm, ew, is_z, dlo, dhi, slo, shi)
+                rlo = pred_r.0
+                rhi = pred_r.1
+            }
             self.write_zreg(dst.reg, rlo, rhi)
             return Ok(true)
         }
@@ -701,28 +716,42 @@ impl Arm64Lower {
                 oi += 1
             }
             let op0 = if len(data_ops) >= 1 { data_ops[0] } else { dst }
-            let (a_lo, a_hi) = if op0.kind == core.OperandKind.Imm {
+            var a_lo = 0
+            var a_hi = 0
+            if op0.kind == core.OperandKind.Imm {
                 let c = self.fb.const_i64(op0.imm)
-                (c, c)
+                a_lo = c
+                a_hi = c
             } else {
-                self.read_zreg(op0.reg)
+                let av = self.read_zreg(op0.reg)
+                a_lo = av.0
+                a_hi = av.1
             }
-            let (b_lo, b_hi) = if len(data_ops) >= 2 && core.arm64_sve_z_index(data_ops[1].reg) >= 0 {
-                self.read_zreg(data_ops[1].reg)
-            } else {
-                (dlo, dhi)
+            var b_lo = dlo
+            var b_hi = dhi
+            if len(data_ops) >= 2 && core.arm64_sve_z_index(data_ops[1].reg) >= 0 {
+                let bv = self.read_zreg(data_ops[1].reg)
+                b_lo = bv.0
+                b_hi = bv.1
             }
-            let (nlo, nhi) = if mn == "ZAND" {
-                (self.fb.and_i64(b_lo, a_lo), self.fb.and_i64(b_hi, a_hi))
+            var nlo = 0
+            var nhi = 0
+            if mn == "ZAND" {
+                nlo = self.fb.and_i64(b_lo, a_lo)
+                nhi = self.fb.and_i64(b_hi, a_hi)
             } else if mn == "ZORR" {
-                (self.fb.or_i64(b_lo, a_lo), self.fb.or_i64(b_hi, a_hi))
+                nlo = self.fb.or_i64(b_lo, a_lo)
+                nhi = self.fb.or_i64(b_hi, a_hi)
             } else if mn == "ZEOR" {
-                (self.fb.xor_i64(b_lo, a_lo), self.fb.xor_i64(b_hi, a_hi))
+                nlo = self.fb.xor_i64(b_lo, a_lo)
+                nhi = self.fb.xor_i64(b_hi, a_hi)
             } else if mn == "ZBIC" {
-                (self.fb.and_i64(b_lo, self.fb.not_i64(a_lo)), self.fb.and_i64(b_hi, self.fb.not_i64(a_hi)))
+                nlo = self.fb.and_i64(b_lo, self.fb.not_i64(a_lo))
+                nhi = self.fb.and_i64(b_hi, self.fb.not_i64(a_hi))
             } else if mn == "ZBDEP" || mn == "BDEP" || mn == "ZBEXT" || mn == "BEXT" {
                 let is_ext = mn == "ZBEXT" || mn == "BEXT"
-                (self.sve_bdep_bext_64(b_lo, a_lo, is_ext), self.sve_bdep_bext_64(b_hi, a_hi, is_ext))
+                nlo = self.sve_bdep_bext_64(b_lo, a_lo, is_ext)
+                nhi = self.sve_bdep_bext_64(b_hi, a_hi, is_ext)
             } else {
                 let kind = if mn == "ZADD" || mn == "ZSQADD" || mn == "ZUQADD" { 0 }
                 else if mn == "ZSUB" || mn == "ZSQSUB" || mn == "ZUQSUB" { 1 }
@@ -734,9 +763,16 @@ impl Arm64Lower {
                 else if mn == "ZLSL" { 7 }
                 else if mn == "ZLSR" { 8 }
                 else { 9 }
-                (self.sve_lane_bin64(b_lo, a_lo, ew, kind), self.sve_lane_bin64(b_hi, a_hi, ew, kind))
+                nlo = self.sve_lane_bin64(b_lo, a_lo, ew, kind)
+                nhi = self.sve_lane_bin64(b_hi, a_hi, ew, kind)
             }
-            let (rlo, rhi) = if has_p { self.sve_apply_pred(pm, ew, is_z, dlo, dhi, nlo, nhi) } else { (nlo, nhi) }
+            var rlo = nlo
+            var rhi = nhi
+            if has_p {
+                let pred_r = self.sve_apply_pred(pm, ew, is_z, dlo, dhi, nlo, nhi)
+                rlo = pred_r.0
+                rhi = pred_r.1
+            }
             self.write_zreg(dst.reg, rlo, rhi)
             return Ok(true)
         }
@@ -756,18 +792,38 @@ impl Arm64Lower {
             }
             let (slo, shi) = self.read_zreg(src_op.reg)
             let z0 = self.fb.const_i64(0)
-            let (nlo, nhi) = match mn {
-                "ZNOT" => (self.fb.not_i64(slo), self.fb.not_i64(shi))
-                "ZNEG" => (self.sve_lane_bin64(z0, slo, ew, 1), self.sve_lane_bin64(z0, shi, ew, 1))
-                "ZABS" => (
-                    self.fb.select_i64(self.fb.icmp("slt", slo, z0), self.fb.sub_i64(z0, slo), slo),
-                    self.fb.select_i64(self.fb.icmp("slt", shi, z0), self.fb.sub_i64(z0, shi), shi)
-                )
-                "ZCLZ" => (self.fb.clz64(slo), self.fb.clz64(shi))
-                "ZCNT" => (self.fb.popcnt64(slo), self.fb.popcnt64(shi))
-                _ => (self.fb.bitrev64(slo), self.fb.bitrev64(shi))
+            var nlo = 0
+            var nhi = 0
+            if mn == "ZNOT" {
+                nlo = self.fb.not_i64(slo)
+                nhi = self.fb.not_i64(shi)
+            } else if mn == "ZNEG" {
+                nlo = self.sve_lane_bin64(z0, slo, ew, 1)
+                nhi = self.sve_lane_bin64(z0, shi, ew, 1)
+            } else if mn == "ZABS" {
+                let lt0 = self.fb.icmp("slt", slo, z0)
+                let neg0 = self.fb.sub_i64(z0, slo)
+                nlo = self.fb.select_i64(lt0, neg0, slo)
+                let lt1 = self.fb.icmp("slt", shi, z0)
+                let neg1 = self.fb.sub_i64(z0, shi)
+                nhi = self.fb.select_i64(lt1, neg1, shi)
+            } else if mn == "ZCLZ" {
+                nlo = self.fb.clz64(slo)
+                nhi = self.fb.clz64(shi)
+            } else if mn == "ZCNT" {
+                nlo = self.fb.popcnt64(slo)
+                nhi = self.fb.popcnt64(shi)
+            } else {
+                nlo = self.fb.bitrev64(slo)
+                nhi = self.fb.bitrev64(shi)
             }
-            let (rlo, rhi) = if has_p { self.sve_apply_pred(pm, ew, is_z, dlo, dhi, nlo, nhi) } else { (nlo, nhi) }
+            var rlo = nlo
+            var rhi = nhi
+            if has_p {
+                let pred_r = self.sve_apply_pred(pm, ew, is_z, dlo, dhi, nlo, nhi)
+                rlo = pred_r.0
+                rhi = pred_r.1
+            }
             self.write_zreg(dst.reg, rlo, rhi)
             return Ok(true)
         }
@@ -826,7 +882,8 @@ impl Arm64Lower {
                 let (m_lo, m_hi) = self.read_zreg(ops[0].reg)
                 let (n_lo, n_hi) = self.read_zreg(ops[1].reg)
                 let is_hi = mn.ends_with("2")
-                let (rlo, rhi) = if is_hi { (n_hi, m_hi) } else { (n_lo, m_lo) }
+                let rlo = if is_hi { n_hi } else { n_lo }
+                let rhi = if is_hi { m_hi } else { m_lo }
                 self.write_zreg(ops[2].reg, rlo, rhi)
             }
             return Ok(true)
@@ -835,11 +892,16 @@ impl Arm64Lower {
             if nops >= 3 {
                 let ew = self.sve_elem_bytes(ops, mn)
                 let (has_p, pm, _) = self.sve_find_pred(ops)
-                let (a_lo, a_hi) = if ops[0].kind == core.OperandKind.Imm {
+                var a_lo = 0
+                var a_hi = 0
+                if ops[0].kind == core.OperandKind.Imm {
                     let c = self.fb.const_i64(ops[0].imm)
-                    (c, c)
+                    a_lo = c
+                    a_hi = c
                 } else {
-                    self.read_zreg(ops[0].reg)
+                    let av = self.read_zreg(ops[0].reg)
+                    a_lo = av.0
+                    a_hi = av.1
                 }
                 let (b_lo, b_hi) = self.read_zreg(ops[1].reg)
                 let pred = if mn.contains("EQ") || mn == "ZMATCH" { "eq" }
@@ -881,47 +943,68 @@ impl Arm64Lower {
             let (has_p, pm, is_z) = self.sve_find_pred(ops)
             let (dlo, dhi) = self.read_zreg(dst.reg)
             let (alo, ahi) = self.read_zreg(ops[0].reg)
-            let (blo, bhi) = if nops >= 3
-                && core.arm64_sve_z_index(ops[1].reg) >= 0 { self.read_zreg(ops[1].reg) } else { (dlo, dhi) }
-            let (nlo, nhi) = if mn == "ZFADD" {
-                (self.fb.fp_binop_f64("fadd", blo, alo), self.fb.fp_binop_f64("fadd", bhi, ahi))
+            var blo = dlo
+            var bhi = dhi
+            if nops >= 3 && core.arm64_sve_z_index(ops[1].reg) >= 0 {
+                let bv = self.read_zreg(ops[1].reg)
+                blo = bv.0
+                bhi = bv.1
+            }
+            var nlo = 0
+            var nhi = 0
+            if mn == "ZFADD" {
+                nlo = self.fb.fp_binop_f64("fadd", blo, alo)
+                nhi = self.fb.fp_binop_f64("fadd", bhi, ahi)
             } else if mn == "ZFSUB" {
-                (self.fb.fp_binop_f64("fsub", blo, alo), self.fb.fp_binop_f64("fsub", bhi, ahi))
+                nlo = self.fb.fp_binop_f64("fsub", blo, alo)
+                nhi = self.fb.fp_binop_f64("fsub", bhi, ahi)
             } else if mn == "ZFMUL" {
-                (self.fb.fp_binop_f64("fmul", blo, alo), self.fb.fp_binop_f64("fmul", bhi, ahi))
+                nlo = self.fb.fp_binop_f64("fmul", blo, alo)
+                nhi = self.fb.fp_binop_f64("fmul", bhi, ahi)
             } else if mn == "ZFDIV" {
-                (self.fb.fp_binop_f64("fdiv", blo, alo), self.fb.fp_binop_f64("fdiv", bhi, ahi))
+                nlo = self.fb.fp_binop_f64("fdiv", blo, alo)
+                nhi = self.fb.fp_binop_f64("fdiv", bhi, ahi)
             } else if mn == "ZFABS" {
-                (self.fb.fp_abs_f64(alo), self.fb.fp_abs_f64(ahi))
+                nlo = self.fb.fp_abs_f64(alo)
+                nhi = self.fb.fp_abs_f64(ahi)
             } else if mn == "ZFNEG" {
-                (self.fb.fp_neg_f64(alo), self.fb.fp_neg_f64(ahi))
+                nlo = self.fb.fp_neg_f64(alo)
+                nhi = self.fb.fp_neg_f64(ahi)
             } else if mn == "ZFSQRT" {
-                (self.fb.fp_sqrt_f64(alo), self.fb.fp_sqrt_f64(ahi))
+                nlo = self.fb.fp_sqrt_f64(alo)
+                nhi = self.fb.fp_sqrt_f64(ahi)
             } else if mn == "ZFMLA" || mn == "ZFMAD" {
-                (
-                    self.fb.fp_binop_f64("fadd", dlo, self.fb.fp_binop_f64("fmul", blo, alo)),
-                    self.fb.fp_binop_f64("fadd", dhi, self.fb.fp_binop_f64("fmul", bhi, ahi))
-                )
+                let p0 = self.fb.fp_binop_f64("fmul", blo, alo)
+                let p1 = self.fb.fp_binop_f64("fmul", bhi, ahi)
+                nlo = self.fb.fp_binop_f64("fadd", dlo, p0)
+                nhi = self.fb.fp_binop_f64("fadd", dhi, p1)
             } else if mn == "ZFMLS" || mn == "ZFMSB" {
-                (
-                    self.fb.fp_binop_f64("fsub", dlo, self.fb.fp_binop_f64("fmul", blo, alo)),
-                    self.fb.fp_binop_f64("fsub", dhi, self.fb.fp_binop_f64("fmul", bhi, ahi))
-                )
+                let p0 = self.fb.fp_binop_f64("fmul", blo, alo)
+                let p1 = self.fb.fp_binop_f64("fmul", bhi, ahi)
+                nlo = self.fb.fp_binop_f64("fsub", dlo, p0)
+                nhi = self.fb.fp_binop_f64("fsub", dhi, p1)
             } else if mn == "ZFMAX" || mn == "ZFMAXNM" {
-                (
-                    self.fb.select_i64(self.fb.fp_cmp_f64("ogt", blo, alo), blo, alo),
-                    self.fb.select_i64(self.fb.fp_cmp_f64("ogt", bhi, ahi), bhi, ahi)
-                )
+                let gt0 = self.fb.fp_cmp_f64("ogt", blo, alo)
+                let gt1 = self.fb.fp_cmp_f64("ogt", bhi, ahi)
+                nlo = self.fb.select_i64(gt0, blo, alo)
+                nhi = self.fb.select_i64(gt1, bhi, ahi)
             } else if mn == "ZFMIN" || mn == "ZFMINNM" {
-                (
-                    self.fb.select_i64(self.fb.fp_cmp_f64("olt", blo, alo), blo, alo),
-                    self.fb.select_i64(self.fb.fp_cmp_f64("olt", bhi, ahi), bhi, ahi)
-                )
+                let lt0 = self.fb.fp_cmp_f64("olt", blo, alo)
+                let lt1 = self.fb.fp_cmp_f64("olt", bhi, ahi)
+                nlo = self.fb.select_i64(lt0, blo, alo)
+                nhi = self.fb.select_i64(lt1, bhi, ahi)
             } else {
                 let r_op = if mn == "ZFRINTM" { "ffloor" } else if mn == "ZFRINTP" { "fceil" } else if mn == "ZFRINTZ" { "ftrunc" } else { "frint" }
-                (self.fb.fp_unary_f64(r_op, alo), self.fb.fp_unary_f64(r_op, ahi))
+                nlo = self.fb.fp_unary_f64(r_op, alo)
+                nhi = self.fb.fp_unary_f64(r_op, ahi)
             }
-            let (rlo, rhi) = if has_p { self.sve_apply_pred(pm, 8, is_z, dlo, dhi, nlo, nhi) } else { (nlo, nhi) }
+            var rlo = nlo
+            var rhi = nhi
+            if has_p {
+                let pred_r = self.sve_apply_pred(pm, 8, is_z, dlo, dhi, nlo, nhi)
+                rlo = pred_r.0
+                rhi = pred_r.1
+            }
             self.write_zreg(dst.reg, rlo, rhi)
             return Ok(true)
         }

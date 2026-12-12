@@ -61,17 +61,34 @@ impl WasmLower {
     }
 
     fn v128_sat_clip(inout self, v Int, lane_bits Int, is_signed Bool) Int {
-        let (min_v, max_v) = if lane_bits == 8 {
-            if is_signed { (-128, 127) } else { (0, 255) }
+        var min_v = 0
+        var max_v = 4294967295
+        if lane_bits == 8 {
+            if is_signed {
+                min_v = -128
+                max_v = 127
+            } else {
+                min_v = 0
+                max_v = 255
+            }
         } else if lane_bits == 16 {
-            if is_signed { (-32768, 32767) } else { (0, 65535) }
-        } else {
-            if is_signed { (-2147483648, 2147483647) } else { (0, 4294967295) }
+            if is_signed {
+                min_v = -32768
+                max_v = 32767
+            } else {
+                min_v = 0
+                max_v = 65535
+            }
+        } else if is_signed {
+            min_v = -2147483648
+            max_v = 2147483647
         }
         let cmin = self.fb.const_i64(min_v)
         let cmax = self.fb.const_i64(max_v)
-        let hi_c = self.fb.select_i64(self.fb.icmp("sgt", v, cmax), cmax, v)
-        self.fb.select_i64(self.fb.icmp("slt", hi_c, cmin), cmin, hi_c)
+        let gt_max = self.fb.icmp("sgt", v, cmax)
+        let hi_c = self.fb.select_i64(gt_max, cmax, v)
+        let lt_min = self.fb.icmp("slt", hi_c, cmin)
+        self.fb.select_i64(lt_min, cmin, hi_c)
     }
 
     fn v128_f32_unary(inout self, op Text, a32 Int) Int {
@@ -442,11 +459,19 @@ impl WasmLower {
             "V128Load8Splat" | "V128Load16Splat" | "V128Load32Splat" | "V128Load64Splat" => {
                 let base = self.pop_scalar()
                 let addr = if off != 0 { self.fb.add_i64(base, self.fb.const_i64(off)) } else { base }
-                let (w, nlanes) = match mn {
-                    "V128Load8Splat" => (1, 16)
-                    "V128Load16Splat" => (2, 8)
-                    "V128Load32Splat" => (4, 4)
-                    _ => (8, 2)
+                var w = 8
+                var nlanes = 2
+                if mn == "V128Load8Splat" {
+                    w = 1
+                    nlanes = 16
+                }
+                else if mn == "V128Load16Splat" {
+                    w = 2
+                    nlanes = 8
+                }
+                else if mn == "V128Load32Splat" {
+                    w = 4
+                    nlanes = 4
                 }
                 let v = self.fb.load_mem_i64(addr, w, false)
                 var out List[Int] = []
@@ -464,9 +489,19 @@ impl WasmLower {
                 let base = self.pop_scalar()
                 let addr = if off != 0 { self.fb.add_i64(base, self.fb.const_i64(off)) } else { base }
                 let is_s = mn.ends_with("S")
-                let (sw, dw, nlanes) = if mn.starts_with("V128Load8x8") { (1, 16, 8) }
-                else if mn.starts_with("V128Load16x4") { (2, 32, 4) }
-                else { (4, 64, 2) }
+                var sw = 4
+                var dw = 64
+                var nlanes = 2
+                if mn.starts_with("V128Load8x8") {
+                    sw = 1
+                    dw = 16
+                    nlanes = 8
+                }
+                else if mn.starts_with("V128Load16x4") {
+                    sw = 2
+                    dw = 32
+                    nlanes = 4
+                }
                 var out List[Int] = []
                 var i = 0
                 while i < nlanes {
@@ -482,9 +517,19 @@ impl WasmLower {
                 let (lo, hi) = self.pop_v128()
                 let base = self.pop_scalar()
                 let addr = if off != 0 { self.fb.add_i64(base, self.fb.const_i64(off)) } else { base }
-                let (w, nlanes) = match mn {
-                    "V128Load8Lane" => (1, 16), "V128Load16Lane" => (2, 8)
-                    "V128Load32Lane" => (4, 4), _ => (8, 2)
+                var w = 8
+                var nlanes = 2
+                if mn == "V128Load8Lane" {
+                    w = 1
+                    nlanes = 16
+                }
+                else if mn == "V128Load16Lane" {
+                    w = 2
+                    nlanes = 8
+                }
+                else if mn == "V128Load32Lane" {
+                    w = 4
+                    nlanes = 4
                 }
                 let lane = if nops >= 2 { ops[1].imm & (nlanes - 1) } else { 0 }
                 let lv = self.fb.load_mem_i64(addr, w, false)
@@ -502,9 +547,19 @@ impl WasmLower {
                 let (lo, hi) = self.pop_v128()
                 let base = self.pop_scalar()
                 let addr = if off != 0 { self.fb.add_i64(base, self.fb.const_i64(off)) } else { base }
-                let (w, nlanes) = match mn {
-                    "V128Store8Lane" => (1, 16), "V128Store16Lane" => (2, 8)
-                    "V128Store32Lane" => (4, 4), _ => (8, 2)
+                var w = 8
+                var nlanes = 2
+                if mn == "V128Store8Lane" {
+                    w = 1
+                    nlanes = 16
+                }
+                else if mn == "V128Store16Lane" {
+                    w = 2
+                    nlanes = 8
+                }
+                else if mn == "V128Store32Lane" {
+                    w = 4
+                    nlanes = 4
                 }
                 let lane = if nops >= 2 { ops[1].imm & (nlanes - 1) } else { 0 }
                 let lv = self.v128_get_lane(lo, hi, w * 8, lane, false)
@@ -525,11 +580,20 @@ impl WasmLower {
             "V128And" | "V128AndNot" | "V128Or" | "V128Xor" => {
                 let (b_lo, b_hi) = self.pop_v128()
                 let (a_lo, a_hi) = self.pop_v128()
-                let (r_lo, r_hi) = match mn {
-                    "V128And" => (self.fb.and_i64(a_lo, b_lo), self.fb.and_i64(a_hi, b_hi))
-                    "V128AndNot" => (self.fb.and_i64(a_lo, self.fb.not_i64(b_lo)), self.fb.and_i64(a_hi, self.fb.not_i64(b_hi)))
-                    "V128Or" => (self.fb.or_i64(a_lo, b_lo), self.fb.or_i64(a_hi, b_hi))
-                    _ => (self.fb.xor_i64(a_lo, b_lo), self.fb.xor_i64(a_hi, b_hi))
+                var r_lo = 0
+                var r_hi = 0
+                if mn == "V128And" {
+                    r_lo = self.fb.and_i64(a_lo, b_lo)
+                    r_hi = self.fb.and_i64(a_hi, b_hi)
+                } else if mn == "V128AndNot" {
+                    r_lo = self.fb.and_i64(a_lo, self.fb.not_i64(b_lo))
+                    r_hi = self.fb.and_i64(a_hi, self.fb.not_i64(b_hi))
+                } else if mn == "V128Or" {
+                    r_lo = self.fb.or_i64(a_lo, b_lo)
+                    r_hi = self.fb.or_i64(a_hi, b_hi)
+                } else {
+                    r_lo = self.fb.xor_i64(a_lo, b_lo)
+                    r_hi = self.fb.xor_i64(a_hi, b_hi)
                 }
                 self.push_v128(r_lo, r_hi)
                 Ok(true)
@@ -899,7 +963,13 @@ impl WasmLower {
         }
         if suf == "RelaxedDotI8x16I7x16S" || suf == "RelaxedDotI8x16I7x16AddS" {
             let is_add = suf == "RelaxedDotI8x16I7x16AddS"
-            let (c_lo, c_hi) = if is_add { self.pop_v128() } else { (z0, z0) }
+            var c_lo = z0
+            var c_hi = z0
+            if is_add {
+                let popped = self.pop_v128()
+                c_lo = popped.0
+                c_hi = popped.1
+            }
             let (b_lo, b_hi) = self.pop_v128()
             let (a_lo, a_hi) = self.pop_v128()
             var out List[Int] = []

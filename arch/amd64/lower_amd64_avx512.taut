@@ -486,9 +486,18 @@ impl Amd64Lower {
             var q = 0
             while q < nq {
                 if q < lanes {
-                    let (ma, mb_v, add_v) = if is_132 { (d[q], s2[q], s1[q]) }
-                    else if is_213 { (s1[q], d[q], s2[q]) }
-                    else { (s1[q], s2[q], d[q]) }
+                    var ma = s1[q]
+                    var mb_v = s2[q]
+                    var add_v = d[q]
+                    if is_132 {
+                        ma = d[q]
+                        mb_v = s2[q]
+                        add_v = s1[q]
+                    } else if is_213 {
+                        ma = s1[q]
+                        mb_v = d[q]
+                        add_v = s2[q]
+                    }
                     var prod = self.fb.fp_binop_f64("fmul", ma, mb_v)
                     if is_neg_prod { prod = self.fb.fp_neg_f64(prod) }
                     let r = self.fb.fp_binop_f64(if is_sub { "fsub" } else { "fadd" }, prod, add_v)

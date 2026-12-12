@@ -71,7 +71,12 @@ jobs:
             local tag="$1" lhs="$2" rhs="$3" fn="$4"
             local smt="build/tv/eq_${tag}_${fn}.smt2"
             kova verify-equiv "$lhs" "$rhs" --fn "$fn" --out "$smt"
-            test "$(z3 -T:10 "$smt")" = "unsat"
+            local res
+            res=$(z3 -T:10 "$smt")
+            if [ "$res" != "unsat" ]; then
+              echo "FAIL ${tag}/${fn}: ${res}"
+              exit 1
+            fi
             PROOFS=$((PROOFS + 1))
           }
 
