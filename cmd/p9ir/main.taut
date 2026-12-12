@@ -1,33 +1,51 @@
-// cmd/p9ir/main.taut — Standalone `p9ir` CLI (Plan 9 `.s` -> Kova KIR v0.1 Direct Translator)
+// cmd/p9ir/main.taut — Standalone `p9ir` CLI (5-Arch Plan 9 `.s` -> Kova KIR + GOROOT Scanner)
 //
 // Usage:
-//   p9ir translate <input.s> [--arch arm64|amd64] [-o <out.kir>] [--pkg <prefix>]
-//                            [-D NAME[=VAL]] [--tv] [--no-darwin-libc]
-//   p9ir check     <input.s> [--arch arm64|amd64] [-D NAME[=VAL]] [--tv]
+//   p9ir translate <input.s> [--arch arm64|amd64|386|riscv64|arm|wasm] [-o <out.kir>]
+//                            [--pkg <prefix>] [-D NAME[=VAL]] [--tv] [--no-darwin-libc]
+//   p9ir check     <input.s> [--arch arm64|amd64|386|riscv64|arm|wasm] [-D NAME[=VAL]] [--tv]
+//   p9ir scan      <goroot_src> [--arch all|arm64|amd64|386|riscv64|arm|wasm] [--verbose]
 //   p9ir --version | version | --help | help
 
+import std.collections
 import std.os.fs
 import std.os.io
 import std.text
 import p9ir
+import core.*
 
 fn print_usage() {
-    io.println(f"p9ir {p9ir.P9IR_VERSION} — Pure-Taut Go Plan 9 (.s) Assembly -> Kova KIR v0.1 Translator")
-    io.println("Zero external assembler · Fail-closed UnsupportedOp · Kova Alive2 Z3 Equivalence Ready")
+    io.println(f"p9ir {p9ir.P9IR_VERSION} — Pure-Taut 5-Arch Go Plan 9 (.s) Assembly -> Kova KIR v0.1 Translator")
+    io.println("Architectures: arm64, amd64, 386, riscv64, arm (ARMv7), wasm (SIMD128)")
     io.println("")
     io.println("USAGE:")
-    io.println("  p9ir translate <input.s> [--arch arm64|amd64] [-o <out.kir>] [--pkg <prefix>]")
-    io.println("                           [-D NAME[=VAL]] [--tv] [--no-darwin-libc]")
-    io.println("  p9ir check     <input.s> [--arch arm64|amd64] [-D NAME[=VAL]] [--tv]")
+    io.println("  p9ir translate <input.s> [--arch arm64|amd64|386|riscv64|arm|wasm] [-o <out.kir>]")
+    io.println("                           [--pkg <prefix>] [-D NAME[=VAL]] [--tv] [--no-darwin-libc]")
+    io.println("  p9ir check     <input.s> [--arch arm64|amd64|386|riscv64|arm|wasm] [-D NAME[=VAL]] [--tv]")
+    io.println("  p9ir scan      <dir>     [--arch all|arm64|amd64|386|riscv64|arm|wasm] [--verbose]")
     io.println("  p9ir --version | version")
 }
 
-fn infer_arch_from_path(path Text) p9ir.Arch {
-    if path.contains("amd64") || path.contains("x86_64") {
-        p9ir.Arch.Amd64
-    } else {
-        p9ir.Arch.Arm64
+fn infer_arch_from_path(path Text) Option[Arch] {
+    if path.ends_with("_arm64.s") || path.contains("arm64") || path.contains("aarch64") {
+        return Some(Arch.Arm64)
     }
+    if path.ends_with("_amd64.s") || path.contains("amd64") || path.contains("x86_64") {
+        return Some(Arch.Amd64)
+    }
+    if path.ends_with("_386.s") || path.contains("_386_") {
+        return Some(Arch.X86_32)
+    }
+    if path.ends_with("_riscv64.s") || path.contains("riscv64") {
+        return Some(Arch.Riscv64)
+    }
+    if path.ends_with("_arm.s") || path.contains("_arm_") {
+        return Some(Arch.Arm32)
+    }
+    if path.ends_with("_wasm.s") || path.contains("_wasm_") {
+        return Some(Arch.Wasm)
+    }
+    None
 }
 
 fn parse_define_flag(raw Text) (Text, Text) {
@@ -49,10 +67,14 @@ fn run_translate_or_check(is_check Bool, argv List[Text]) Int {
         return 1
     }
     let in_path = argv[2]
-    var arch = infer_arch_from_path(in_path)
+    var arch = match infer_arch_from_path(in_path) {
+        Some(a) => a
+        None => Arch.Arm64
+    }
     var out_path = ""
     var pkg_prefix = ""
     var tv_mode = false
+    var darwin_libc_set = false
     var darwin_libc = true
     var defines List[(Text, Text)] = []
 
@@ -60,14 +82,12 @@ fn run_translate_or_check(is_check Bool, argv List[Text]) Int {
     while i < len(argv) {
         let a = argv[i]
         if a == "--arch" && i + 1 < len(argv) {
-            let v = argv[i + 1]
-            if v == "arm64" || v == "aarch64" {
-                arch = p9ir.Arch.Arm64
-            } else if v == "amd64" || v == "x86_64" {
-                arch = p9ir.Arch.Amd64
-            } else {
-                io.eprintln(f"ERR: unsupported architecture `{v}` (use arm64 or amd64)")
-                return 1
+            match parse_arch_name(argv[i + 1]) {
+                Some(parsed_a) => { arch = parsed_a }
+                None => {
+                    io.eprintln(f"ERR: unsupported architecture `{argv[i + 1]}` (use arm64|amd64|386|riscv64|arm|wasm)")
+                    return 1
+                }
             }
             i += 2
         } else if (a == "-o" || a == "--out") && i + 1 < len(argv) {
@@ -80,6 +100,7 @@ fn run_translate_or_check(is_check Bool, argv List[Text]) Int {
             tv_mode = true
             i += 1
         } else if a == "--no-darwin-libc" {
+            darwin_libc_set = true
             darwin_libc = false
             i += 1
         } else if a == "-D" && i + 1 < len(argv) {
@@ -105,7 +126,9 @@ fn run_translate_or_check(is_check Bool, argv List[Text]) Int {
     var cfg = p9ir.TranslateConfig.for_arch(arch, in_path)
     cfg.pkg_prefix = pkg_prefix
     cfg.expand_non_tv = tv_mode
-    cfg.darwin_libc = darwin_libc
+    if darwin_libc_set {
+        cfg.darwin_libc = darwin_libc
+    }
     var di = 0
     while di < len(defines) {
         let (k, v) = defines[di]
@@ -118,7 +141,7 @@ fn run_translate_or_check(is_check Bool, argv List[Text]) Int {
         Ok(res) => {
             if is_check {
                 io.println(
-                    f"OK  {in_path} (arch={arch.name()}, fns={len(res.funcs)}, blobs={len(res.data_blobs)}, externs={len(res.externs)}, trampolines={res.darwin_trampolines}, kir_insts={res.inst_count})"
+                    f"OK  {in_path} (arch={arch_goarch_name(arch)}, fns={len(res.funcs)}, blobs={len(res.data_blobs)}, externs={len(res.externs)}, trampolines={res.darwin_trampolines}, kir_insts={res.inst_count})"
                 )
                 return 0
             }
@@ -126,7 +149,7 @@ fn run_translate_or_check(is_check Bool, argv List[Text]) Int {
                 match fs.write_bytes(out_path, res.kir.to_bytes()) {
                     Ok(_) => {
                         io.println(
-                            f"OK  {in_path} -> {out_path} (fns={len(res.funcs)}, blobs={len(res.data_blobs)}, kir_insts={res.inst_count})"
+                            f"OK  {in_path} -> {out_path} (arch={arch_goarch_name(arch)}, fns={len(res.funcs)}, blobs={len(res.data_blobs)}, kir_insts={res.inst_count})"
                         )
                         0
                     }
@@ -145,6 +168,224 @@ fn run_translate_or_check(is_check Bool, argv List[Text]) Int {
             if err.is_unsupported_op() { 2 } else { 1 }
         }
     }
+}
+
+// =========================================================================
+// Pure-Taut Recursive GOROOT `.s` Coverage Scanner (`p9ir scan <dir>`)
+// =========================================================================
+
+record ArchScanAgg {
+    arch             Arch
+    files_total      Int
+    files_parsed     Int
+    files_translated Int
+    insts_total      Int
+    insts_supported  Int
+    mn_all           collections.Set[Text]
+    mn_supported     collections.Set[Text]
+    mn_unsup_counts  collections.Map[Text, Int]
+}
+
+impl ArchScanAgg {
+    fn new(arch Arch) ArchScanAgg {
+        ArchScanAgg {
+            arch,
+            files_total = 0,
+            files_parsed = 0,
+            files_translated = 0,
+            insts_total = 0,
+            insts_supported = 0,
+            mn_all = collections.Set[Text].new(),
+            mn_supported = collections.Set[Text].new(),
+            mn_unsup_counts = collections.Map[Text, Int].new(),
+        }
+    }
+}
+
+fn collect_s_files(dir Text, inout out List[Text], depth Int) {
+    if depth > 16 { return }
+    let entries = fs.read_dir(dir)
+    var i = 0
+    while i < len(entries) {
+        let name = entries[i]
+        if name == "." || name == ".." || name == ".git" || name == "testdata" || name == "vendor" {
+            i += 1
+            continue
+        }
+        let full = if dir.ends_with("/") { f"{dir}{name}" } else { f"{dir}/{name}" }
+        if fs.is_dir(full) {
+            collect_s_files(full, out, depth + 1)
+        } else if name.ends_with(".s") {
+            out.push(full)
+        }
+        i += 1
+    }
+}
+
+pure fn arch_slot_idx(a Arch) Int {
+    match a {
+        Arch.Arm64 => 0
+        Arch.Amd64 => 1
+        Arch.X86_32 => 2
+        Arch.Riscv64 => 3
+        Arch.Arm32 => 4
+        Arch.Wasm => 5
+    }
+}
+
+pure fn pct_str(num Int, den Int) Text {
+    if den <= 0 { return "  0.0%" }
+    let tenths = (num * 1000) / den
+    let whole = tenths / 10
+    let frac = tenths % 10
+    f"{whole}.{frac}%"
+}
+
+fn run_scan(argv List[Text]) Int {
+    if len(argv) < 3 {
+        io.eprintln("ERR: missing root directory path for `p9ir scan`")
+        print_usage()
+        return 1
+    }
+    let root_dir = argv[2]
+    if !fs.is_dir(root_dir) {
+        io.eprintln(f"ERR: `{root_dir}` is not a directory")
+        return 1
+    }
+
+    var filter_arch Option[Arch] = None
+    var verbose = false
+    var i = 3
+    while i < len(argv) {
+        let a = argv[i]
+        if a == "--arch" && i + 1 < len(argv) {
+            let v = argv[i + 1]
+            if v == "all" {
+                filter_arch = None
+            } else {
+                match parse_arch_name(v) {
+                    Some(pa) => { filter_arch = Some(pa) }
+                    None => {
+                        io.eprintln(f"ERR: unknown arch `{v}`")
+                        return 1
+                    }
+                }
+            }
+            i += 2
+        } else if a == "--verbose" || a == "-v" {
+            verbose = true
+            i += 1
+        } else {
+            io.eprintln(f"ERR: unknown option `{a}`")
+            return 1
+        }
+    }
+
+    var files List[Text] = []
+    collect_s_files(root_dir, files, 0)
+
+    var aggs List[ArchScanAgg] = [
+        ArchScanAgg.new(Arch.Arm64),
+        ArchScanAgg.new(Arch.Amd64),
+        ArchScanAgg.new(Arch.X86_32),
+        ArchScanAgg.new(Arch.Riscv64),
+        ArchScanAgg.new(Arch.Arm32),
+        ArchScanAgg.new(Arch.Wasm),
+    ]
+
+    var fi = 0
+    while fi < len(files) {
+        let path = files[fi]
+        let Some(arch) = infer_arch_from_path(path) else {
+            fi += 1
+            continue
+        }
+        match filter_arch {
+            Some(fa) => {
+                if fa != arch {
+                    fi += 1
+                    continue
+                }
+            }
+            None => {}
+        }
+        let src = match fs.read_bytes(path) {
+            Ok(b) => b.to_text()
+            Err(_) => {
+                fi += 1
+                continue
+            }
+        }
+        let rep = p9ir.scan_asm_source(arch, path, src)
+        let idx = arch_slot_idx(arch)
+        var agg = aggs[idx]
+        agg.files_total += 1
+        if rep.parsed { agg.files_parsed += 1 }
+        if rep.translated { agg.files_translated += 1 }
+        agg.insts_total += rep.total_insts
+        agg.insts_supported += rep.supported_insts
+
+        var mi = 0
+        while mi < len(rep.unique_mnemonics) {
+            let m = rep.unique_mnemonics[mi]
+            agg.mn_all.insert(m)
+            if lookup_op_spec(arch, m).supported {
+                agg.mn_supported.insert(m)
+            }
+            mi += 1
+        }
+        var ui = 0
+        while ui < len(rep.unsupported_mns) {
+            let u = rep.unsupported_mns[ui]
+            let prev = match agg.mn_unsup_counts.get(u) {
+                Some(c) => c
+                None => 0
+            }
+            agg.mn_unsup_counts.set(u, prev + 1)
+            ui += 1
+        }
+        aggs[idx] = agg
+
+        if verbose && !rep.translated {
+            io.println(f"  MISS [{arch_goarch_name(arch)}] {path} -> {rep.error_msg}")
+        }
+        fi += 1
+    }
+
+    io.println(f"p9ir {p9ir.P9IR_VERSION} GOROOT Plan 9 `.s` Coverage Scan: {root_dir}")
+    io.println("---------------------------------------------------------------------------------------")
+    io.println("ARCH      FILES   PARSED    TRANSLATED       MNEMONICS (UNIQ)      INST OCCURRENCES")
+    io.println("---------------------------------------------------------------------------------------")
+
+    var tot_files = 0
+    var tot_parsed = 0
+    var tot_trans = 0
+    var tot_insts = 0
+    var tot_supp_insts = 0
+
+    var ai = 0
+    while ai < len(aggs) {
+        let ag = aggs[ai]
+        if ag.files_total > 0 {
+            let an = arch_goarch_name(ag.arch)
+            let mn_tot = ag.mn_all.len()
+            let mn_sup = ag.mn_supported.len()
+            io.println(
+                f"{an}  files={ag.files_total}  parsed={ag.files_parsed} ({pct_str(ag.files_parsed, ag.files_total)})  translated={ag.files_translated}/{ag.files_total} ({pct_str(ag.files_translated, ag.files_total)})  mns={mn_sup}/{mn_tot} ({pct_str(mn_sup, mn_tot)})  insts={ag.insts_supported}/{ag.insts_total} ({pct_str(ag.insts_supported, ag.insts_total)})"
+            )
+            tot_files += ag.files_total
+            tot_parsed += ag.files_parsed
+            tot_trans += ag.files_translated
+            tot_insts += ag.insts_total
+            tot_supp_insts += ag.insts_supported
+        }
+        ai += 1
+    }
+    io.println("---------------------------------------------------------------------------------------")
+    io.println(
+        f"TOTAL  files={tot_files}  parsed={tot_parsed} ({pct_str(tot_parsed, tot_files)})  translated={tot_trans}/{tot_files} ({pct_str(tot_trans, tot_files)})  insts={tot_supp_insts}/{tot_insts} ({pct_str(tot_supp_insts, tot_insts)})"
+    )
+    0
 }
 
 pub fn main() Int {
@@ -167,6 +408,9 @@ pub fn main() Int {
     }
     if cmd == "check" {
         return run_translate_or_check(true, argv)
+    }
+    if cmd == "scan" {
+        return run_scan(argv)
     }
     io.eprintln(f"ERR: unknown command `{cmd}`")
     print_usage()

@@ -1,8 +1,8 @@
-// p9kir/ast.taut — Plan 9 Assembly AST, Error Types & Verified Encoding Invariants
+// core/ast.taut — Plan 9 Assembly AST, Error Types & Verified Encoding Invariants
 //
 // Pure-Taut flat-arena (zero cyclic RC, Perceus `live=0`) representation for Go Plan 9
-// `.s` assembly targeting ARM64 and AMD64, with `@verify.checkfree` bounds & bit-packing
-// invariants checked statically by `taut check p9kir --strict-overflow`.
+// `.s` assembly targeting all 5+ architectures (ARM64, AMD64, 386, RISC-V64, ARM32, Wasm),
+// with `@verify.checkfree` bounds & bit-packing invariants checked statically.
 
 import std.ffi
 import std.text
@@ -17,6 +17,43 @@ import std.verify
 pub enum Arch {
     Arm64 = 0
     Amd64 = 1
+    X86_32 = 2
+    Riscv64 = 3
+    Arm32 = 4
+    Wasm = 5
+}
+
+@verify.checkfree
+pub pure fn arch_word_bytes(arch Arch) Int
+    ensures result == 4 || result == 8
+{
+    match arch {
+        Arch.X86_32 | Arch.Arm32 => 4
+        _ => 8
+    }
+}
+
+pub pure fn arch_goarch_name(arch Arch) Text {
+    match arch {
+        Arch.Arm64 => "arm64"
+        Arch.Amd64 => "amd64"
+        Arch.X86_32 => "386"
+        Arch.Riscv64 => "riscv64"
+        Arch.Arm32 => "arm"
+        Arch.Wasm => "wasm"
+    }
+}
+
+pub pure fn parse_arch_name(name Text) Option[Arch] {
+    match name {
+        "arm64" | "aarch64" => Some(Arch.Arm64)
+        "amd64" | "x86_64" | "x64" => Some(Arch.Amd64)
+        "386" | "i386" | "x86" | "x86_32" => Some(Arch.X86_32)
+        "riscv64" | "rv64" => Some(Arch.Riscv64)
+        "arm" | "arm32" | "armv7" => Some(Arch.Arm32)
+        "wasm" | "wasm32" => Some(Arch.Wasm)
+        _ => None
+    }
 }
 
 @ffi.repr(UInt8)
@@ -45,7 +82,7 @@ pub enum KirTy {
 @ffi.repr(UInt8)
 @derive(FromRepr, Name)
 pub enum ShiftKind {
-    None = 0
+    NoShift = 0
     Lsl = 1   // <<
     Lsr = 2   // >>
     Asr = 3   // ->
@@ -77,6 +114,11 @@ pub enum OperandKind {
     LabelRef = 11  // loop, fail, EQ (condition/label disambiguated by mnemonic)
     RegPair = 12   // (R4, R8) for ARM64 LDP/STP
     VecList = 13   // [V1.B16, V2.B16] for ARM64 VLD1/VST1
+    FpAddr = 14    // $ret+16(FP) (address of FP slot, ARM32/386)
+    SpAddr = 15    // $tmp+8(SP) (address of SP slot)
+    TlsMem = 16    // 0(TLS), 0(FS), 0(GS) (thread-local g/m pointer slot)
+    RegList = 17   // [R4, R5, R6] or [R4-R7] (ARM32 MOVM register list)
+    MemAddr = 18   // $4(R13), $-8(R0) (address-of base+off without dereferencing!)
 }
 
 @ffi.repr(UInt8)
@@ -123,6 +165,9 @@ pub const TF_ABIWRAPPER    Int = 4096
 // Verified architectural limits
 pub const MAX_ARM64_GPRS   Int = 31 // R0..R30 (31 = ZR/SP)
 pub const MAX_AMD64_GPRS   Int = 16 // AX..R15
+pub const MAX_RISCV64_GPRS Int = 32 // X0..X31
+pub const MAX_ARM32_GPRS   Int = 16 // R0..R15
+pub const MAX_WASM_LOCALS  Int = 32 // R0..R15, F0..F15, SP, CTXT, g, PC_B
 pub const MAX_FP_OFFSET    Int = 65536
 pub const MAX_DATA_SIZE    Int = 1048576
 
@@ -130,29 +175,31 @@ pub const MAX_DATA_SIZE    Int = 1048576
 // 2. Formally Verified Bit-Packing & Bounds Helpers (`@verify.checkfree`)
 // =========================================================================
 
-pub type RegIdxArm64 = Int where 0 <= self && self <= 31
-pub type RegIdxAmd64 = Int where 0 <= self && self <= 15
-pub type ShiftAmt64  = Int where 0 <= self && self <= 63
-pub type DataWidth   = Int where self == 1 || self == 2 || self == 4 || self == 8
+pub type RegIdxArm64   = Int where 0 <= self && self <= 31
+pub type RegIdxAmd64   = Int where 0 <= self && self <= 15
+pub type RegIdxRiscv64 = Int where 0 <= self && self <= 31
+pub type RegIdxArm32   = Int where 0 <= self && self <= 15
+pub type ShiftAmt64    = Int where 0 <= self && self <= 63
+pub type DataWidth     = Int where self == 1 || self == 2 || self == 4 || self == 8
 
 @verify.checkfree
 pub pure fn pack_reg_descriptor(
-    arch_id Int where 0 <= self && self <= 1,
+    arch_id Int where 0 <= self && self <= 7,
     reg_class Int where 0 <= self && self <= 3,
     reg_num Int where 0 <= self && self <= 31,
     byte_width Int where 0 <= self && self <= 16
 ) UInt32
-    ensures ((result as Int) & 1) == arch_id
-    ensures (((result as Int) >> 1) & 3) == reg_class
-    ensures (((result as Int) >> 3) & 31) == reg_num
-    ensures (((result as Int) >> 8) & 31) == byte_width
+    ensures ((result as Int) & 7) == arch_id
+    ensures (((result as Int) >> 3) & 3) == reg_class
+    ensures (((result as Int) >> 5) & 31) == reg_num
+    ensures (((result as Int) >> 10) & 31) == byte_width
 {
     pack_bits[UInt32](
-        31..13: 0,
-        12..8: byte_width,
-        7..3: reg_num,
-        2..1: reg_class,
-        0: arch_id,
+        31..15: 0,
+        14..10: byte_width,
+        9..5: reg_num,
+        4..3: reg_class,
+        2..0: arch_id,
     )
 }
 
@@ -308,7 +355,7 @@ impl Operand {
             reg2 = "",
             arrange = "",
             lane = -1,
-            shift_kind = ShiftKind.None,
+            shift_kind = ShiftKind.NoShift,
             imm = 0,
             scale = 1,
             is_local = false,
@@ -374,6 +421,34 @@ impl Operand {
         o.is_local = is_local
         o.imm = offset
         o.abi = abi
+        o
+    }
+
+    pub pure fn make_fp_addr(name Text, offset Int) Operand {
+        var o = Operand.empty(OperandKind.FpAddr)
+        o.reg = name
+        o.imm = offset
+        o
+    }
+
+    pub pure fn make_sp_addr(name Text, offset Int) Operand {
+        var o = Operand.empty(OperandKind.SpAddr)
+        o.reg = name
+        o.imm = offset
+        o
+    }
+
+    pub pure fn make_tls_mem(seg Text, offset Int) Operand {
+        var o = Operand.empty(OperandKind.TlsMem)
+        o.reg = seg
+        o.imm = offset
+        o
+    }
+
+    pub pure fn make_mem_addr(base Text, offset Int) Operand {
+        var o = Operand.empty(OperandKind.MemAddr)
+        o.reg = base
+        o.imm = offset
         o
     }
 }

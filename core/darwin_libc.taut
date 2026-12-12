@@ -29,7 +29,8 @@ pub pure fn resolve_darwin_libc_sym(raw_sym Text) Option[DarwinLibcSig] {
     match bare {
         // 0-arg C functions
         "error" => Some(DarwinLibcSig { plan9_sym = raw_sym, c_sym, param_tys = [], ret_tys = [KirTy.Ptr], is_variadic = false })
-        "getpid" | "getppid" | "getuid" | "geteuid" | "getgid" | "getegid" | "getpgrp" | "getdtablesize" | "mach_absolute_time" => {
+        "getpid" | "getppid" | "getuid" | "geteuid" | "getgid" | "getegid" | "getpgrp" | "getdtablesize"
+            | "mach_absolute_time" => {
             Some(DarwinLibcSig { plan9_sym = raw_sym, c_sym, param_tys = [], ret_tys = [KirTy.I64], is_variadic = false })
         }
 
@@ -60,44 +61,44 @@ pub pure fn resolve_darwin_libc_sym(raw_sym Text) Option[DarwinLibcSig] {
         // 4-arg C functions
         "wait4" | "socketpair" | "utimensat" | "pread" | "pwrite" => {
             Some(DarwinLibcSig {
-                plan9_sym = raw_sym,
-                c_sym,
-                param_tys = [KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64],
-                ret_tys = [KirTy.I64],
-                is_variadic = false,
+                    plan9_sym = raw_sym,
+                    c_sym,
+                    param_tys = [KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64],
+                    ret_tys = [KirTy.I64],
+                    is_variadic = false,
             })
         }
 
         // 5-arg C functions
         "getsockopt" | "setsockopt" => {
             Some(DarwinLibcSig {
-                plan9_sym = raw_sym,
-                c_sym,
-                param_tys = [KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64],
-                ret_tys = [KirTy.I64],
-                is_variadic = false,
+                    plan9_sym = raw_sym,
+                    c_sym,
+                    param_tys = [KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64],
+                    ret_tys = [KirTy.I64],
+                    is_variadic = false,
             })
         }
 
         // 6-arg C functions (`mmap`, `sysctl`, `kevent`, `sendto`, `recvfrom`, `sendfile`)
         "mmap" | "sysctl" | "kevent" | "sendto" | "recvfrom" | "sendfile" => {
             Some(DarwinLibcSig {
-                plan9_sym = raw_sym,
-                c_sym,
-                param_tys = [KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64],
-                ret_tys = [KirTy.I64],
-                is_variadic = false,
+                    plan9_sym = raw_sym,
+                    c_sym,
+                    param_tys = [KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64],
+                    ret_tys = [KirTy.I64],
+                    is_variadic = false,
             })
         }
 
         // Generic fallback for any other `libc_<name>` stub (6-arg register-passthrough C ABI!)
         _ => {
             Some(DarwinLibcSig {
-                plan9_sym = raw_sym,
-                c_sym,
-                param_tys = [KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64],
-                ret_tys = [KirTy.I64],
-                is_variadic = false,
+                    plan9_sym = raw_sym,
+                    c_sym,
+                    param_tys = [KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64],
+                    ret_tys = [KirTy.I64],
+                    is_variadic = false,
             })
         }
     }
@@ -150,11 +151,11 @@ pub fn emit_darwin_tailcall_trampoline(
 ) {
     // Declare external C libc symbol
     mb.add_extern(KirExternDecl {
-        name = sig.c_sym,
-        param_tys = sig.param_tys,
-        ret_tys = sig.ret_tys,
-        cc = "c",
-        is_variadic = sig.is_variadic,
+            name = sig.c_sym,
+            param_tys = sig.param_tys,
+            ret_tys = sig.ret_tys,
+            cc = "c",
+            is_variadic = sig.is_variadic,
     })
 
     var fb = KirFuncBuilder.new(

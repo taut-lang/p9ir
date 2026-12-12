@@ -48,6 +48,10 @@ impl PreprocConfig {
         var cfg = PreprocConfig.new()
         cfg.define(f"GOOS_{goos}", "1")
         cfg.define(f"GOARCH_{goarch}", "1")
+        if goarch == "arm" {
+            cfg.define("GOARM", "7")
+            cfg.define("GOARM_7", "1")
+        }
         cfg.build_tags.insert(goos)
         cfg.build_tags.insert(goarch)
         if goos == "darwin" || goos == "linux" || goos == "freebsd" || goos == "openbsd" || goos == "netbsd" {
@@ -128,7 +132,24 @@ pure fn std_header_content(name Text) Option[Text] {
         tb.push("#define NO_LOCAL_POINTERS FUNCDATA $1, no_pointers_stackmap(SB)\n")
         return Some(tb.finish())
     }
-    if name == "go_asm.h" || name == "go_tls.h" || name == "cgo/abi_arm64.h" || name == "cgo/abi_amd64.h" {
+    if name == "asm_riscv64.h" {
+        let tb = text.TextBuilder.new()
+        tb.push("#ifdef GORISCV64_rva22u64\n#define hasZba 1\n#define hasZbb 1\n#define hasZbs 1\n#endif\n")
+        tb.push("#ifdef GORISCV64_rva23u64\n#define hasV 1\n#define hasZba 1\n#define hasZbb 1\n#define hasZbs 1\n#endif\n")
+        return Some(tb.finish())
+    }
+    if name == "asm_amd64.h" {
+        let tb = text.TextBuilder.new()
+        tb.push("#ifdef GOAMD64_v2\n#define hasPOPCNT 1\n#define hasSSE42 1\n#endif\n")
+        tb.push("#ifdef GOAMD64_v3\n#define hasAVX 1\n#define hasAVX2 1\n#define hasPOPCNT 1\n#define hasSSE42 1\n#endif\n")
+        tb.push("#ifdef GOAMD64_v4\n#define hasAVX 1\n#define hasAVX2 1\n#define hasAVX512F 1\n#define hasAVX512BW 1\n#define hasAVX512VL 1\n#define hasPOPCNT 1\n#define hasSSE42 1\n#endif\n")
+        return Some(tb.finish())
+    }
+    if name == "go_asm.h" || name == "go_tls.h"
+        || name == "asm_arm64.h" || name == "asm_arm.h" || name == "asm_386.h" || name == "asm_wasm.h"
+        || name == "cgo/abi_arm64.h" || name == "cgo/abi_amd64.h"
+        || name == "cgo/abi_riscv64.h" || name == "cgo/abi_arm.h" || name == "cgo/abi_386.h"
+    {
         return Some("")
     }
     None
@@ -486,9 +507,9 @@ pure fn parse_pp_int(s Text) Int {
         while i < s.len() {
             let c = s.byte_at(i) as Int
             let d = if c >= 48 && c <= 57 { c - 48 }
-                else if c >= 65 && c <= 70 { c - 55 }
-                else if c >= 97 && c <= 102 { c - 87 }
-                else { break }
+            else if c >= 65 && c <= 70 { c - 55 }
+            else if c >= 97 && c <= 102 { c - 87 }
+            else { break }
             acc = (acc << 4) | d
             i += 1
         }
@@ -558,7 +579,10 @@ pure fn substitute_macro_params(body Text, params List[Text], args List[Text]) T
             while i < n {
                 let c = body.byte_at(i) as Int
                 if c == 92 && i + 1 < n { i += 2 }
-                else if c == 34 { i += 1; break }
+                else if c == 34 {
+                    i += 1
+                    break
+                }
                 else { i += 1 }
             }
             tb.push(body[st..i])
@@ -612,7 +636,10 @@ pure fn expand_macros_line(
             while i < n {
                 let c = line_text.byte_at(i) as Int
                 if c == 92 && i + 1 < n { i += 2 }
-                else if c == 34 { i += 1; break }
+                else if c == 34 {
+                    i += 1
+                    break
+                }
                 else { i += 1 }
             }
             tb.push(line_text[st..i])
@@ -691,16 +718,18 @@ pure fn expand_macros_line(
     Ok(out)
 }
 
-record IfFrame {
-    parent_active Bool
-    this_active   Bool
-    any_taken     Bool
+// Bit-packed #if/#ifdef nesting frame stored in `List[Int]` (bit 0: parent_active, bit 1: this_active, bit 2: any_taken).
+pure fn pack_if_frame(parent_active Bool, this_active Bool, any_taken Bool) Int {
+    let b0 = if parent_active { 1 } else { 0 }
+    let b1 = if this_active { 2 } else { 0 }
+    let b2 = if any_taken { 4 } else { 0 }
+    b0 | b1 | b2
 }
 
 pure fn preprocess_internal(
     file Text,
     src Text,
-    cfg PreprocConfig,
+    inout cfg PreprocConfig,
     inout defs collections.Map[Text, MacroDef],
     inout build_exprs List[Text],
     include_depth Int
@@ -711,7 +740,7 @@ pure fn preprocess_internal(
     let stripped = strip_comments_and_collect_build(file, src, build_exprs)?
     let lines = split_logical_lines(stripped)
     let tb = text.TextBuilder.new()
-    var if_stack List[IfFrame] = []
+    var if_stack List[Int] = []
 
     var li = 0
     while li < len(lines) {
@@ -721,7 +750,7 @@ pure fn preprocess_internal(
             true
         } else {
             let top = if_stack[len(if_stack) - 1]
-            top.parent_active && top.this_active
+            ((top & 1) != 0) && ((top & 2) != 0)
         }
 
         if trimmed.starts_with("#") {
@@ -729,39 +758,40 @@ pure fn preprocess_internal(
             if after_hash.starts_with("ifdef ") || after_hash.starts_with("ifdef\t") {
                 let sym = after_hash[5..after_hash.len()].trim()
                 let cond = defs.contains_key(sym)
-                if_stack.push(IfFrame { parent_active = active, this_active = cond, any_taken = cond })
+                if_stack.push(pack_if_frame(active, cond, cond))
             } else if after_hash.starts_with("ifndef ") || after_hash.starts_with("ifndef\t") {
                 let sym = after_hash[6..after_hash.len()].trim()
                 let cond = !defs.contains_key(sym)
-                if_stack.push(IfFrame { parent_active = active, this_active = cond, any_taken = cond })
+                if_stack.push(pack_if_frame(active, cond, cond))
             } else if after_hash.starts_with("if ") || after_hash.starts_with("if\t") || after_hash.starts_with("if(") {
                 let expr = after_hash[2..after_hash.len()].trim()
                 let cond = if active { eval_pp_if(expr, defs) } else { false }
-                if_stack.push(IfFrame { parent_active = active, this_active = cond, any_taken = cond })
-            } else if after_hash.starts_with("elif ") || after_hash.starts_with("elif\t") || after_hash.starts_with("elif(") {
+                if_stack.push(pack_if_frame(active, cond, cond))
+            } else if after_hash.starts_with("elif ") || after_hash.starts_with("elif\t")
+                || after_hash.starts_with("elif(") {
                 if len(if_stack) == 0 {
                     return Err(P9Error.preproc(file, ln.line_num, "#elif without matching #if"))
                 }
                 let idx = len(if_stack) - 1
-                var fr = if_stack[idx]
-                if fr.parent_active && !fr.any_taken {
+                let fr = if_stack[idx]
+                let p_act = (fr & 1) != 0
+                let taken = (fr & 4) != 0
+                if p_act && !taken {
                     let expr = after_hash[4..after_hash.len()].trim()
                     let cond = eval_pp_if(expr, defs)
-                    fr.this_active = cond
-                    fr.any_taken = cond
+                    if_stack[idx] = pack_if_frame(p_act, cond, cond)
                 } else {
-                    fr.this_active = false
+                    if_stack[idx] = pack_if_frame(p_act, false, taken)
                 }
-                if_stack[idx] = fr
             } else if after_hash == "else" || after_hash.starts_with("else ") || after_hash.starts_with("else\t") {
                 if len(if_stack) == 0 {
                     return Err(P9Error.preproc(file, ln.line_num, "#else without matching #if"))
                 }
                 let idx = len(if_stack) - 1
-                var fr = if_stack[idx]
-                fr.this_active = fr.parent_active && !fr.any_taken
-                fr.any_taken = true
-                if_stack[idx] = fr
+                let fr = if_stack[idx]
+                let p_act = (fr & 1) != 0
+                let taken = (fr & 4) != 0
+                if_stack[idx] = pack_if_frame(p_act, p_act && !taken, true)
             } else if after_hash == "endif" || after_hash.starts_with("endif ") || after_hash.starts_with("endif\t") {
                 if len(if_stack) == 0 {
                     return Err(P9Error.preproc(file, ln.line_num, "#endif without matching #if"))
@@ -776,7 +806,8 @@ pure fn preprocess_internal(
             } else if active && (after_hash.starts_with("undef ") || after_hash.starts_with("undef\t")) {
                 let sym = after_hash[5..after_hash.len()].trim()
                 defs.remove(sym)
-            } else if active && (after_hash.starts_with("include ") || after_hash.starts_with("include\t") || after_hash.starts_with("include\"")) {
+            } else if active
+                && (after_hash.starts_with("include ") || after_hash.starts_with("include\t") || after_hash.starts_with("include\"")) {
                 let rest = after_hash[7..after_hash.len()].trim()
                 let hname = strip_include_quotes(rest)
                 var hcontent = ""
@@ -867,15 +898,16 @@ pub pure fn preprocess(file Text, src Text, cfg PreprocConfig) Result[PreprocOut
         }
         ki += 1
     }
+    var cfg_mut = cfg
     var build_exprs List[Text] = []
-    let out_src = preprocess_internal(file, src, cfg, defs, build_exprs, 0)?
+    let out_src = preprocess_internal(file, src, cfg_mut, defs, build_exprs, 0)?
 
     var matches = true
-    if cfg.build_tags.len() > 0 && len(build_exprs) > 0 {
+    if cfg_mut.build_tags.len() > 0 && len(build_exprs) > 0 {
         var bi = 0
         while bi < len(build_exprs) {
             var pos = 0
-            if !eval_build_expr_at(build_exprs[bi], cfg.build_tags, pos) {
+            if !eval_build_expr_at(build_exprs[bi], cfg_mut.build_tags, pos) {
                 matches = false
                 break
             }
@@ -883,8 +915,8 @@ pub pure fn preprocess(file Text, src Text, cfg PreprocConfig) Result[PreprocOut
         }
     }
     Ok(PreprocOutput {
-        source = out_src,
-        build_exprs,
-        build_match = matches,
+            source = out_src,
+            build_exprs,
+            build_match = matches,
     })
 }

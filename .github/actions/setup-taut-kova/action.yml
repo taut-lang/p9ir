@@ -62,7 +62,7 @@ runs:
         export TAUT_STD_DIR="$PREFIX/share/taut/std"
 
         git clone --depth 1 https://github.com/taut-lang/kova.git "$KOVA_SRC"
-        (cd "$KOVA_SRC" && taut build main.taut --opt O3 -o "$PREFIX/bin/kova")
+        (cd "$KOVA_SRC" && taut build main.taut --opt O2 -o "$PREFIX/bin/kova")
         chmod +x "$PREFIX/bin/kova"
         rm -rf "$KOVA_SRC"
 

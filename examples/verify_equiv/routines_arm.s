@@ -1,0 +1,117 @@
+// examples/verify_equiv/routines_arm.s — Real Go Plan 9 ARMv7 (32-bit) Routines
+// Verified bit-for-bit against pure-Go 32-bit reference via Kova Alive2 Z3!
+#include "textflag.h"
+
+// math/bits.ReverseBytes32 (ARMv7 REV)
+TEXT ·ReverseBytes32(SB),NOSPLIT,$0-8
+	MOVW	x+0(FP), R0
+	REV	R0, R0
+	MOVW	R0, ret+4(FP)
+	RET
+
+// math/bits.RotateRight32(x, k) using ARMv7 barrel-shifter operand `R0@>R1`
+TEXT ·RotateRight32(SB),NOSPLIT,$0-12
+	MOVW	x+0(FP), R0
+	MOVW	k+4(FP), R1
+	MOVW	R0@>R1, R0
+	MOVW	R0, ret+8(FP)
+	RET
+
+// math/bits.RotateLeft32(x, k) using RSB + barrel-shifter `R0@>R1`
+TEXT ·RotateLeft32(SB),NOSPLIT,$0-12
+	MOVW	x+0(FP), R0
+	MOVW	k+4(FP), R1
+	AND	$31, R1, R1
+	RSB	$32, R1, R1
+	MOVW	R0@>R1, R0
+	MOVW	R0, ret+8(FP)
+	RET
+
+// math/bits.Add32 carry bit using ARMv7 `ADD.S` + `ADC`
+TEXT ·Add32Carry(SB),NOSPLIT,$0-12
+	MOVW	a+0(FP), R0
+	MOVW	b+4(FP), R1
+	ADD.S	R1, R0, R2
+	MOVW	$0, R0
+	ADC	$0, R0
+	MOVW	R0, ret+8(FP)
+	RET
+
+// math/bits.Sub32 borrow bit using ARMv7 `SUB.S` + conditional `MOVW.CC`
+TEXT ·Sub32Borrow(SB),NOSPLIT,$0-12
+	MOVW	a+0(FP), R0
+	MOVW	b+4(FP), R1
+	SUB.S	R1, R0, R2
+	MOVW	$0, R0
+	MOVW.CC	$1, R0
+	MOVW	R0, ret+8(FP)
+	RET
+
+// Signed 32-bit Min32(a, b) using ARMv7 `CMP` + conditional `MOVW.GT`
+TEXT ·Min32(SB),NOSPLIT,$0-12
+	MOVW	a+0(FP), R0
+	MOVW	b+4(FP), R1
+	CMP	R1, R0
+	MOVW.GT	R1, R0
+	MOVW	R0, ret+8(FP)
+	RET
+
+// Signed 32-bit Abs32(x) using ARMv7 `CMP` + conditional `RSB.LT`
+TEXT ·Abs32(SB),NOSPLIT,$0-8
+	MOVW	x+0(FP), R0
+	CMP	$0, R0
+	RSB.LT	$0, R0, R0
+	MOVW	R0, ret+4(FP)
+	RET
+
+// math/bits.Mul32 high word using ARMv7 `MULLU` 32x32->64 widening multiply
+TEXT ·MulHi32(SB),NOSPLIT,$0-12
+	MOVW	a+0(FP), R0
+	MOVW	b+4(FP), R1
+	MULLU	R1, R0, (R2, R3)
+	MOVW	R2, ret+8(FP)
+	RET
+
+// Bit-clear `a &^ b` using ARMv7 `BIC`
+TEXT ·BitClear32(SB),NOSPLIT,$0-12
+	MOVW	a+0(FP), R0
+	MOVW	b+4(FP), R1
+	BIC	R1, R0, R0
+	MOVW	R0, ret+8(FP)
+	RET
+
+// Shifted add `a + (b << 2)` using ARMv7 barrel-shifter `R1<<2`
+TEXT ·ShiftAdd32(SB),NOSPLIT,$0-12
+	MOVW	a+0(FP), R0
+	MOVW	b+4(FP), R1
+	ADD	R1<<2, R0, R0
+	MOVW	R0, ret+8(FP)
+	RET
+
+// 4-byte memory equality using ARMv7 word load + EOR + conditional `MOVW.EQ`
+TEXT ·Equal4(SB),NOSPLIT,$0-12
+	MOVW	a+0(FP), R0
+	MOVW	b+4(FP), R1
+	MOVW	(R0), R2
+	MOVW	(R1), R3
+	EOR	R2, R3, R2
+	CMP	$0, R2
+	MOVW	$0, R0
+	MOVW.EQ	$1, R0
+	MOVW	R0, ret+8(FP)
+	RET
+
+// 4-byte big-endian lexicographic compare using ARMv7 `REV` + `CMP` + `.HI` + `MVN.LO`
+TEXT ·Compare4(SB),NOSPLIT,$0-12
+	MOVW	a+0(FP), R0
+	MOVW	b+4(FP), R1
+	MOVW	(R0), R2
+	MOVW	(R1), R3
+	REV	R2, R2
+	REV	R3, R3
+	CMP	R3, R2
+	MOVW	$0, R0
+	MOVW.HI	$1, R0
+	MVN.LO	$0, R0
+	MOVW	R0, ret+8(FP)
+	RET

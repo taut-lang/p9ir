@@ -10,15 +10,19 @@
 
 import std.collections
 import std.text
+import core.*
 
 record Amd64Lower {
     ctx          LowerContext
+    arch         Arch
+    is_32bit     Bool
     td           TextDecl
     sig          FuncSig
     fb           KirFuncBuilder
     gpr_slots    List[Int] // 16 slots (AX=0, CX=1, DX=2, BX=3, SP=4, BP=5, SI=6, DI=7, R8..R15=8..15)
     xmm_lo       List[Int] // 16 slots (X0..X15 low 64b)
     xmm_hi       List[Int] // 16 slots (X0..X15 high 64b)
+    tls_slot     Int       // i64 holding virtual TLS/FS/GS base pointer
     fp_frame_ptr Int       // ptr<as0> for ABI0 FP frame (-1 if ABIInternal)
     flag_zf      Int       // ZF (zero)
     flag_sf      Int       // SF (sign)
@@ -141,6 +145,14 @@ impl Amd64Lower {
                     Ok(sp)
                 }
             }
+            OperandKind.TlsMem => {
+                let tls = self.fb.load_slot_i64(self.tls_slot)
+                if op.imm != 0 {
+                    Ok(self.fb.add_i64(tls, self.fb.const_i64(op.imm)))
+                } else {
+                    Ok(tls)
+                }
+            }
             OperandKind.SymRef => {
                 let sym = sanitize_kir_sym(op.reg, op.is_local, self.ctx.pkg_prefix)
                 self.data_refs.push(sym)
@@ -162,12 +174,28 @@ impl Amd64Lower {
     pure fn is_mem_op(self, op Operand) Bool {
         op.kind == OperandKind.Mem || op.kind == OperandKind.FpSlot
             || op.kind == OperandKind.SpSlot || op.kind == OperandKind.SymRef
+            || op.kind == OperandKind.TlsMem
     }
 
     fn read_op(inout self, op Operand, width Int, line Int, mn Text) Result[Int, P9Error] {
         match op.kind {
             OperandKind.Imm => Ok(self.mask_width(self.fb.const_i64(op.imm), width))
             OperandKind.Reg => self.read_gpr(op.reg, width, line, mn)
+            OperandKind.FpAddr => {
+                if self.fp_frame_ptr < 0 {
+                    return Err(P9Error.lower(self.ctx.file_name, line, mn, f"FP addr `{op.reg}+{op.imm}(FP)` used without ABI0 frame"))
+                }
+                let p = self.fb.ptr_add_imm(self.fp_frame_ptr, op.imm)
+                Ok(self.fb.bitcast("i64", p))
+            }
+            OperandKind.SpAddr => {
+                let sp = self.fb.load_slot_i64(self.gpr_slots[4])
+                if op.imm != 0 { Ok(self.fb.add_i64(sp, self.fb.const_i64(op.imm))) } else { Ok(sp) }
+            }
+            OperandKind.MemAddr => {
+                let base = self.read_gpr(op.reg, 8, line, mn)?
+                if op.imm != 0 { Ok(self.fb.add_i64(base, self.fb.const_i64(op.imm))) } else { Ok(base) }
+            }
             OperandKind.SymAddr => {
                 let sym = sanitize_kir_sym(op.reg, op.is_local, self.ctx.pkg_prefix)
                 self.data_refs.push(sym)
@@ -178,7 +206,7 @@ impl Amd64Lower {
                     Ok(base)
                 }
             }
-            OperandKind.Mem | OperandKind.FpSlot | OperandKind.SpSlot | OperandKind.SymRef => {
+            OperandKind.Mem | OperandKind.FpSlot | OperandKind.SpSlot | OperandKind.SymRef | OperandKind.TlsMem => {
                 let addr = self.eval_mem_addr(op, line, mn)?
                 Ok(self.fb.load_mem_i64(addr, width, false))
             }
@@ -342,7 +370,7 @@ impl Amd64Lower {
 
     fn resolve_branch_bb(self, op Operand, cur_idx Int, line Int, mn Text) Result[Int, P9Error] {
         match op.kind {
-            OperandKind.LabelRef => {
+            OperandKind.LabelRef | OperandKind.Reg => {
                 match self.label_to_bb.get(op.reg) {
                     Some(bb) => Ok(bb)
                     None => Err(P9Error.lower(self.ctx.file_name, line, mn, f"undefined branch label `{op.reg}`"))
@@ -374,7 +402,7 @@ impl Amd64Lower {
                 let rs = self.sig.rets[ri]
                 let p = self.fb.ptr_add_imm(self.fp_frame_ptr, rs.offset)
                 let raw = self.fb.load_mem_ptr(p, rs.size, false)
-                rvals.push(coerce_i64_to_ty(self.fb, raw, rs.ty))
+                rvals.push(self.fb.coerce_i64_to_ty(raw, rs.ty))
                 ri += 1
             }
         } else {
@@ -393,7 +421,7 @@ impl Amd64Lower {
                         0
                     }
                     let raw = self.fb.load_slot_i64(self.gpr_slots[ridx])
-                    rvals.push(coerce_i64_to_ty(self.fb, raw, rs.ty))
+                    rvals.push(self.fb.coerce_i64_to_ty(raw, rs.ty))
                 }
                 ri += 1
             }
@@ -401,39 +429,8 @@ impl Amd64Lower {
         self.fb.emit_ret(rvals)
     }
 
-    // SSE2 16-byte compare equal helper (returns 0xFF per matching byte lane)
-    fn sse_cmpeq_bytes64(inout self, a Int, b Int) Int {
-        let diff = self.fb.xor_i64(a, b)
-        let k7f = self.fb.const_i64(9187201950435737471)  // 0x7F7F7F7F7F7F7F7F
-        let k80 = self.fb.const_i64(-9187201950435737472) // 0x8080808080808080
-        let t1 = self.fb.add_i64(self.fb.and_i64(diff, k7f), k7f)
-        let nz = self.fb.and_i64(self.fb.or_i64(t1, diff), k80)
-        let z_msb = self.fb.and_i64(self.fb.not_i64(nz), k80)
-        let lsb = self.fb.lshr_i64_imm(z_msb, 7)
-        self.fb.mul_i64(lsb, self.fb.const_i64(255))
-    }
-
-    // SSE2 `PMOVMSKB`: extract MSB of each of the 16 bytes into a 16-bit integer mask!
-    fn sse_movmskb(inout self, lo Int, hi Int) Int {
-        var mask = self.fb.const_i64(0)
-        let c1 = self.fb.const_i64(1)
-        var k = 0
-        while k < 8 {
-            let b = self.fb.and_i64(self.fb.lshr_i64_imm(lo, k * 8 + 7), c1)
-            mask = self.fb.or_i64(mask, self.fb.shl_i64_imm(b, k))
-            k += 1
-        }
-        k = 0
-        while k < 8 {
-            let b = self.fb.and_i64(self.fb.lshr_i64_imm(hi, k * 8 + 7), c1)
-            mask = self.fb.or_i64(mask, self.fb.shl_i64_imm(b, k + 8))
-            k += 1
-        }
-        mask
-    }
-
     // =========================================================================
-    // Single AMD64 Instruction Lowering
+    // Single AMD64 / 386 Instruction Lowering (SSE/Calls in `lower_amd64_vec.taut`)
     // =========================================================================
 
     fn lower_inst(inout self, idx Int, ins AsmInst, inout mb KirModuleBuilder) Result[Bool, P9Error] {
@@ -443,12 +440,54 @@ impl Amd64Lower {
         let line = ins.line
 
         if mn == "PCALIGN" || mn == "NOP" || mn == "NOOP" || mn == "FUNCDATA" || mn == "PCDATA"
-            || mn == "MFENCE" || mn == "LFENCE" || mn == "SFENCE"
+            || mn == "CLD" || mn == "VZEROUPPER"
+            || mn == "PREFETCHT0" || mn == "PREFETCHT1" || mn == "PREFETCHT2" || mn == "PREFETCHNTA"
         {
             return Ok(true)
         }
+        if mn == "MFENCE" || mn == "LFENCE" || mn == "SFENCE" {
+            self.fb.emit_barrier()
+            return Ok(true)
+        }
         if mn == "PAUSE" {
-            self.fb.intrin_void0("pause")
+            self.fb.emit_pause()
+            return Ok(true)
+        }
+        if mn == "BYTE" || mn == "WORD" || mn == "LONG" || mn == "QUAD" {
+            // Raw x86 hint/padding byte passthrough (emits non-eliminable barrier/nop safely on x64)
+            self.fb.emit_nop()
+            return Ok(true)
+        }
+        if mn == "RDTSC" {
+            let cyc = self.fb.emit_cycle_counter()
+            self.write_gpr_idx(0, 4, false, cyc)
+            self.write_gpr_idx(2, 4, false, self.fb.lshr_i64_imm(cyc, 32))
+            return Ok(true)
+        }
+        if mn == "SYSCALL" {
+            // Linux x86-64 syscall: nr=AX, args=DI,SI,DX,R10,R8,R9, ret=AX
+            let nr = self.fb.load_slot_i64(self.gpr_slots[0])
+            let a0 = self.fb.load_slot_i64(self.gpr_slots[7])
+            let a1 = self.fb.load_slot_i64(self.gpr_slots[6])
+            let a2 = self.fb.load_slot_i64(self.gpr_slots[2])
+            let a3 = self.fb.load_slot_i64(self.gpr_slots[10])
+            let a4 = self.fb.load_slot_i64(self.gpr_slots[8])
+            let a5 = self.fb.load_slot_i64(self.gpr_slots[9])
+            let r = self.fb.emit_syscall6(mb, nr, a0, a1, a2, a3, a4, a5)
+            self.fb.store_slot_i64(self.gpr_slots[0], r)
+            return Ok(true)
+        }
+        if mn == "INT" {
+            // Linux 386 `INT $0x80` syscall: nr=AX, args=BX,CX,DX,SI,DI,BP, ret=AX
+            let nr = self.fb.load_slot_i64(self.gpr_slots[0])
+            let a0 = self.fb.load_slot_i64(self.gpr_slots[3])
+            let a1 = self.fb.load_slot_i64(self.gpr_slots[1])
+            let a2 = self.fb.load_slot_i64(self.gpr_slots[2])
+            let a3 = self.fb.load_slot_i64(self.gpr_slots[6])
+            let a4 = self.fb.load_slot_i64(self.gpr_slots[7])
+            let a5 = self.fb.load_slot_i64(self.gpr_slots[5])
+            let r = self.fb.emit_syscall6(mb, nr, a0, a1, a2, a3, a4, a5)
+            self.fb.store_slot_i64(self.gpr_slots[0], r)
             return Ok(true)
         }
         if mn == "UNDEF" || mn == "UD2" {
@@ -509,20 +548,22 @@ impl Amd64Lower {
             discard self.write_op(ops[1], w, addr, line, mn)?
             return Ok(true)
         }
-        if mn == "PUSHQ" {
-            if nops != 1 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "PUSHQ requires 1 operand")) }
-            let val = self.read_op(ops[0], 8, line, mn)?
-            let sp = self.fb.sub_i64(self.fb.load_slot_i64(self.gpr_slots[4]), self.fb.const_i64(8))
+        if mn == "PUSHQ" || mn == "PUSHL" {
+            if nops != 1 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "PUSH requires 1 operand")) }
+            let w = if mn == "PUSHL" { 4 } else { 8 }
+            let val = self.read_op(ops[0], w, line, mn)?
+            let sp = self.fb.sub_i64(self.fb.load_slot_i64(self.gpr_slots[4]), self.fb.const_i64(w))
             self.fb.store_slot_i64(self.gpr_slots[4], sp)
-            self.fb.store_mem_i64(sp, val, 8)
+            self.fb.store_mem_i64(sp, val, w)
             return Ok(true)
         }
-        if mn == "POPQ" {
-            if nops != 1 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "POPQ requires 1 operand")) }
+        if mn == "POPQ" || mn == "POPL" {
+            if nops != 1 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "POP requires 1 operand")) }
+            let w = if mn == "POPL" { 4 } else { 8 }
             let sp = self.fb.load_slot_i64(self.gpr_slots[4])
-            let val = self.fb.load_mem_i64(sp, 8, false)
-            self.fb.store_slot_i64(self.gpr_slots[4], self.fb.add_i64(sp, self.fb.const_i64(8)))
-            discard self.write_op(ops[0], 8, val, line, mn)?
+            let val = self.fb.load_mem_i64(sp, w, false)
+            self.fb.store_slot_i64(self.gpr_slots[4], self.fb.add_i64(sp, self.fb.const_i64(w)))
+            discard self.write_op(ops[0], w, val, line, mn)?
             return Ok(true)
         }
         if mn == "CQO" || mn == "CDQ" {
@@ -814,7 +855,9 @@ impl Amd64Lower {
             || mn == "BSRQ" || mn == "BSRL" || mn == "LZCNTQ" || mn == "LZCNTL"
             || mn == "POPCNTQ" || mn == "POPCNTL"
         {
-            if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "bit-scan/popcnt requires 2 operands")) }
+            if nops != 2 {
+                return Err(P9Error.lower(self.ctx.file_name, line, mn, "bit-scan/popcnt requires 2 operands"))
+            }
             let w = amd64_op_width(mn)
             let src = self.read_op(ops[0], w, line, mn)?
             let z0 = self.fb.const_i64(0)
@@ -924,303 +967,19 @@ impl Amd64Lower {
             }
         }
 
-        // ---- 7. Scalar FP & Core SSE2 (`MOVSD`, `ADDSD`, `SUBSD`, `MULSD`, `DIVSD`, `SQRTSD`, `MOVOU`, `PXOR`, `PAND`, `POR`, `PCMPEQB`, `PMOVMSKB`, `PUNPCKLBW`, `PSHUFL`) ----
-        if mn == "MOVSD" {
-            if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "MOVSD requires 2 operands")) }
-            let src_xmm = ops[0].kind == OperandKind.Reg && amd64_xmm_index(ops[0].reg) >= 0
-            let dst_xmm = ops[1].kind == OperandKind.Reg && amd64_xmm_index(ops[1].reg) >= 0
-            if src_xmm && dst_xmm {
-                let (lo, _) = self.read_xmm(ops[0].reg, line, mn)?
-                let (_, dhi) = self.read_xmm(ops[1].reg, line, mn)?
-                discard self.write_xmm(ops[1].reg, lo, dhi, line, mn)?
-                return Ok(true)
-            }
-            if dst_xmm {
-                let addr = self.eval_mem_addr(ops[0], line, mn)?
-                let bits = self.fb.load_mem_i64(addr, 8, false)
-                discard self.write_xmm(ops[1].reg, bits, self.fb.const_i64(0), line, mn)?
-                return Ok(true)
-            }
-            if src_xmm {
-                let (lo, _) = self.read_xmm(ops[0].reg, line, mn)?
-                let addr = self.eval_mem_addr(ops[1], line, mn)?
-                self.fb.store_mem_i64(addr, lo, 8)
-                return Ok(true)
-            }
-        }
-        if mn == "ADDSD" || mn == "SUBSD" || mn == "MULSD" || mn == "DIVSD" {
-            if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "SSE FP binop requires 2 operands")) }
-            let (s_lo, _) = self.read_xmm(ops[0].reg, line, mn)?
-            let (d_lo, d_hi) = self.read_xmm(ops[1].reg, line, mn)?
-            let kop = match mn { "ADDSD" => "fadd", "SUBSD" => "fsub", "MULSD" => "fmul", _ => "fdiv" }
-            let res = self.fb.fp_binop_f64(kop, d_lo, s_lo)
-            discard self.write_xmm(ops[1].reg, res, d_hi, line, mn)?
-            return Ok(true)
-        }
-        if mn == "SQRTSD" {
-            if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "SQRTSD requires 2 operands")) }
-            let (s_lo, _) = self.read_xmm(ops[0].reg, line, mn)?
-            let (_, d_hi) = self.read_xmm(ops[1].reg, line, mn)?
-            let res = self.fb.fp_sqrt_f64(s_lo)
-            discard self.write_xmm(ops[1].reg, res, d_hi, line, mn)?
-            return Ok(true)
-        }
-        if mn == "MOVOU" || mn == "MOVOA" || mn == "MOVO" {
-            if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "MOVOU requires 2 operands")) }
-            let dst_xmm = ops[1].kind == OperandKind.Reg && amd64_xmm_index(ops[1].reg) >= 0
-            let src_xmm = ops[0].kind == OperandKind.Reg && amd64_xmm_index(ops[0].reg) >= 0
-            if src_xmm && dst_xmm {
-                let (lo, hi) = self.read_xmm(ops[0].reg, line, mn)?
-                discard self.write_xmm(ops[1].reg, lo, hi, line, mn)?
-                return Ok(true)
-            }
-            if dst_xmm {
-                let addr = self.eval_mem_addr(ops[0], line, mn)?
-                let lo = self.fb.load_mem_i64(addr, 8, false)
-                let hi = self.fb.load_mem_i64(self.fb.add_i64(addr, self.fb.const_i64(8)), 8, false)
-                discard self.write_xmm(ops[1].reg, lo, hi, line, mn)?
-                return Ok(true)
-            }
-            if src_xmm {
-                let (lo, hi) = self.read_xmm(ops[0].reg, line, mn)?
-                let addr = self.eval_mem_addr(ops[1], line, mn)?
-                self.fb.store_mem_i64(addr, lo, 8)
-                self.fb.store_mem_i64(self.fb.add_i64(addr, self.fb.const_i64(8)), hi, 8)
-                return Ok(true)
-            }
-        }
-        if mn == "PXOR" || mn == "PAND" || mn == "POR" {
-            if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "PXOR/PAND/POR requires 2 operands")) }
-            let (s_lo, s_hi) = self.read_xmm(ops[0].reg, line, mn)?
-            let (d_lo, d_hi) = self.read_xmm(ops[1].reg, line, mn)?
-            let (r_lo, r_hi) = match mn {
-                "PXOR" => (self.fb.xor_i64(d_lo, s_lo), self.fb.xor_i64(d_hi, s_hi))
-                "PAND" => (self.fb.and_i64(d_lo, s_lo), self.fb.and_i64(d_hi, s_hi))
-                _ => (self.fb.or_i64(d_lo, s_lo), self.fb.or_i64(d_hi, s_hi))
-            }
-            discard self.write_xmm(ops[1].reg, r_lo, r_hi, line, mn)?
-            return Ok(true)
-        }
-        if mn == "PCMPEQB" {
-            if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "PCMPEQB requires 2 operands")) }
-            let (s_lo, s_hi) = self.read_xmm(ops[0].reg, line, mn)?
-            let (d_lo, d_hi) = self.read_xmm(ops[1].reg, line, mn)?
-            let r_lo = self.sse_cmpeq_bytes64(d_lo, s_lo)
-            let r_hi = self.sse_cmpeq_bytes64(d_hi, s_hi)
-            discard self.write_xmm(ops[1].reg, r_lo, r_hi, line, mn)?
-            return Ok(true)
-        }
-        if mn == "PMOVMSKB" {
-            if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "PMOVMSKB requires 2 operands")) }
-            let (lo, hi) = self.read_xmm(ops[0].reg, line, mn)?
-            let m = self.sse_movmskb(lo, hi)
-            discard self.write_op(ops[1], 4, m, line, mn)?
-            return Ok(true)
-        }
-        if mn == "PUNPCKLBW" {
-            if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "PUNPCKLBW requires 2 operands")) }
-            let (s_lo, _) = self.read_xmm(ops[0].reg, line, mn)?
-            let (d_lo, _) = self.read_xmm(ops[1].reg, line, mn)?
-            let m8 = self.fb.const_i64(255)
-            var out_lo = self.fb.const_i64(0)
-            var k = 0
-            while k < 4 {
-                let db = self.fb.and_i64(self.fb.lshr_i64_imm(d_lo, k * 8), m8)
-                let sb = self.fb.and_i64(self.fb.lshr_i64_imm(s_lo, k * 8), m8)
-                out_lo = self.fb.or_i64(out_lo, self.fb.shl_i64_imm(db, k * 16))
-                out_lo = self.fb.or_i64(out_lo, self.fb.shl_i64_imm(sb, k * 16 + 8))
-                k += 1
-            }
-            var out_hi = self.fb.const_i64(0)
-            k = 0
-            while k < 4 {
-                let db = self.fb.and_i64(self.fb.lshr_i64_imm(d_lo, (k + 4) * 8), m8)
-                let sb = self.fb.and_i64(self.fb.lshr_i64_imm(s_lo, (k + 4) * 8), m8)
-                out_hi = self.fb.or_i64(out_hi, self.fb.shl_i64_imm(db, k * 16))
-                out_hi = self.fb.or_i64(out_hi, self.fb.shl_i64_imm(sb, k * 16 + 8))
-                k += 1
-            }
-            discard self.write_xmm(ops[1].reg, out_lo, out_hi, line, mn)?
-            return Ok(true)
-        }
-        if mn == "PSHUFL" {
-            if nops != 3 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "PSHUFL requires $imm, src, dst")) }
-            let imm = ops[0].imm
-            let (s_lo, s_hi) = self.read_xmm(ops[1].reg, line, mn)?
-            let d0 = self.fb.zext32_i64(s_lo)
-            let d1 = self.fb.lshr_i64_imm(s_lo, 32)
-            let d2 = self.fb.zext32_i64(s_hi)
-            let d3 = self.fb.lshr_i64_imm(s_hi, 32)
-            let lanes = [d0, d1, d2, d3]
-            let r0 = lanes[imm & 3]
-            let r1 = lanes[(imm >> 2) & 3]
-            let r2 = lanes[(imm >> 4) & 3]
-            let r3 = lanes[(imm >> 6) & 3]
-            let out_lo = self.fb.or_i64(r0, self.fb.shl_i64_imm(r1, 32))
-            let out_hi = self.fb.or_i64(r2, self.fb.shl_i64_imm(r3, 32))
-            discard self.write_xmm(ops[2].reg, out_lo, out_hi, line, mn)?
+        // ---- 7. Scalar FP & Core SSE2 (`lower_amd64_vec.taut`) ----
+        if self.lower_amd64_fp_sse(ins)? {
             return Ok(true)
         }
 
-        // ---- Fail-Closed Explicit UnsupportedOp ----
+        // ---- Fail-Closed Explicit UnsupportedOp (Feature-classified via OpSpec) ----
+        let spec = lookup_op_spec(self.arch, mn)
         Err(P9Error.unsupported_op(
-            self.ctx.file_name,
-            line,
-            mn,
-            f"AMD64 instruction `{mn}` is not lowered by p9ir (fallback to *_generic.go)",
+                self.ctx.file_name,
+                line,
+                mn,
+                f"x86 {spec.family.name()} instruction `{mn}` is not lowered by p9ir (fallback to *_generic.go)",
         ))
-    }
-
-    fn lower_amd64_tailjump(inout self, target Operand, inout mb KirModuleBuilder, line Int, mn Text) Result[Bool, P9Error] {
-        discard line
-        discard mn
-        if self.ctx.darwin_libc && target.reg.starts_with("libc_") {
-            match resolve_darwin_libc_sym(target.reg) {
-                Some(dsig) => {
-                    mb.add_extern(KirExternDecl {
-                        name = dsig.c_sym,
-                        param_tys = dsig.param_tys,
-                        ret_tys = dsig.ret_tys,
-                        cc = "c",
-                        is_variadic = dsig.is_variadic,
-                    })
-                    let sysv_regs = [7, 6, 2, 1, 8, 9] // DI, SI, DX, CX, R8, R9
-                    var cargs List[Int] = []
-                    var ai = 0
-                    while ai < len(dsig.param_tys) && ai < len(sysv_regs) {
-                        let raw = self.fb.load_slot_i64(self.gpr_slots[sysv_regs[ai]])
-                        cargs.push(coerce_i64_to_ty(self.fb, raw, dsig.param_tys[ai]))
-                        ai += 1
-                    }
-                    let rty = if len(dsig.ret_tys) > 0 { dsig.ret_tys[0] } else { KirTy.Void }
-                    let r = self.fb.emit_call(rty, dsig.c_sym, cargs)
-                    if r >= 0 {
-                        self.fb.store_slot_i64(self.gpr_slots[0], coerce_ty_to_i64(self.fb, r, rty))
-                    }
-                    self.emit_epilogue_ret()
-                    return Ok(true)
-                }
-                None => {}
-            }
-        }
-
-        let callee_sym = sanitize_kir_sym(target.reg, target.is_local, self.ctx.pkg_prefix)
-        match self.ctx.known_sigs.get(callee_sym) {
-            Some(csig) => {
-                var cargs List[Int] = []
-                if csig.abi == GoAbi.Abi0 && self.sig.abi == GoAbi.Abi0 && len(csig.params) == len(self.sig.params) {
-                    var pi = 0
-                    while pi < len(csig.params) {
-                        let ps = csig.params[pi]
-                        let p = self.fb.ptr_add_imm(self.fp_frame_ptr, ps.offset)
-                        let raw = self.fb.load_mem_ptr(p, ps.size, false)
-                        cargs.push(coerce_i64_to_ty(self.fb, raw, ps.ty))
-                        pi += 1
-                    }
-                } else {
-                    var pi = 0
-                    while pi < len(csig.params) {
-                        let ridx = if csig.params[pi].reg_idx >= 0 && csig.params[pi].reg_idx < 16 {
-                            csig.params[pi].reg_idx
-                        } else if pi >= 0 && pi <= 8 {
-                            amd64_abi_internal_reg(pi)
-                        } else {
-                            0
-                        }
-                        let raw = self.fb.load_slot_i64(self.gpr_slots[ridx])
-                        cargs.push(coerce_i64_to_ty(self.fb, raw, csig.params[pi].ty))
-                        pi += 1
-                    }
-                }
-                if kir_tys_match(csig.rets, self.sig.rets) {
-                    self.fb.emit_tailcall(callee_sym, cargs)
-                } else {
-                    let rty = if len(csig.rets) > 0 { csig.rets[0].ty } else { KirTy.Void }
-                    let r = self.fb.emit_call(rty, callee_sym, cargs)
-                    if r >= 0 {
-                        let v64 = coerce_ty_to_i64(self.fb, r, rty)
-                        self.fb.store_slot_i64(self.gpr_slots[0], v64)
-                        if self.sig.abi == GoAbi.Abi0 && len(self.sig.rets) > 0 {
-                            let rp = self.fb.ptr_add_imm(self.fp_frame_ptr, self.sig.rets[0].offset)
-                            self.fb.store_mem_ptr(rp, v64, self.sig.rets[0].size)
-                        }
-                    }
-                    self.emit_epilogue_ret()
-                }
-                Ok(true)
-            }
-            None => {
-                var ptys List[KirTy] = []
-                var rtys List[KirTy] = []
-                var cargs List[Int] = []
-                var pi = 0
-                while pi < len(self.sig.params) {
-                    ptys.push(self.sig.params[pi].ty)
-                    let raw = if self.sig.abi == GoAbi.Abi0 {
-                        let p = self.fb.ptr_add_imm(self.fp_frame_ptr, self.sig.params[pi].offset)
-                        self.fb.load_mem_ptr(p, self.sig.params[pi].size, false)
-                    } else {
-                        let ridx = if self.sig.params[pi].reg_idx >= 0 && self.sig.params[pi].reg_idx < 16 {
-                            self.sig.params[pi].reg_idx
-                        } else if pi >= 0 && pi <= 8 {
-                            amd64_abi_internal_reg(pi)
-                        } else {
-                            0
-                        }
-                        self.fb.load_slot_i64(self.gpr_slots[ridx])
-                    }
-                    cargs.push(coerce_i64_to_ty(self.fb, raw, self.sig.params[pi].ty))
-                    pi += 1
-                }
-                var ri = 0
-                while ri < len(self.sig.rets) {
-                    rtys.push(self.sig.rets[ri].ty)
-                    ri += 1
-                }
-                mb.add_extern(KirExternDecl { name = callee_sym, param_tys = ptys, ret_tys = rtys, cc = "c", is_variadic = false })
-                self.fb.emit_tailcall(callee_sym, cargs)
-                Ok(true)
-            }
-        }
-    }
-
-    fn lower_amd64_call(inout self, target Operand, inout mb KirModuleBuilder, line Int, mn Text) Result[Bool, P9Error] {
-        if target.kind != OperandKind.SymRef {
-            return Err(P9Error.lower(self.ctx.file_name, line, mn, "unsupported CALL target operand"))
-        }
-        if self.ctx.darwin_libc && target.reg.starts_with("libc_") {
-            match resolve_darwin_libc_sym(target.reg) {
-                Some(dsig) => {
-                    mb.add_extern(KirExternDecl {
-                        name = dsig.c_sym,
-                        param_tys = dsig.param_tys,
-                        ret_tys = dsig.ret_tys,
-                        cc = "c",
-                        is_variadic = dsig.is_variadic,
-                    })
-                    let sysv_regs = [7, 6, 2, 1, 8, 9] // DI, SI, DX, CX, R8, R9
-                    var cargs List[Int] = []
-                    var ai = 0
-                    while ai < len(dsig.param_tys) && ai < len(sysv_regs) {
-                        let raw = self.fb.load_slot_i64(self.gpr_slots[sysv_regs[ai]])
-                        cargs.push(coerce_i64_to_ty(self.fb, raw, dsig.param_tys[ai]))
-                        ai += 1
-                    }
-                    let rty = if len(dsig.ret_tys) > 0 { dsig.ret_tys[0] } else { KirTy.Void }
-                    let r = self.fb.emit_call(rty, dsig.c_sym, cargs)
-                    if r >= 0 {
-                        self.fb.store_slot_i64(self.gpr_slots[0], coerce_ty_to_i64(self.fb, r, rty))
-                    }
-                    return Ok(true)
-                }
-                None => {}
-            }
-        }
-        let callee_sym = sanitize_kir_sym(target.reg, target.is_local, self.ctx.pkg_prefix)
-        mb.add_extern(KirExternDecl { name = callee_sym, param_tys = [], ret_tys = [KirTy.I64], cc = "c", is_variadic = false })
-        let r = self.fb.emit_call(KirTy.I64, callee_sym, [])
-        self.fb.store_slot_i64(self.gpr_slots[0], r)
-        Ok(true)
     }
 }
 
@@ -1244,6 +1003,26 @@ pure fn is_amd64_cond_name(c Text) Bool {
 /// Lower a single AMD64 Plan 9 `TEXT` declaration into Kova KIR and add it to `mb`.
 pub fn lower_amd64_func(
     ctx LowerContext,
+    td TextDecl,
+    sig FuncSig,
+    inout mb KirModuleBuilder
+) Result[Bool, P9Error] {
+    lower_x86_func(ctx, Arch.Amd64, td, sig, mb)
+}
+
+/// Lower a single 386 (`Arch.X86_32`) Plan 9 `TEXT` declaration into Kova KIR and add it to `mb`.
+pub fn lower_386_func(
+    ctx LowerContext,
+    td TextDecl,
+    sig FuncSig,
+    inout mb KirModuleBuilder
+) Result[Bool, P9Error] {
+    lower_x86_func(ctx, Arch.X86_32, td, sig, mb)
+}
+
+fn lower_x86_func(
+    ctx LowerContext,
+    arch Arch,
     td TextDecl,
     sig FuncSig,
     inout mb KirModuleBuilder
@@ -1287,6 +1066,8 @@ pub fn lower_amd64_func(
 
     let local_sz = if td.frame_size > 0 { td.frame_size + 128 } else { 256 }
     let raw_sp_buf = fb.alloc_slot(local_sz, 16)
+    let raw_tls_buf = fb.alloc_slot(64, 8)
+    let tls_slot = fb.alloc_slot(8, 8)
     let flag_zf = fb.alloc_slot(8, 8)
     let flag_sf = fb.alloc_slot(8, 8)
     let flag_cf = fb.alloc_slot(8, 8)
@@ -1299,6 +1080,7 @@ pub fn lower_amd64_func(
 
     let sp_top_ptr = fb.ptr_add_imm(raw_sp_buf, local_sz - 16)
     fb.store_slot_i64(gpr_slots[4], fb.bitcast("i64", sp_top_ptr))
+    fb.store_slot_i64(tls_slot, fb.bitcast("i64", raw_tls_buf))
     let z0 = fb.const_i64(0)
     fb.store_slot_i64(flag_zf, z0)
     fb.store_slot_i64(flag_sf, z0)
@@ -1309,7 +1091,7 @@ pub fn lower_amd64_func(
         pi = 0
         while pi < len(sig.params) {
             let ps = sig.params[pi]
-            let pval = coerce_ty_to_i64(fb, fb.param_val(pi), ps.ty)
+            let pval = fb.coerce_ty_to_i64(fb.param_val(pi), ps.ty)
             let addr_p = fb.ptr_add_imm(fp_frame_ptr, ps.offset)
             fb.store_mem_ptr(addr_p, pval, ps.size)
             pi += 1
@@ -1318,7 +1100,7 @@ pub fn lower_amd64_func(
         pi = 0
         while pi < len(sig.params) {
             let ps = sig.params[pi]
-            let pval = coerce_ty_to_i64(fb, fb.param_val(pi), ps.ty)
+            let pval = fb.coerce_ty_to_i64(fb.param_val(pi), ps.ty)
             if ps.ty == KirTy.F64 || ps.ty == KirTy.F32 {
                 fb.store_slot_i64(xmm_lo[pi], pval)
             } else {
@@ -1407,12 +1189,15 @@ pub fn lower_amd64_func(
 
     var st = Amd64Lower {
         ctx,
+        arch,
+        is_32bit = arch == Arch.X86_32,
         td,
         sig,
         fb,
         gpr_slots,
         xmm_lo,
         xmm_hi,
+        tls_slot,
         fp_frame_ptr,
         flag_zf,
         flag_sf,

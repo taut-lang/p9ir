@@ -105,7 +105,13 @@ pure fn parse_uint_radix(s Text, start Int, radix Int) Int {
         } else if radix == 8 {
             acc = (acc << 3) | d
         } else {
-            acc = acc * 10 + d
+            // Safe 64-bit decimal accumulation (wraps cleanly for 2^63..2^64-1 literals)
+            let hi = (acc >> 32) & 4294967295
+            let lo = acc & 4294967295
+            let lo2 = lo * 10 + d
+            let carry = (lo2 >> 32) & 4294967295
+            let hi2 = (hi * 10 + carry) & 4294967295
+            acc = (hi2 << 32) | (lo2 & 4294967295)
         }
         i += 1
     }
@@ -121,11 +127,26 @@ pure fn decode_escaped_string(file Text, line Int, raw Text) Result[Text, P9Erro
         if b == 92 && i + 1 < n {
             let nxt = raw.byte_at(i + 1) as Int
             match nxt {
-                110 => { tb.push("\n"); i += 2 }
-                114 => { tb.push("\r"); i += 2 }
-                116 => { tb.push("\t"); i += 2 }
-                34 => { tb.push("\""); i += 2 }
-                92 => { tb.push("\\"); i += 2 }
+                110 => {
+                    tb.push("\n")
+                    i += 2
+                }
+                114 => {
+                    tb.push("\r")
+                    i += 2
+                }
+                116 => {
+                    tb.push("\t")
+                    i += 2
+                }
+                34 => {
+                    tb.push("\"")
+                    i += 2
+                }
+                92 => {
+                    tb.push("\\")
+                    i += 2
+                }
                 48 => {
                     var z = Bytes.new(0)
                     z.push(0u8)
