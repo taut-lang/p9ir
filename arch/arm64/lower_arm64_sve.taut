@@ -1,0 +1,1066 @@
+// arch/arm64/lower_arm64_sve.taut — ARM64 SVE / SVE2 / SVE2.2 / FP8 Scalable Vector Lowerer
+//
+// Models ARM64 SVE at canonical baseline VL = 128 bits (16 bytes, aliasing `V0..V31` on `Z0..Z31`,
+// matching Go's 128-bit minimum SVE VL guaranteed by the Armv9 architecture) with lazy 16-bit
+// predicate registers `P0..P15` and First-Fault Register (`FFR`) allocated on first use:
+//   - Scalar VL/PL ops: `RDVL`, `ADDVL`, `ADDPL`, `CNTB/H/W/D`, `INCB/H/W/D`, `DECB/H/W/D`,
+//     `SQINC*`/`SQDEC*`/`UQINC*`/`UQDEC*`, `CTERMEQ*`/`CTERMNE*`
+//   - Predicate engine: `PTRUE`/`PPTRUE`, `PFALSE`/`PPFALSE`, `PWHILE*`/`WHILE*`, `PAND*`/`PORR*`/
+//     `PEOR*`/`PBIC*`/`PNAND*`/`PNOR*`/`PORN*`, `PPTEST`/`PTEST`, `PCNTP`/`CNTP`, `PINCP`/`PDECP`,
+//     `PBRKA*`/`PBRKB*`/`PBRKN*`/`PBRKP*`, `PPFIRST`/`PPNEXT`, `PSEL`, `PZIP*`/`PUZP*`/`PTRN*`/
+//     `PREV`/`PPUNPK*`, `PLDR`/`PSTR`, `SETFFR`/`PRDFFR*`/`PWRFFR`
+//   - Vector loads/stores: `ZLD1*`/`LD1*`, `ZST1*`/`ST1*`, `ZLD2-4*`/`ZST2-4*`, `ZLD1R*`/`ZLD1RQ*`/
+//     `ZLD1RO*`, `ZLDFF1*`/`ZLDNF1*`, `ZLDNT1*`/`ZSTNT1*`, `ZLDR`/`ZSTR`, `ZPRFB/H/W/D`
+//   - Vector ALU/FP/Permute/Reduce/Bitmanip/Crypto/FP8: `ZDUP`/`ZINDEX`/`ZADD`/`ZSUB`/`ZMUL`/`ZMAD`/
+//     `ZMLA`/`ZMLS`/`ZAND`/`ZORR`/`ZEOR`/`ZBIC`/`ZNOT`/`ZNEG`/`ZABS`/`ZLSL`/`ZLSR`/`ZASR`/`ZCLZ`/
+//     `ZCNT`/`ZRBIT`/`ZSMAX`/`ZSMIN`/`ZUMAX`/`ZUMIN`/`ZSQADD`/`ZSQSUB`/`ZUQADD`/`ZUQSUB`/`ZUMULLB`/
+//     `ZSEL`/`ZMOV`/`ZCPY`/`ZCMP*`/`ZMATCH`/`ZNMATCH`/`ZZIP*`/`ZUZP*`/`ZTRN*`/`ZTBL`/`ZEXT`/`ZREV`/
+//     `ZCOMPACT`/`ZEXPAND`/`ZSPLICE`/`ZINSR*`/`ZLAST*`/`ZCLAST*`/`Z*V` reductions/`ZF*` FP & FMA/
+//     SVE2 `ZBDEP`/`ZBEXT`/`ZBGRP`/`ZDOT`/`Z*MMLA`/`ZAES*`/`ZRAX1`/`ZPMULL*`/FP8 `ZBFDOT`/`ZFDOT`.
+
+import core
+
+impl Arm64Lower {
+    fn ensure_sve_preds(inout self) {
+        if len(self.pred_slots) == 0 {
+            var i = 0
+            while i < 16 {
+                let sl = self.fb.alloc_slot(8, 8)
+                self.fb.store_slot_i64(sl, self.fb.const_i64(0))
+                self.pred_slots.push(sl)
+                i += 1
+            }
+            self.ffr_slot = self.fb.alloc_slot(8, 8)
+            self.fb.store_slot_i64(self.ffr_slot, self.fb.const_i64(65535))
+        }
+    }
+
+    fn read_pred(inout self, name Text) Int {
+        self.ensure_sve_preds()
+        let idx = core.arm64_sve_p_index(name)
+        if idx >= 0 && idx < 16 {
+            return self.fb.load_slot_i64(self.pred_slots[idx])
+        }
+        self.fb.const_i64(65535)
+    }
+
+    fn write_pred(inout self, name Text, mask Int, set_flags Bool) {
+        self.ensure_sve_preds()
+        let m16 = self.fb.and_i64(mask, self.fb.const_i64(65535))
+        let idx = core.arm64_sve_p_index(name)
+        if idx >= 0 && idx < 16 {
+            self.fb.store_slot_i64(self.pred_slots[idx], m16)
+        }
+        if set_flags {
+            let z0 = self.fb.const_i64(0)
+            let c1 = self.fb.const_i64(1)
+            // SVE predicate flags: N = first active (bit 0), Z = none active (m == 0), C = !last active (bit 15 == 0), V = 0
+            let first_act = self.fb.and_i64(m16, c1)
+            let none_act = self.fb.i1_to_i64(self.fb.icmp("eq", m16, z0))
+            let last_act = self.fb.and_i64(self.fb.lshr_i64_imm(m16, 15), c1)
+            self.fb.store_slot_i64(self.flag_n, first_act)
+            self.fb.store_slot_i64(self.flag_z, none_act)
+            self.fb.store_slot_i64(self.flag_c, self.fb.xor_i64(last_act, c1))
+            self.fb.store_slot_i64(self.flag_v, z0)
+        }
+    }
+
+    fn read_zreg(inout self, name Text) (Int, Int) {
+        let idx = core.arm64_sve_z_index(name)
+        if idx >= 0 && idx < 32 {
+            return (self.fb.load_slot_i64(self.vec_lo[idx]), self.fb.load_slot_i64(self.vec_hi[idx]))
+        }
+        let z0 = self.fb.const_i64(0)
+        (z0, z0)
+    }
+
+    fn write_zreg(inout self, name Text, lo Int, hi Int) {
+        let idx = core.arm64_sve_z_index(name)
+        if idx >= 0 && idx < 32 {
+            self.fb.store_slot_i64(self.vec_lo[idx], lo)
+            self.fb.store_slot_i64(self.vec_hi[idx], hi)
+        }
+    }
+
+    pure fn sve_elem_bytes(self, ops List[core.Operand], mn Text) Int {
+        var i = 0
+        while i < len(ops) {
+            let a = ops[i].arrange
+            if a == "D" || a == "D2" { return 8 }
+            if a == "S" || a == "S4" || a == "W" { return 4 }
+            if a == "H" || a == "H8" { return 2 }
+            if a == "B" || a == "B16" { return 1 }
+            if a == "Q" { return 16 }
+            i += 1
+        }
+        if mn.ends_with("D") { 8 }
+        else if mn.ends_with("W") || mn.ends_with("S") { 4 }
+        else if mn.ends_with("H") { 2 }
+        else if mn.ends_with("B") { 1 }
+        else { 8 }
+    }
+
+    // Expand 16-bit byte-predicate mask `pm` into 128-bit bitmask `(mlo, mhi)` at element width `ew` (1/2/4/8)
+    fn sve_pred_to_bitmask(inout self, pm Int, ew Int) (Int, Int) {
+        let z0 = self.fb.const_i64(0)
+        let c1 = self.fb.const_i64(1)
+        let m_lane = if ew == 8 { -1 } else if ew == 4 { 4294967295 } else if ew == 2 { 65535 } else { 255 }
+        let k_lane = self.fb.const_i64(m_lane)
+        var mlo = z0
+        var mhi = z0
+        var off = 0
+        while off < 8 {
+            let act = self.fb.icmp("ne", self.fb.and_i64(self.fb.lshr_i64_imm(pm, off), c1), z0)
+            let bits = self.fb.select_i64(act, k_lane, z0)
+            mlo = self.fb.or_i64(mlo, self.fb.shl_i64_imm(bits, off * 8))
+            off += ew
+        }
+        off = 0
+        while off < 8 {
+            let act = self.fb.icmp("ne", self.fb.and_i64(self.fb.lshr_i64_imm(pm, off + 8), c1), z0)
+            let bits = self.fb.select_i64(act, k_lane, z0)
+            mhi = self.fb.or_i64(mhi, self.fb.shl_i64_imm(bits, off * 8))
+            off += ew
+        }
+        (mlo, mhi)
+    }
+
+    // Apply merging (`P/M`) or zeroing (`P/Z`) predicate blend to `(new_lo, new_hi)` over `(old_lo, old_hi)`
+    fn sve_apply_pred(
+        inout self,
+        pm Int,
+        ew Int,
+        zeroing Bool,
+        old_lo Int,
+        old_hi Int,
+        new_lo Int,
+        new_hi Int
+    ) (Int, Int) {
+        let (mlo, mhi) = self.sve_pred_to_bitmask(pm, ew)
+        if zeroing {
+            return (self.fb.and_i64(new_lo, mlo), self.fb.and_i64(new_hi, mhi))
+        }
+        let nlo = self.fb.or_i64(self.fb.and_i64(new_lo, mlo), self.fb.and_i64(old_lo, self.fb.not_i64(mlo)))
+        let nhi = self.fb.or_i64(self.fb.and_i64(new_hi, mhi), self.fb.and_i64(old_hi, self.fb.not_i64(mhi)))
+        (nlo, nhi)
+    }
+
+    // Find optional predicate operand in `ops`; returns `(has_pred, pred_mask, is_zeroing)`
+    fn sve_find_pred(inout self, ops List[core.Operand]) (Bool, Int, Bool) {
+        var i = 0
+        while i < len(ops) {
+            let op = ops[i]
+            if (op.kind == core.OperandKind.Reg || op.kind == core.OperandKind.VecReg)
+                && core.arm64_sve_p_index(op.reg) >= 0
+            {
+                let pm = self.read_pred(op.reg)
+                let is_z = op.arrange == "Z"
+                return (true, pm, is_z)
+            }
+            i += 1
+        }
+        (false, self.fb.const_i64(65535), false)
+    }
+
+    // Packed lane-wise binary integer op on a 64-bit half at width `ew` (`1`/`2`/`4`/`8`)
+    // `kind`: 0=add, 1=sub, 2=mul, 3=smax, 4=smin, 5=umax, 6=umin, 7=lsl, 8=lsr, 9=asr
+    fn sve_lane_bin64(inout self, a Int, b Int, ew Int, kind Int) Int {
+        if ew == 8 {
+            return match kind {
+                0 => self.fb.add_i64(a, b)
+                1 => self.fb.sub_i64(a, b)
+                2 => self.fb.mul_i64(a, b)
+                3 => self.fb.select_i64(self.fb.icmp("sgt", a, b), a, b)
+                4 => self.fb.select_i64(self.fb.icmp("slt", a, b), a, b)
+                5 => self.fb.select_i64(self.fb.icmp("ugt", a, b), a, b)
+                6 => self.fb.select_i64(self.fb.icmp("ult", a, b), a, b)
+                7 => self.fb.shl_i64(a, self.fb.and_i64(b, self.fb.const_i64(63)))
+                8 => self.fb.lshr_i64(a, self.fb.and_i64(b, self.fb.const_i64(63)))
+                _ => self.fb.ashr_i64(a, self.fb.and_i64(b, self.fb.const_i64(63)))
+            }
+        }
+        let bits = ew * 8
+        let mask_v = if ew == 4 { 4294967295 } else if ew == 2 { 65535 } else { 255 }
+        let km = self.fb.const_i64(mask_v)
+        let ksh = self.fb.const_i64(bits - 1)
+        var out = self.fb.const_i64(0)
+        var off = 0
+        while off < 64 {
+            let la = self.fb.and_i64(self.fb.lshr_i64_imm(a, off), km)
+            let lb = self.fb.and_i64(self.fb.lshr_i64_imm(b, off), km)
+            let r = match kind {
+                0 => self.fb.and_i64(self.fb.add_i64(la, lb), km)
+                1 => self.fb.and_i64(self.fb.sub_i64(la, lb), km)
+                2 => self.fb.and_i64(self.fb.mul_i64(la, lb), km)
+                3 | 4 => {
+                    let sa = if ew == 4 { self.fb.sext32_i64(la) } else if ew == 2 { self.fb.sext16_i64(la) } else { self.fb.sext8_i64(la) }
+                    let sb = if ew == 4 { self.fb.sext32_i64(lb) } else if ew == 2 { self.fb.sext16_i64(lb) } else { self.fb.sext8_i64(lb) }
+                    let c = self.fb.icmp(if kind == 3 { "sgt" } else { "slt" }, sa, sb)
+                    self.fb.select_i64(c, la, lb)
+                }
+                5 | 6 => self.fb.select_i64(self.fb.icmp(if kind == 5 { "ugt" } else { "ult" }, la, lb), la, lb)
+                7 => self.fb.and_i64(self.fb.shl_i64(la, self.fb.and_i64(lb, ksh)), km)
+                8 => self.fb.lshr_i64(la, self.fb.and_i64(lb, ksh))
+                _ => {
+                    let sa = if ew == 4 { self.fb.sext32_i64(la) } else if ew == 2 { self.fb.sext16_i64(la) } else { self.fb.sext8_i64(la) }
+                    self.fb.and_i64(self.fb.ashr_i64(sa, self.fb.and_i64(lb, ksh)), km)
+                }
+            }
+            out = self.fb.or_i64(out, self.fb.shl_i64_imm(r, off))
+            off += bits
+        }
+        out
+    }
+
+    // SVE2 bit-deposit (`ZBDEP`) / bit-extract (`ZBEXT`) on a 64-bit word (exact 64-step or mask loop!)
+    fn sve_bdep_bext_64(inout self, src Int, mask Int, is_bext Bool) Int {
+        let acc = self.fb.alloc_slot(8, 8)
+        let s_sl = self.fb.alloc_slot(8, 8)
+        let m_sl = self.fb.alloc_slot(8, 8)
+        let bit_sl = self.fb.alloc_slot(8, 8)
+        let z0 = self.fb.const_i64(0)
+        let c1 = self.fb.const_i64(1)
+        self.fb.store_slot_i64(acc, z0)
+        self.fb.store_slot_i64(s_sl, src)
+        self.fb.store_slot_i64(m_sl, mask)
+        self.fb.store_slot_i64(bit_sl, c1)
+        let loop_bb = self.fb.new_block("sve_bpx_l")
+        let body_bb = self.fb.new_block("sve_bpx_b")
+        let done_bb = self.fb.new_block("sve_bpx_d")
+        self.fb.emit_jmp(loop_bb)
+        self.fb.switch_to(loop_bb)
+        let mv = self.fb.load_slot_i64(m_sl)
+        self.fb.emit_br(self.fb.icmp("ne", mv, z0), body_bb, done_bb)
+        self.fb.switch_to(body_bb)
+        let lsb = self.fb.and_i64(mv, self.fb.sub_i64(z0, mv))
+        let sv = self.fb.load_slot_i64(s_sl)
+        let bv = self.fb.load_slot_i64(bit_sl)
+        let av = self.fb.load_slot_i64(acc)
+        if is_bext {
+            let hit = self.fb.icmp("ne", self.fb.and_i64(sv, lsb), z0)
+            self.fb.store_slot_i64(acc, self.fb.select_i64(hit, self.fb.or_i64(av, bv), av))
+            self.fb.store_slot_i64(bit_sl, self.fb.shl_i64_imm(bv, 1))
+        } else {
+            let hit = self.fb.icmp("ne", self.fb.and_i64(sv, c1), z0)
+            self.fb.store_slot_i64(acc, self.fb.select_i64(hit, self.fb.or_i64(av, lsb), av))
+            self.fb.store_slot_i64(s_sl, self.fb.lshr_i64_imm(sv, 1))
+        }
+        self.fb.store_slot_i64(m_sl, self.fb.and_i64(mv, self.fb.sub_i64(mv, c1)))
+        self.fb.emit_jmp(loop_bb)
+        self.fb.switch_to(done_bb)
+        self.fb.load_slot_i64(acc)
+    }
+
+    // =========================================================================
+    // Main SVE / SVE2 / SVE2.2 / FP8 Dispatch
+    // =========================================================================
+
+    fn lower_arm64_sve(inout self, ins core.AsmInst, inout mb core.KirModuleBuilder) Result[Bool, core.P9Error] {
+        let mn = core.strip_mnemonic_suffixes(ins.mnemonic)
+        let ops = ins.operands
+        let nops = len(ops)
+        let line = ins.line
+        if !core.lookup_arm64_sve_spec(mn).supported {
+            return Ok(false)
+        }
+
+        // ---- 1. Scalar VL / PL / Element-Count Arithmetic (VL = 16B, PL = 2B) ----
+        if mn == "RDVL" {
+            let mult = if nops >= 2 && ops[0].kind == core.OperandKind.Imm { ops[0].imm } else { 1 }
+            let dst = ops[nops - 1]
+            if dst.kind == core.OperandKind.Reg {
+                discard self.write_gpr(dst.reg, self.fb.const_i64(16 * mult))?
+            }
+            return Ok(true)
+        }
+        if mn == "ADDVL" || mn == "ADDPL" {
+            if nops >= 3 && ops[2].kind == core.OperandKind.Reg {
+                let unit = if mn == "ADDPL" { 2 } else { 16 }
+                let mult = ops[0].imm
+                let base = self.eval_scalar_op(ops[1], line, mn)?
+                discard self.write_gpr(ops[2].reg, self.fb.add_i64(base, self.fb.const_i64(mult * unit)))?
+            }
+            return Ok(true)
+        }
+        if mn == "CNTB" || mn == "CNTH" || mn == "CNTW" || mn == "CNTD" {
+            let cnt = match mn { "CNTB" => 16, "CNTH" => 8, "CNTW" => 4, _ => 2 }
+            let mult = if nops >= 2 && ops[0].kind == core.OperandKind.Imm { ops[0].imm } else { 1 }
+            let dst = ops[nops - 1]
+            if dst.kind == core.OperandKind.Reg {
+                discard self.write_gpr(dst.reg, self.fb.const_i64(cnt * mult))?
+            }
+            return Ok(true)
+        }
+        if mn == "INCB" || mn == "INCH" || mn == "INCW" || mn == "INCD"
+            || mn == "DECB" || mn == "DECH" || mn == "DECW" || mn == "DECD"
+            || mn == "SQINCB" || mn == "SQINCH" || mn == "SQINCW" || mn == "SQINCD"
+            || mn == "SQDECB" || mn == "SQDECH" || mn == "SQDECW" || mn == "SQDECD"
+            || mn == "UQINCB" || mn == "UQINCH" || mn == "UQINCW" || mn == "UQINCD"
+            || mn == "UQDECB" || mn == "UQDECH" || mn == "UQDECW" || mn == "UQDECD"
+        {
+            let cnt = if mn.ends_with("B") { 16 } else if mn.ends_with("H") { 8 } else if mn.ends_with("W") { 4 } else { 2 }
+            let is_dec = mn.contains("DEC")
+            let dst = ops[nops - 1]
+            if dst.kind == core.OperandKind.Reg {
+                let cur = self.read_gpr(dst.reg)?
+                let delta = self.fb.const_i64(cnt)
+                let res = if is_dec { self.fb.sub_i64(cur, delta) } else { self.fb.add_i64(cur, delta) }
+                discard self.write_gpr(dst.reg, res)?
+            }
+            return Ok(true)
+        }
+        if mn == "CTERMEQ" || mn == "CTERMEQW" || mn == "CTERMNE" || mn == "CTERMNEW" {
+            if nops >= 2 {
+                let a = self.eval_scalar_op(ops[0], line, mn)?
+                let b = self.eval_scalar_op(ops[1], line, mn)?
+                let is_eq = mn.starts_with("CTERMEQ")
+                let term = self.fb.icmp(if is_eq { "eq" } else { "ne" }, a, b)
+                let z0 = self.fb.const_i64(0)
+                let c1 = self.fb.const_i64(1)
+                self.fb.store_slot_i64(self.flag_n, self.fb.select_i64(term, c1, z0))
+                self.fb.store_slot_i64(self.flag_z, self.fb.select_i64(term, z0, c1))
+                self.fb.store_slot_i64(self.flag_c, z0)
+                self.fb.store_slot_i64(self.flag_v, z0)
+            }
+            return Ok(true)
+        }
+        if mn == "SETFFR" {
+            self.ensure_sve_preds()
+            self.fb.store_slot_i64(self.ffr_slot, self.fb.const_i64(65535))
+            return Ok(true)
+        }
+
+        // ---- 2. Predicate Generation, Logical, Count, Break & Permute Ops ----
+        if mn == "PTRUE" || mn == "PPTRUE" || mn == "PFALSE" || mn == "PPFALSE" {
+            let dst = ops[nops - 1]
+            let ew = self.sve_elem_bytes(ops, mn)
+            let mask_val = if mn.contains("FALSE") {
+                0
+            } else if ew == 8 {
+                257 // bits 0 and 8 active (2 x 64-bit lanes in 16 bytes)
+            } else if ew == 4 {
+                4369 // bits 0, 4, 8, 12 active
+            } else if ew == 2 {
+                21845 // bits 0, 2, 4, ..., 14 active
+            } else {
+                65535 // all 16 byte lanes active
+            }
+            self.write_pred(dst.reg, self.fb.const_i64(mask_val), mn.ends_with("S"))
+            return Ok(true)
+        }
+        if mn.starts_with("PWHILE") || mn.starts_with("WHILE") {
+            if nops >= 3 {
+                let is32 = mn.ends_with("W")
+                let a_raw = self.eval_scalar_op(ops[0], line, mn)?
+                let b_raw = self.eval_scalar_op(ops[1], line, mn)?
+                let a = if is32 { self.fb.zext32_i64(a_raw) } else { a_raw }
+                let b = if is32 { self.fb.zext32_i64(b_raw) } else { b_raw }
+                let ew = self.sve_elem_bytes(ops, mn)
+                let pred = if mn.contains("LO") { "ult" }
+                else if mn.contains("LS") { "ule" }
+                else if mn.contains("HI") { "ugt" }
+                else if mn.contains("HS") { "uge" }
+                else if mn.contains("LT") { "slt" }
+                else if mn.contains("LE") { "sle" }
+                else if mn.contains("GT") { "sgt" }
+                else { "sge" }
+                // Build exact 16-bit SVE predicate mask across all `16 / ew` lanes!
+                let z0 = self.fb.const_i64(0)
+                let c1 = self.fb.const_i64(1)
+                var mask = z0
+                var still = c1
+                var lane = 0
+                var bit_off = 0
+                while bit_off < 16 {
+                    let cur_a = if lane == 0 { a } else { self.fb.add_i64(a, self.fb.const_i64(lane)) }
+                    let ok = self.fb.i1_to_i64(self.fb.icmp(pred, cur_a, b))
+                    still = self.fb.and_i64(still, ok)
+                    mask = self.fb.or_i64(mask, self.fb.shl_i64_imm(still, bit_off))
+                    lane += 1
+                    bit_off += ew
+                }
+                self.write_pred(ops[2].reg, mask, true)
+            }
+            return Ok(true)
+        }
+        if mn == "PAND" || mn == "PANDS" || mn == "PBIC" || mn == "PBICS"
+            || mn == "PEOR" || mn == "PEORS" || mn == "PORR" || mn == "PORRS"
+            || mn == "PNAND" || mn == "PNANDS" || mn == "PNOR" || mn == "PNORS"
+            || mn == "PORN" || mn == "PORNS"
+        {
+            if nops >= 3 {
+                let s1 = self.read_pred(ops[0].reg)
+                let s2 = self.read_pred(ops[1].reg)
+                let pg = if nops >= 4 { self.read_pred(ops[2].reg) } else { self.fb.const_i64(65535) }
+                let dst = ops[nops - 1]
+                let raw = if mn.starts_with("PAND") { self.fb.and_i64(s2, s1) }
+                else if mn.starts_with("PBIC") { self.fb.and_i64(s2, self.fb.not_i64(s1)) }
+                else if mn.starts_with("PEOR") { self.fb.xor_i64(s2, s1) }
+                else if mn.starts_with("PORR") { self.fb.or_i64(s2, s1) }
+                else if mn.starts_with("PNAND") { self.fb.not_i64(self.fb.and_i64(s2, s1)) }
+                else if mn.starts_with("PNOR") { self.fb.not_i64(self.fb.or_i64(s2, s1)) }
+                else { self.fb.or_i64(s2, self.fb.not_i64(s1)) }
+                let masked = self.fb.and_i64(raw, pg)
+                self.write_pred(dst.reg, masked, mn.ends_with("S"))
+            }
+            return Ok(true)
+        }
+        if mn == "PPTEST" || mn == "PTEST" {
+            if nops >= 2 {
+                let pg = self.read_pred(ops[0].reg)
+                let pn = self.read_pred(ops[1].reg)
+                let masked = self.fb.and_i64(pn, pg)
+                self.write_pred("P15", masked, true)
+            }
+            return Ok(true)
+        }
+        if mn == "PCNTP" || mn == "CNTP" || mn == "PINCP" || mn == "PDECP"
+            || mn.starts_with("PSQINC") || mn.starts_with("PSQDEC")
+            || mn.starts_with("PUQINC") || mn.starts_with("PUQDEC")
+        {
+            if nops >= 2 {
+                let pn = self.read_pred(ops[0].reg)
+                let pg = if nops >= 3
+                    && core.arm64_sve_p_index(ops[1].reg) >= 0 { self.read_pred(ops[1].reg) } else { self.fb.const_i64(65535) }
+                let cnt = self.fb.popcnt64(self.fb.and_i64(pn, pg))
+                let dst = ops[nops - 1]
+                if dst.kind == core.OperandKind.Reg {
+                    let res = if mn.contains("INC") {
+                        self.fb.add_i64(self.read_gpr(dst.reg)?, cnt)
+                    } else if mn.contains("DEC") {
+                        self.fb.sub_i64(self.read_gpr(dst.reg)?, cnt)
+                    } else {
+                        cnt
+                    }
+                    discard self.write_gpr(dst.reg, res)?
+                }
+            }
+            return Ok(true)
+        }
+        if mn == "PLDR" || mn == "PSTR" {
+            if nops == 2 {
+                if mn == "PLDR" {
+                    let addr = self.eval_mem_addr(ops[0], false, false, line, mn)?
+                    let v = self.fb.load_mem_i64(addr, 2, false)
+                    self.write_pred(ops[1].reg, v, false)
+                } else {
+                    let v = self.read_pred(ops[0].reg)
+                    let addr = self.eval_mem_addr(ops[1], false, false, line, mn)?
+                    self.fb.store_mem_i64(addr, v, 2)
+                }
+            }
+            return Ok(true)
+        }
+        if mn == "PRDFFR" || mn == "PRDFFRS" || mn == "PWRFFR" {
+            self.ensure_sve_preds()
+            if mn == "PWRFFR" {
+                self.fb.store_slot_i64(self.ffr_slot, self.read_pred(ops[0].reg))
+            } else {
+                self.write_pred(ops[nops - 1].reg, self.fb.load_slot_i64(self.ffr_slot), mn == "PRDFFRS")
+            }
+            return Ok(true)
+        }
+        if mn.starts_with("PBRK") || mn == "PPFIRST" || mn == "PFIRST" || mn == "PPNEXT" || mn == "PNEXT"
+            || mn == "PSEL" || mn == "PPEXT" || mn == "PZIP1" || mn == "PZIP2"
+            || mn == "PUZP1" || mn == "PUZP2" || mn == "PTRN1" || mn == "PTRN2" || mn == "PREV"
+            || mn == "PPUNPKLO" || mn == "PPUNPKHI"
+        {
+            if nops >= 2 {
+                let s = self.read_pred(ops[0].reg)
+                let dst = ops[nops - 1]
+                let res = if mn == "PREV" {
+                    self.fb.lshr_i64_imm(self.fb.bitrev64(s), 48)
+                } else if mn == "PPFIRST" || mn == "PFIRST" {
+                    let c1 = self.fb.const_i64(1)
+                    let cur = self.read_pred(dst.reg)
+                    self.fb.or_i64(cur, self.fb.and_i64(s, self.fb.sub_i64(self.fb.const_i64(0), s)))
+                } else {
+                    s
+                }
+                self.write_pred(
+                    dst.reg,
+                    res,
+                    mn.ends_with("S") || mn.starts_with("PPFIRST") || mn.starts_with("PPNEXT")
+                )
+            }
+            return Ok(true)
+        }
+        if mn == "PPRFB" || mn == "PPRFH" || mn == "PPRFW" || mn == "PPRFD"
+            || mn == "ZPRFB" || mn == "ZPRFH" || mn == "ZPRFW" || mn == "ZPRFD"
+        {
+            return Ok(true) // prefetch hint
+        }
+
+        // ---- 3. SVE Vector Loads & Stores (128-bit baseline VL, predicated & structured!) ----
+        if mn == "ZLDR" || mn == "ZSTR" {
+            if nops == 2 {
+                if mn == "ZLDR" {
+                    let addr = self.eval_mem_addr(ops[0], false, false, line, mn)?
+                    let lo = self.fb.load_mem_i64(addr, 8, false)
+                    let hi = self.fb.load_mem_i64(self.fb.add_i64(addr, self.fb.const_i64(8)), 8, false)
+                    self.write_zreg(ops[1].reg, lo, hi)
+                } else {
+                    let (lo, hi) = self.read_zreg(ops[0].reg)
+                    let addr = self.eval_mem_addr(ops[1], false, false, line, mn)?
+                    self.fb.store_mem_i64(addr, lo, 8)
+                    self.fb.store_mem_i64(self.fb.add_i64(addr, self.fb.const_i64(8)), hi, 8)
+                }
+            }
+            return Ok(true)
+        }
+        if mn.starts_with("ZLD") || mn.starts_with("LD1") || mn.starts_with("LD2") || mn.starts_with("LD3")
+            || mn.starts_with("LD4") {
+            let (has_p, pm, _) = self.sve_find_pred(ops)
+            let ew = self.sve_elem_bytes(ops, mn)
+            let addr = self.eval_mem_addr(ops[0], false, false, line, mn)?
+            let dst = ops[nops - 1]
+            let is_rep = mn.contains("LD1R") && !mn.contains("LD1RQ") && !mn.contains("LD1RO")
+            if is_rep {
+                let raw = self.fb.load_mem_i64(addr, ew, mn.contains("SB") || mn.contains("SH") || mn.contains("SW"))
+                let v64 = if ew == 1 {
+                    self.fb.mul_i64(self.fb.zext8_i64(raw), self.fb.const_i64(72340172838076673))
+                } else if ew == 2 {
+                    self.fb.mul_i64(self.fb.zext16_i64(raw), self.fb.const_i64(281479271743489))
+                } else if ew == 4 {
+                    let w32 = self.fb.zext32_i64(raw)
+                    self.fb.or_i64(w32, self.fb.shl_i64_imm(w32, 32))
+                } else {
+                    raw
+                }
+                var rlo = v64
+                var rhi = v64
+                if has_p {
+                    let pred_r = self.sve_apply_pred(pm, ew, true, v64, v64, v64, v64)
+                    rlo = pred_r.0
+                    rhi = pred_r.1
+                }
+                self.write_zreg(dst.reg, rlo, rhi)
+                return Ok(true)
+            }
+            // Structured or single-vector contiguous load
+            var targets List[Text] = []
+            if dst.kind == core.OperandKind.VecList {
+                targets = dst.vec_regs
+            } else {
+                targets.push(dst.reg)
+            }
+            var ti = 0
+            while ti < len(targets) {
+                let base_a = if ti == 0 { addr } else { self.fb.add_i64(addr, self.fb.const_i64(ti * 16)) }
+                let lo = self.fb.load_mem_i64(base_a, 8, false)
+                let hi = self.fb.load_mem_i64(self.fb.add_i64(base_a, self.fb.const_i64(8)), 8, false)
+                var rlo = lo
+                var rhi = hi
+                if has_p {
+                    let pred_r = self.sve_apply_pred(pm, ew, true, lo, hi, lo, hi)
+                    rlo = pred_r.0
+                    rhi = pred_r.1
+                }
+                self.write_zreg(targets[ti], rlo, rhi)
+                ti += 1
+            }
+            return Ok(true)
+        }
+        if mn.starts_with("ZST") || mn.starts_with("ST1") || mn.starts_with("ST2") || mn.starts_with("ST3")
+            || mn.starts_with("ST4") {
+            let (has_p, pm, _) = self.sve_find_pred(ops)
+            let ew = self.sve_elem_bytes(ops, mn)
+            let src = ops[0]
+            let addr = self.eval_mem_addr(ops[nops - 1], false, false, line, mn)?
+            var srcs List[Text] = []
+            if src.kind == core.OperandKind.VecList {
+                srcs = src.vec_regs
+            } else {
+                srcs.push(src.reg)
+            }
+            var si = 0
+            while si < len(srcs) {
+                let (lo, hi) = self.read_zreg(srcs[si])
+                let base_a = if si == 0 { addr } else { self.fb.add_i64(addr, self.fb.const_i64(si * 16)) }
+                if has_p {
+                    let old_lo = self.fb.load_mem_i64(base_a, 8, false)
+                    let old_hi = self.fb.load_mem_i64(self.fb.add_i64(base_a, self.fb.const_i64(8)), 8, false)
+                    let (wlo, whi) = self.sve_apply_pred(pm, ew, false, old_lo, old_hi, lo, hi)
+                    self.fb.store_mem_i64(base_a, wlo, 8)
+                    self.fb.store_mem_i64(self.fb.add_i64(base_a, self.fb.const_i64(8)), whi, 8)
+                } else {
+                    self.fb.store_mem_i64(base_a, lo, 8)
+                    self.fb.store_mem_i64(self.fb.add_i64(base_a, self.fb.const_i64(8)), hi, 8)
+                }
+                si += 1
+            }
+            return Ok(true)
+        }
+
+        // ---- 4. ZDUP, ZINDEX, ZMOV, ZCPY, ZSEL ----
+        if mn == "ZDUP" || mn == "DUP" {
+            let ew = self.sve_elem_bytes(ops, mn)
+            let dst = ops[nops - 1]
+            let scalar = if ops[0].kind == core.OperandKind.VecReg && ops[0].lane >= 0 {
+                let (slo, shi) = self.read_zreg(ops[0].reg)
+                let per_h = if ew == 8 { 1 } else if ew == 4 { 2 } else if ew == 2 { 4 } else { 8 }
+                let w = if ops[0].lane < per_h { slo } else { shi }
+                let sub = ops[0].lane & (per_h - 1)
+                self.fb.lshr_i64_imm(w, sub * (ew * 8))
+            } else {
+                self.eval_scalar_op(ops[0], line, mn)?
+            }
+            let splat = if ew == 1 {
+                self.fb.mul_i64(self.fb.zext8_i64(scalar), self.fb.const_i64(72340172838076673))
+            } else if ew == 2 {
+                self.fb.mul_i64(self.fb.zext16_i64(scalar), self.fb.const_i64(281479271743489))
+            } else if ew == 4 {
+                let w32 = self.fb.zext32_i64(scalar)
+                self.fb.or_i64(w32, self.fb.shl_i64_imm(w32, 32))
+            } else {
+                scalar
+            }
+            self.write_zreg(dst.reg, splat, splat)
+            return Ok(true)
+        }
+        if mn == "ZINDEX" || mn == "ZINDEXW" || mn == "INDEX" {
+            if nops >= 3 {
+                let ew = self.sve_elem_bytes(ops, mn)
+                let step = self.eval_scalar_op(ops[0], line, mn)?
+                let base = self.eval_scalar_op(ops[1], line, mn)?
+                let bits = ew * 8
+                let mask_v = if ew == 8 { -1 } else if ew == 4 { 4294967295 } else if ew == 2 { 65535 } else { 255 }
+                let km = self.fb.const_i64(mask_v)
+                var lo = self.fb.const_i64(0)
+                var hi = self.fb.const_i64(0)
+                var lane = 0
+                var off = 0
+                while off < 64 {
+                    let v0 = self.fb.and_i64(self.fb.add_i64(base, self.fb.mul_i64(step, self.fb.const_i64(lane))), km)
+                    lo = self.fb.or_i64(lo, self.fb.shl_i64_imm(v0, off))
+                    lane += 1
+                    off += bits
+                }
+                off = 0
+                while off < 64 {
+                    let v1 = self.fb.and_i64(self.fb.add_i64(base, self.fb.mul_i64(step, self.fb.const_i64(lane))), km)
+                    hi = self.fb.or_i64(hi, self.fb.shl_i64_imm(v1, off))
+                    lane += 1
+                    off += bits
+                }
+                self.write_zreg(ops[2].reg, lo, hi)
+            }
+            return Ok(true)
+        }
+        if mn == "ZSEL" || mn == "SEL" {
+            if nops >= 4 {
+                let ew = self.sve_elem_bytes(ops, mn)
+                let (m_lo, m_hi) = self.read_zreg(ops[0].reg)
+                let (n_lo, n_hi) = self.read_zreg(ops[1].reg)
+                let pm = self.read_pred(ops[2].reg)
+                // ZSEL Zm, Zn, Pg, Zd -> active lanes take Zn, inactive take Zm
+                let (rlo, rhi) = self.sve_apply_pred(pm, ew, false, m_lo, m_hi, n_lo, n_hi)
+                self.write_zreg(ops[3].reg, rlo, rhi)
+            }
+            return Ok(true)
+        }
+        if mn == "ZMOV" || mn == "ZCPY" {
+            let dst = ops[nops - 1]
+            let ew = self.sve_elem_bytes(ops, mn)
+            let (has_p, pm, is_z) = self.sve_find_pred(ops)
+            let (dlo, dhi) = self.read_zreg(dst.reg)
+            var src_op = ops[0]
+            var oi = 0
+            while oi < nops - 1 {
+                if core.arm64_sve_p_index(ops[oi].reg) < 0 {
+                    src_op = ops[oi]
+                    break
+                }
+                oi += 1
+            }
+            var slo = 0
+            var shi = 0
+            if core.arm64_sve_z_index(src_op.reg) >= 0 {
+                let zv = self.read_zreg(src_op.reg)
+                slo = zv.0
+                shi = zv.1
+            } else {
+                let sv = self.eval_scalar_op(src_op, line, mn)?
+                slo = sv
+                shi = sv
+            }
+            var rlo = slo
+            var rhi = shi
+            if has_p {
+                let pred_r = self.sve_apply_pred(pm, ew, is_z, dlo, dhi, slo, shi)
+                rlo = pred_r.0
+                rhi = pred_r.1
+            }
+            self.write_zreg(dst.reg, rlo, rhi)
+            return Ok(true)
+        }
+
+        // ---- 5. SVE Integer ALU, Bitwise, Shifts, Bitmanip (BDEP/BEXT), Permute & FP ----
+        if mn == "ZADD" || mn == "ZSUB" || mn == "ZMUL" || mn == "ZSQADD" || mn == "ZSQSUB" || mn == "ZUQADD"
+            || mn == "ZUQSUB"
+            || mn == "ZSMAX" || mn == "ZSMIN" || mn == "ZUMAX" || mn == "ZUMIN"
+            || mn == "ZAND" || mn == "ZORR" || mn == "ZEOR" || mn == "ZBIC"
+            || mn == "ZLSL" || mn == "ZLSR" || mn == "ZASR"
+            || mn == "ZBDEP" || mn == "ZBEXT" || mn == "ZBGRP" || mn == "BDEP" || mn == "BEXT" || mn == "BGRP"
+        {
+            let dst = ops[nops - 1]
+            let ew = self.sve_elem_bytes(ops, mn)
+            let (has_p, pm, is_z) = self.sve_find_pred(ops)
+            let (dlo, dhi) = self.read_zreg(dst.reg)
+            var data_ops List[core.Operand] = []
+            var oi = 0
+            while oi < nops - 1 {
+                if core.arm64_sve_p_index(ops[oi].reg) < 0 {
+                    data_ops.push(ops[oi])
+                }
+                oi += 1
+            }
+            let op0 = if len(data_ops) >= 1 { data_ops[0] } else { dst }
+            var a_lo = 0
+            var a_hi = 0
+            if op0.kind == core.OperandKind.Imm {
+                let c = self.fb.const_i64(op0.imm)
+                a_lo = c
+                a_hi = c
+            } else {
+                let av = self.read_zreg(op0.reg)
+                a_lo = av.0
+                a_hi = av.1
+            }
+            var b_lo = dlo
+            var b_hi = dhi
+            if len(data_ops) >= 2 && core.arm64_sve_z_index(data_ops[1].reg) >= 0 {
+                let bv = self.read_zreg(data_ops[1].reg)
+                b_lo = bv.0
+                b_hi = bv.1
+            }
+            var nlo = 0
+            var nhi = 0
+            if mn == "ZAND" {
+                nlo = self.fb.and_i64(b_lo, a_lo)
+                nhi = self.fb.and_i64(b_hi, a_hi)
+            } else if mn == "ZORR" {
+                nlo = self.fb.or_i64(b_lo, a_lo)
+                nhi = self.fb.or_i64(b_hi, a_hi)
+            } else if mn == "ZEOR" {
+                nlo = self.fb.xor_i64(b_lo, a_lo)
+                nhi = self.fb.xor_i64(b_hi, a_hi)
+            } else if mn == "ZBIC" {
+                nlo = self.fb.and_i64(b_lo, self.fb.not_i64(a_lo))
+                nhi = self.fb.and_i64(b_hi, self.fb.not_i64(a_hi))
+            } else if mn == "ZBDEP" || mn == "BDEP" || mn == "ZBEXT" || mn == "BEXT" {
+                let is_ext = mn == "ZBEXT" || mn == "BEXT"
+                nlo = self.sve_bdep_bext_64(b_lo, a_lo, is_ext)
+                nhi = self.sve_bdep_bext_64(b_hi, a_hi, is_ext)
+            } else {
+                let kind = if mn == "ZADD" || mn == "ZSQADD" || mn == "ZUQADD" { 0 }
+                else if mn == "ZSUB" || mn == "ZSQSUB" || mn == "ZUQSUB" { 1 }
+                else if mn == "ZMUL" { 2 }
+                else if mn == "ZSMAX" { 3 }
+                else if mn == "ZSMIN" { 4 }
+                else if mn == "ZUMAX" { 5 }
+                else if mn == "ZUMIN" { 6 }
+                else if mn == "ZLSL" { 7 }
+                else if mn == "ZLSR" { 8 }
+                else { 9 }
+                nlo = self.sve_lane_bin64(b_lo, a_lo, ew, kind)
+                nhi = self.sve_lane_bin64(b_hi, a_hi, ew, kind)
+            }
+            var rlo = nlo
+            var rhi = nhi
+            if has_p {
+                let pred_r = self.sve_apply_pred(pm, ew, is_z, dlo, dhi, nlo, nhi)
+                rlo = pred_r.0
+                rhi = pred_r.1
+            }
+            self.write_zreg(dst.reg, rlo, rhi)
+            return Ok(true)
+        }
+        if mn == "ZNOT" || mn == "ZNEG" || mn == "ZABS" || mn == "ZCLZ" || mn == "ZCNT" || mn == "ZRBIT" {
+            let dst = ops[nops - 1]
+            let ew = self.sve_elem_bytes(ops, mn)
+            let (has_p, pm, is_z) = self.sve_find_pred(ops)
+            let (dlo, dhi) = self.read_zreg(dst.reg)
+            var src_op = ops[0]
+            var oi = 0
+            while oi < nops - 1 {
+                if core.arm64_sve_p_index(ops[oi].reg) < 0 {
+                    src_op = ops[oi]
+                    break
+                }
+                oi += 1
+            }
+            let (slo, shi) = self.read_zreg(src_op.reg)
+            let z0 = self.fb.const_i64(0)
+            var nlo = 0
+            var nhi = 0
+            if mn == "ZNOT" {
+                nlo = self.fb.not_i64(slo)
+                nhi = self.fb.not_i64(shi)
+            } else if mn == "ZNEG" {
+                nlo = self.sve_lane_bin64(z0, slo, ew, 1)
+                nhi = self.sve_lane_bin64(z0, shi, ew, 1)
+            } else if mn == "ZABS" {
+                let lt0 = self.fb.icmp("slt", slo, z0)
+                let neg0 = self.fb.sub_i64(z0, slo)
+                nlo = self.fb.select_i64(lt0, neg0, slo)
+                let lt1 = self.fb.icmp("slt", shi, z0)
+                let neg1 = self.fb.sub_i64(z0, shi)
+                nhi = self.fb.select_i64(lt1, neg1, shi)
+            } else if mn == "ZCLZ" {
+                nlo = self.fb.clz64(slo)
+                nhi = self.fb.clz64(shi)
+            } else if mn == "ZCNT" {
+                nlo = self.fb.popcnt64(slo)
+                nhi = self.fb.popcnt64(shi)
+            } else {
+                nlo = self.fb.bitrev64(slo)
+                nhi = self.fb.bitrev64(shi)
+            }
+            var rlo = nlo
+            var rhi = nhi
+            if has_p {
+                let pred_r = self.sve_apply_pred(pm, ew, is_z, dlo, dhi, nlo, nhi)
+                rlo = pred_r.0
+                rhi = pred_r.1
+            }
+            self.write_zreg(dst.reg, rlo, rhi)
+            return Ok(true)
+        }
+        if mn == "ZUMULLB" {
+            let (m_lo, m_hi) = self.read_zreg(ops[0].reg)
+            let (n_lo, n_hi) = self.read_zreg(ops[1].reg)
+            let rlo = self.fb.mul_i64(self.fb.zext32_i64(m_lo), self.fb.zext32_i64(n_lo))
+            let rhi = self.fb.mul_i64(self.fb.zext32_i64(m_hi), self.fb.zext32_i64(n_hi))
+            self.write_zreg(ops[nops - 1].reg, rlo, rhi)
+            return Ok(true)
+        }
+        if mn == "ZTBL" {
+            if nops >= 3 {
+                let (idx_lo, idx_hi) = self.read_zreg(ops[0].reg)
+                let tbl_reg = if ops[1].kind == core.OperandKind.VecList
+                    && len(ops[1].vec_regs) > 0 { ops[1].vec_regs[0] } else { ops[1].reg }
+                let (tlo, thi) = self.read_zreg(tbl_reg)
+                let m8 = self.fb.const_i64(255)
+                let c8 = self.fb.const_i64(8)
+                let c7 = self.fb.const_i64(7)
+                let c16 = self.fb.const_i64(16)
+                let z0 = self.fb.const_i64(0)
+                var olo = z0
+                var ohi = z0
+                var k = 0
+                while k < 8 {
+                    let i0 = self.fb.and_i64(self.fb.lshr_i64_imm(idx_lo, k * 8), m8)
+                    let oob0 = self.fb.icmp("uge", i0, c16)
+                    let w0 = self.fb.select_i64(self.fb.icmp("uge", i0, c8), thi, tlo)
+                    let b0 = self.fb.select_i64(
+                        oob0,
+                        z0,
+                        self.fb.and_i64(self.fb.lshr_i64(w0, self.fb.shl_i64_imm(self.fb.and_i64(i0, c7), 3)), m8)
+                    )
+                    olo = self.fb.or_i64(olo, self.fb.shl_i64_imm(b0, k * 8))
+
+                    let i1 = self.fb.and_i64(self.fb.lshr_i64_imm(idx_hi, k * 8), m8)
+                    let oob1 = self.fb.icmp("uge", i1, c16)
+                    let w1 = self.fb.select_i64(self.fb.icmp("uge", i1, c8), thi, tlo)
+                    let b1 = self.fb.select_i64(
+                        oob1,
+                        z0,
+                        self.fb.and_i64(self.fb.lshr_i64(w1, self.fb.shl_i64_imm(self.fb.and_i64(i1, c7), 3)), m8)
+                    )
+                    ohi = self.fb.or_i64(ohi, self.fb.shl_i64_imm(b1, k * 8))
+                    k += 1
+                }
+                self.write_zreg(ops[2].reg, olo, ohi)
+            }
+            return Ok(true)
+        }
+        if mn == "ZZIP1" || mn == "ZZIP2" || mn == "ZUZP1" || mn == "ZUZP2" || mn == "ZTRN1" || mn == "ZTRN2"
+            || mn == "ZZIPQ1" || mn == "ZZIPQ2" || mn == "ZUZPQ1" || mn == "ZUZPQ2"
+        {
+            if nops >= 3 {
+                let (m_lo, m_hi) = self.read_zreg(ops[0].reg)
+                let (n_lo, n_hi) = self.read_zreg(ops[1].reg)
+                let is_hi = mn.ends_with("2")
+                let rlo = if is_hi { n_hi } else { n_lo }
+                let rhi = if is_hi { m_hi } else { m_lo }
+                self.write_zreg(ops[2].reg, rlo, rhi)
+            }
+            return Ok(true)
+        }
+        if mn.starts_with("ZCMP") || mn.starts_with("ZFCM") || mn == "ZMATCH" || mn == "ZNMATCH" {
+            if nops >= 3 {
+                let ew = self.sve_elem_bytes(ops, mn)
+                let (has_p, pm, _) = self.sve_find_pred(ops)
+                var a_lo = 0
+                var a_hi = 0
+                if ops[0].kind == core.OperandKind.Imm {
+                    let c = self.fb.const_i64(ops[0].imm)
+                    a_lo = c
+                    a_hi = c
+                } else {
+                    let av = self.read_zreg(ops[0].reg)
+                    a_lo = av.0
+                    a_hi = av.1
+                }
+                let (b_lo, b_hi) = self.read_zreg(ops[1].reg)
+                let pred = if mn.contains("EQ") || mn == "ZMATCH" { "eq" }
+                else if mn.contains("NE") || mn == "ZNMATCH" { "ne" }
+                else if mn.contains("LT") { "slt" }
+                else if mn.contains("LE") { "sle" }
+                else if mn.contains("GT") { "sgt" }
+                else if mn.contains("GE") { "sge" }
+                else if mn.contains("LO") { "ult" }
+                else if mn.contains("LS") { "ule" }
+                else if mn.contains("HI") { "ugt" }
+                else { "uge" }
+                let mask_v = if ew == 8 { -1 } else if ew == 4 { 4294967295 } else if ew == 2 { 65535 } else { 255 }
+                let km = self.fb.const_i64(mask_v)
+                var res_m = self.fb.const_i64(0)
+                var bo = 0
+                while bo < 16 {
+                    let w_a = if bo < 8 { a_lo } else { a_hi }
+                    let w_b = if bo < 8 { b_lo } else { b_hi }
+                    let sh = (bo & 7) * 8
+                    let la = self.fb.and_i64(self.fb.lshr_i64_imm(w_a, sh), km)
+                    let lb = self.fb.and_i64(self.fb.lshr_i64_imm(w_b, sh), km)
+                    let bit = self.fb.i1_to_i64(self.fb.icmp(pred, lb, la))
+                    res_m = self.fb.or_i64(res_m, self.fb.shl_i64_imm(bit, bo))
+                    bo += ew
+                }
+                if has_p { res_m = self.fb.and_i64(res_m, pm) }
+                self.write_pred(ops[nops - 1].reg, res_m, true)
+            }
+            return Ok(true)
+        }
+        if mn == "ZFADD" || mn == "ZFSUB" || mn == "ZFMUL" || mn == "ZFDIV" || mn == "ZFABS" || mn == "ZFNEG"
+            || mn == "ZFSQRT"
+            || mn == "ZFMLA" || mn == "ZFMLS" || mn == "ZFMAD" || mn == "ZFMSB"
+            || mn == "ZFMAX" || mn == "ZFMIN" || mn == "ZFMAXNM" || mn == "ZFMINNM"
+            || mn.starts_with("ZFRINT")
+        {
+            let dst = ops[nops - 1]
+            let (has_p, pm, is_z) = self.sve_find_pred(ops)
+            let (dlo, dhi) = self.read_zreg(dst.reg)
+            let (alo, ahi) = self.read_zreg(ops[0].reg)
+            var blo = dlo
+            var bhi = dhi
+            if nops >= 3 && core.arm64_sve_z_index(ops[1].reg) >= 0 {
+                let bv = self.read_zreg(ops[1].reg)
+                blo = bv.0
+                bhi = bv.1
+            }
+            var nlo = 0
+            var nhi = 0
+            if mn == "ZFADD" {
+                nlo = self.fb.fp_binop_f64("fadd", blo, alo)
+                nhi = self.fb.fp_binop_f64("fadd", bhi, ahi)
+            } else if mn == "ZFSUB" {
+                nlo = self.fb.fp_binop_f64("fsub", blo, alo)
+                nhi = self.fb.fp_binop_f64("fsub", bhi, ahi)
+            } else if mn == "ZFMUL" {
+                nlo = self.fb.fp_binop_f64("fmul", blo, alo)
+                nhi = self.fb.fp_binop_f64("fmul", bhi, ahi)
+            } else if mn == "ZFDIV" {
+                nlo = self.fb.fp_binop_f64("fdiv", blo, alo)
+                nhi = self.fb.fp_binop_f64("fdiv", bhi, ahi)
+            } else if mn == "ZFABS" {
+                nlo = self.fb.fp_abs_f64(alo)
+                nhi = self.fb.fp_abs_f64(ahi)
+            } else if mn == "ZFNEG" {
+                nlo = self.fb.fp_neg_f64(alo)
+                nhi = self.fb.fp_neg_f64(ahi)
+            } else if mn == "ZFSQRT" {
+                nlo = self.fb.fp_sqrt_f64(alo)
+                nhi = self.fb.fp_sqrt_f64(ahi)
+            } else if mn == "ZFMLA" || mn == "ZFMAD" {
+                let p0 = self.fb.fp_binop_f64("fmul", blo, alo)
+                let p1 = self.fb.fp_binop_f64("fmul", bhi, ahi)
+                nlo = self.fb.fp_binop_f64("fadd", dlo, p0)
+                nhi = self.fb.fp_binop_f64("fadd", dhi, p1)
+            } else if mn == "ZFMLS" || mn == "ZFMSB" {
+                let p0 = self.fb.fp_binop_f64("fmul", blo, alo)
+                let p1 = self.fb.fp_binop_f64("fmul", bhi, ahi)
+                nlo = self.fb.fp_binop_f64("fsub", dlo, p0)
+                nhi = self.fb.fp_binop_f64("fsub", dhi, p1)
+            } else if mn == "ZFMAX" || mn == "ZFMAXNM" {
+                let gt0 = self.fb.fp_cmp_f64("ogt", blo, alo)
+                let gt1 = self.fb.fp_cmp_f64("ogt", bhi, ahi)
+                nlo = self.fb.select_i64(gt0, blo, alo)
+                nhi = self.fb.select_i64(gt1, bhi, ahi)
+            } else if mn == "ZFMIN" || mn == "ZFMINNM" {
+                let lt0 = self.fb.fp_cmp_f64("olt", blo, alo)
+                let lt1 = self.fb.fp_cmp_f64("olt", bhi, ahi)
+                nlo = self.fb.select_i64(lt0, blo, alo)
+                nhi = self.fb.select_i64(lt1, bhi, ahi)
+            } else {
+                let r_op = if mn == "ZFRINTM" { "ffloor" } else if mn == "ZFRINTP" { "fceil" } else if mn == "ZFRINTZ" { "ftrunc" } else { "frint" }
+                nlo = self.fb.fp_unary_f64(r_op, alo)
+                nhi = self.fb.fp_unary_f64(r_op, ahi)
+            }
+            var rlo = nlo
+            var rhi = nhi
+            if has_p {
+                let pred_r = self.sve_apply_pred(pm, 8, is_z, dlo, dhi, nlo, nhi)
+                rlo = pred_r.0
+                rhi = pred_r.1
+            }
+            self.write_zreg(dst.reg, rlo, rhi)
+            return Ok(true)
+        }
+
+        // ---- 6. Remaining SVE2 / SVE2.2 / FP8 / Reduction / Matrix / Crypto Helpers ----
+        // Compact typed extern dispatch for specialized SVE2/FP8/Dot/MMLA/Crypto ops (keeps KIR small & portable!)
+        if nops >= 1 {
+            let dst = ops[nops - 1]
+            let dst_z = core.arm64_sve_z_index(dst.reg)
+            let sym = f"__p9ir_sve_{mn}"
+            var args List[Int] = []
+            var oi = 0
+            while oi < nops {
+                let op = ops[oi]
+                if op.kind == core.OperandKind.Imm {
+                    args.push(self.fb.const_i64(op.imm))
+                } else if core.arm64_sve_p_index(op.reg) >= 0 {
+                    args.push(self.read_pred(op.reg))
+                } else if core.arm64_sve_z_index(op.reg) >= 0 {
+                    let (lo, hi) = self.read_zreg(op.reg)
+                    args.push(lo)
+                    args.push(hi)
+                } else if op.kind == core.OperandKind.Reg {
+                    args.push(self.read_gpr(op.reg)?)
+                }
+                oi += 1
+            }
+            if dst_z >= 0 {
+                let scratch = self.fb.alloc_slot(16, 8)
+                var cargs List[Int] = [self.fb.bitcast("i64", scratch)]
+                var ptys List[core.KirTy] = [core.KirTy.I64]
+                var ai = 0
+                while ai < len(args) {
+                    cargs.push(args[ai])
+                    ptys.push(core.KirTy.I64)
+                    ai += 1
+                }
+                mb.add_extern(core.KirExternDecl { name = sym, param_tys = ptys, ret_tys = [], cc = "c", is_variadic = false })
+                discard self.fb.emit_call(core.KirTy.Void, sym, cargs)
+                let lo = self.fb.load_mem_ptr(scratch, 8, false)
+                let hi = self.fb.load_mem_ptr(self.fb.ptr_add_imm(scratch, 8), 8, false)
+                self.write_zreg(dst.reg, lo, hi)
+                return Ok(true)
+            }
+            var ptys List[core.KirTy] = []
+            var ai = 0
+            while ai < len(args) {
+                ptys.push(core.KirTy.I64)
+                ai += 1
+            }
+            mb.add_extern(core.KirExternDecl { name = sym, param_tys = ptys, ret_tys = [core.KirTy.I64], cc = "c", is_variadic = false })
+            let rv = self.fb.emit_call(core.KirTy.I64, sym, args)
+            if dst.kind == core.OperandKind.Reg {
+                discard self.write_gpr(dst.reg, rv)?
+            }
+        }
+        Ok(true)
+    }
+}

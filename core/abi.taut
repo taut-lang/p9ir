@@ -136,6 +136,31 @@ pub pure fn arm64_vec_index(name Text) Int
     -1
 }
 
+/// ARM64 SVE scalable vector register index `Z0..Z31` (or `V0..V31`) -> `0..31`, else `-1`.
+@verify.checkfree
+pub pure fn arm64_sve_z_index(name Text) Int
+    ensures result >= -1 && result <= 31
+{
+    if name.len() >= 2 {
+        let c0 = name.byte_at(0) as Int
+        if c0 == 90 || c0 == 86 {
+            return parse_small_reg_num(name, 1, 31)
+        }
+    }
+    -1
+}
+
+/// ARM64 SVE predicate register index `P0..P15` -> `0..15`, else `-1`.
+@verify.checkfree
+pub pure fn arm64_sve_p_index(name Text) Int
+    ensures result >= -1 && result <= 15
+{
+    if name.len() >= 2 && (name.byte_at(0) as Int) == 80 {
+        return parse_small_reg_num(name, 1, 15)
+    }
+    -1
+}
+
 pub pure fn is_arm64_sp(name Text) Bool {
     name == "RSP" || name == "SP"
 }

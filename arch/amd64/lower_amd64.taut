@@ -33,6 +33,7 @@ record Amd64Lower {
     flag_sf       Int       // SF (sign)
     flag_cf       Int       // CF (carry / borrow)
     flag_of       Int       // OF (signed overflow)
+    flag_pf       Int       // PF (low-byte even parity)
     df_is_neg     Bool      // x86 Direction Flag (CLD=false, STD=true)
     pending_rep   Int       // 0=none, 1=REP/REPE, 2=REPN/REPNE
     label_to_bb   collections.Map[Text, Int]
@@ -268,8 +269,16 @@ impl Amd64Lower {
     }
 
     // =========================================================================
-    // AMD64 ZF / SF / CF / OF Flag Helpers
+    // AMD64 ZF / SF / CF / OF / PF Flag Helpers
     // =========================================================================
+
+    fn set_parity_flag(inout self, res Int) {
+        let low8 = self.fb.zext8_i64(res)
+        let pop = self.fb.popcnt64(low8)
+        let odd = self.fb.and_i64(pop, self.fb.const_i64(1))
+        let even = self.fb.xor_i64(odd, self.fb.const_i64(1))
+        self.fb.store_slot_i64(self.flag_pf, even)
+    }
 
     fn set_flags_logic(inout self, res Int, width Int) {
         let s = self.sext_width(res, width)
@@ -278,6 +287,7 @@ impl Amd64Lower {
         self.fb.store_slot_i64(self.flag_sf, self.fb.i1_to_i64(self.fb.icmp("slt", s, z0)))
         self.fb.store_slot_i64(self.flag_cf, z0)
         self.fb.store_slot_i64(self.flag_of, z0)
+        self.set_parity_flag(res)
     }
 
     fn set_flags_add(inout self, lhs_in Int, rhs_in Int, use_cf Bool, width Int) Int {
@@ -310,6 +320,7 @@ impl Amd64Lower {
         self.fb.store_slot_i64(self.flag_sf, self.fb.i1_to_i64(self.fb.icmp("slt", res_s, z0)))
         self.fb.store_slot_i64(self.flag_cf, self.fb.i1_to_i64(cf_i1))
         self.fb.store_slot_i64(self.flag_of, self.fb.i1_to_i64(self.fb.icmp("slt", ov, z0)))
+        self.set_parity_flag(res)
         res
     }
 
@@ -340,6 +351,7 @@ impl Amd64Lower {
         self.fb.store_slot_i64(self.flag_sf, self.fb.i1_to_i64(self.fb.icmp("slt", res_s, z0)))
         self.fb.store_slot_i64(self.flag_cf, self.fb.i1_to_i64(cf_i1))
         self.fb.store_slot_i64(self.flag_of, self.fb.i1_to_i64(self.fb.icmp("slt", ov, z0)))
+        self.set_parity_flag(res)
         res
     }
 
@@ -388,8 +400,10 @@ impl Amd64Lower {
             }
             "S" | "MI" => Ok(self.fb.icmp("ne", self.fb.load_slot_i64(self.flag_sf), z0))
             "NS" | "PL" => Ok(self.fb.icmp("eq", self.fb.load_slot_i64(self.flag_sf), z0))
-            "O" | "VS" => Ok(self.fb.icmp("ne", self.fb.load_slot_i64(self.flag_of), z0))
-            "NO" | "VC" => Ok(self.fb.icmp("eq", self.fb.load_slot_i64(self.flag_of), z0))
+            "O" | "OS" | "VS" => Ok(self.fb.icmp("ne", self.fb.load_slot_i64(self.flag_of), z0))
+            "NO" | "OC" | "VC" => Ok(self.fb.icmp("eq", self.fb.load_slot_i64(self.flag_of), z0))
+            "P" | "PE" | "PS" => Ok(self.fb.icmp("ne", self.fb.load_slot_i64(self.flag_pf), z0))
+            "NP" | "PO" | "PC" => Ok(self.fb.icmp("eq", self.fb.load_slot_i64(self.flag_pf), z0))
             _ => Err(P9Error.lower(self.ctx.file_name, line, mn, f"unknown AMD64 condition `{cond}`"))
         }
     }
@@ -678,9 +692,9 @@ impl Amd64Lower {
 
         // ---- 3. ALU Arithmetic & Bitwise ----
         if mn == "ADDQ" || mn == "ADDL" || mn == "ADDW" || mn == "ADDB"
-            || mn == "ADCQ" || mn == "ADCL"
+            || mn == "ADCQ" || mn == "ADCL" || mn == "ADCW" || mn == "ADCB"
             || mn == "SUBQ" || mn == "SUBL" || mn == "SUBW" || mn == "SUBB"
-            || mn == "SBBQ" || mn == "SBBL"
+            || mn == "SBBQ" || mn == "SBBL" || mn == "SBBW" || mn == "SBBB"
             || mn == "ANDQ" || mn == "ANDL" || mn == "ANDW" || mn == "ANDB"
             || mn == "ORQ" || mn == "ORL" || mn == "ORW" || mn == "ORB"
             || mn == "XORQ" || mn == "XORL" || mn == "XORW" || mn == "XORB"
@@ -827,6 +841,28 @@ impl Amd64Lower {
             || mn == "SARQ" || mn == "SARL" || mn == "ROLQ" || mn == "ROLL"
             || mn == "RORQ" || mn == "RORL"
         {
+            if nops == 2 && ops[1].kind == OperandKind.RegPair
+                && (mn == "SHLQ" || mn == "SHRQ" || mn == "SHLL" || mn == "SHRL")
+            {
+                // Plan 9 legacy colon double-precision shift: `SHLL CX, dst:src`
+                let w = amd64_op_width(mn)
+                let bits = if w == 4 { 32 } else { 64 }
+                let mask = bits - 1
+                let cnt_raw = self.read_op(ops[0], 8, line, mn)?
+                let dst_in = self.read_gpr(ops[1].reg, w, line, mn)?
+                let src_in = self.read_gpr(ops[1].reg2, w, line, mn)?
+                let sh = self.fb.and_i64(cnt_raw, self.fb.const_i64(mask))
+                let is_z = self.fb.icmp("eq", sh, self.fb.const_i64(0))
+                let inv = self.fb.and_i64(self.fb.sub_i64(self.fb.const_i64(bits), sh), self.fb.const_i64(mask))
+                let shifted = if mn == "SHLQ" || mn == "SHLL" {
+                    self.mask_width(self.fb.or_i64(self.fb.shl_i64(dst_in, sh), self.fb.lshr_i64(src_in, inv)), w)
+                } else {
+                    self.mask_width(self.fb.or_i64(self.fb.lshr_i64(dst_in, sh), self.fb.shl_i64(src_in, inv)), w)
+                }
+                let res = self.fb.select_i64(is_z, dst_in, shifted)
+                discard self.write_gpr(ops[1].reg, w, res, line, mn)?
+                return Ok(true)
+            }
             if nops == 3 && (mn == "SHLQ" || mn == "SHRQ" || mn == "SHLL" || mn == "SHRL") {
                 // Plan 9 AMD64 3-operand double-precision shift (`SHLD` / `SHRD`):
                 // `SHLQ count, src, dst` => `(dst << c) | (src >>u (64 - c))` (if c != 0 else dst)
@@ -1025,14 +1061,17 @@ impl Amd64Lower {
             }
         }
 
-        // ---- 7. Scalar FP, Core SSE2, AVX/AVX-512/Crypto & x87 (`lower_amd64_vec.taut`, `lower_amd64_avx.taut`, `lower_x87.taut`) ----
+        // ---- 7. Scalar FP, Core SSE2, AVX/AVX-512/Crypto & x87 ----
         if self.lower_amd64_fp_sse(ins)? {
             return Ok(true)
         }
         if self.lower_amd64_ext(ins, mb)? {
             return Ok(true)
         }
-        if self.lower_x87(ins)? {
+        if self.lower_amd64_avx512(ins, mb)? {
+            return Ok(true)
+        }
+        if self.lower_x87(ins, mb)? {
             return Ok(true)
         }
 
@@ -1059,7 +1098,8 @@ pure fn is_amd64_cond_name(c Text) Bool {
         "EQ" | "E" | "Z" | "NE" | "NZ" | "B" | "CS" | "C" | "LO"
             | "AE" | "CC" | "NC" | "HS" | "BE" | "LS" | "A" | "HI"
             | "L" | "LT" | "GE" | "LE" | "G" | "GT"
-            | "S" | "MI" | "NS" | "PL" | "O" | "VS" | "NO" | "VC" => true
+            | "S" | "MI" | "NS" | "PL" | "O" | "OS" | "VS" | "NO" | "OC" | "VC"
+            | "P" | "PE" | "PS" | "NP" | "PO" | "PC" => true
         _ => false
     }
 }
@@ -1136,6 +1176,7 @@ fn lower_x86_func(
     let flag_sf = fb.alloc_slot(8, 8)
     let flag_cf = fb.alloc_slot(8, 8)
     let flag_of = fb.alloc_slot(8, 8)
+    let flag_pf = fb.alloc_slot(8, 8)
 
     let fp_sz = if sig.abi == GoAbi.Abi0 { sig.fp_frame_bytes() } else { 64 }
     let fp_frame_ptr = fb.alloc_slot(fp_sz, 8)
@@ -1148,6 +1189,7 @@ fn lower_x86_func(
     fb.store_slot_i64(flag_sf, z0)
     fb.store_slot_i64(flag_cf, z0)
     fb.store_slot_i64(flag_of, z0)
+    fb.store_slot_i64(flag_pf, z0)
 
     if sig.abi == GoAbi.Abi0 {
         pi = 0
@@ -1270,6 +1312,7 @@ fn lower_x86_func(
         flag_sf,
         flag_cf,
         flag_of,
+        flag_pf,
         df_is_neg = false,
         pending_rep = 0,
         label_to_bb,
@@ -1291,6 +1334,36 @@ fn lower_x86_func(
             }
         }
         let ins_k = st.insts[k]
+        if is_x86_raw_directive(ins_k.mnemonic) {
+            // Coalesce consecutive raw `BYTE`/`WORD`/`LONG`/`QUAD` directives within a basic block
+            var raw_bytes List[Int] = []
+            var end_k = k
+            var all_ok = true
+            while end_k < ninst {
+                if end_k > k && st.inst_to_bb.contains_key(end_k) { break }
+                let rk = st.insts[end_k]
+                if !is_x86_raw_directive(rk.mnemonic) { break }
+                if !append_x86_raw_bytes(rk, raw_bytes) {
+                    all_ok = false
+                    break
+                }
+                end_k += 1
+            }
+            if all_ok && len(raw_bytes) > 0 {
+                match decode_x86_raw_bytes(raw_bytes, st.is_32bit, ins_k.line) {
+                    Some(decoded) => {
+                        var di = 0
+                        while di < len(decoded) {
+                            discard st.lower_inst(k, decoded[di], mb)?
+                            di += 1
+                        }
+                        k = end_k
+                        continue
+                    }
+                    None => {}
+                }
+            }
+        }
         discard st.lower_inst(k, ins_k, mb)?
         k += 1
     }

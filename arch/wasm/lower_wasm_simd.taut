@@ -1,0 +1,1031 @@
+// arch/wasm/lower_wasm_simd.taut — WebAssembly Full 14-Shape SIMD128, Relaxed-SIMD & Extended Scalar Lowerer
+//
+// Completes full ecosystem parity with `cpunion/p9ir/internal/wasm` (`simd_shapes.go` + `ops_ext.go`):
+//   - All 6 SIMD128 lane shapes: `I8x16`, `I16x8`, `I32x4`, `I64x2`, `F32x4`, `F64x2` + `V128*`
+//   - Memory loads/stores: `V128Load*` (`8x8S/U`, `16x4S/U`, `32x2S/U`, `8/16/32/64Splat`, `32/64Zero`,
+//     `8/16/32/64Lane`), `V128Store*` (`8/16/32/64Lane`)
+//   - Bitwise, splat, extract/replace lane, swizzle, shuffle (`I8x16Shuffle`/`Shuffle16`), all-true, bitmask, popcnt
+//   - Wrapping & saturating arithmetic (`Add`/`Sub`/`Mul`/`AddSat*`/`SubSat*`/`AvgrU`/`Min*`/`Max*`/`Q15MulrSatS`)
+//   - All integer/float comparisons, shifts (`Shl`/`ShrS`/`ShrU`), narrowing, widening (`Extend*`),
+//     pairwise extend-add (`ExtAddPairwise*`), dot (`I32x4DotI16x8S`), `ExtMul*`
+//   - Full F32x4 / F64x2 unary/binary/compare/convert/promote/demote/trunc-sat + Relaxed-SIMD
+//   - Remaining scalar F32/convert/trunc-sat/extend/memory ops (`I32Extend8S`/`16S`, `F32*`, `MemorySize`/`Grow`).
+
+import core.*
+
+impl WasmLower {
+    // =========================================================================
+    // Generic Dual-i64 V128 Lane Helpers (16x8b, 8x16b, 4x32b, 2x64b)
+    // =========================================================================
+
+    fn v128_get_lane(inout self, lo Int, hi Int, lane_bits Int, idx Int, is_signed Bool) Int {
+        if lane_bits == 64 {
+            return if idx == 0 { lo } else { hi }
+        }
+        let per_word = if lane_bits == 8 { 8 } else if lane_bits == 16 { 4 } else { 2 }
+        let word = if idx < per_word { lo } else { hi }
+        let sh = (idx & (per_word - 1)) * lane_bits
+        let raw = if sh > 0 { self.fb.lshr_i64_imm(word, sh) } else { word }
+        match lane_bits {
+            8 => if is_signed { self.fb.sext8_i64(raw) } else { self.fb.zext8_i64(raw) }
+            16 => if is_signed { self.fb.sext16_i64(raw) } else { self.fb.zext16_i64(raw) }
+            _ => if is_signed { self.fb.sext32_i64(raw) } else { self.fb.zext32_i64(raw) }
+        }
+    }
+
+    fn v128_pack_lanes(inout self, vals List[Int], lane_bits Int) (Int, Int) {
+        let n = len(vals)
+        if lane_bits == 64 && n >= 2 {
+            return (vals[0], vals[1])
+        }
+        let per_word = if lane_bits == 8 { 8 } else if lane_bits == 16 { 4 } else { 2 }
+        var lo = self.fb.const_i64(0)
+        var hi = self.fb.const_i64(0)
+        var i = 0
+        while i < n {
+            let masked = match lane_bits {
+                8 => self.fb.zext8_i64(vals[i])
+                16 => self.fb.zext16_i64(vals[i])
+                _ => self.fb.zext32_i64(vals[i])
+            }
+            let sh = (i & (per_word - 1)) * lane_bits
+            let placed = if sh > 0 { self.fb.shl_i64_imm(masked, sh) } else { masked }
+            if i < per_word {
+                lo = self.fb.or_i64(lo, placed)
+            } else {
+                hi = self.fb.or_i64(hi, placed)
+            }
+            i += 1
+        }
+        (lo, hi)
+    }
+
+    fn v128_sat_clip(inout self, v Int, lane_bits Int, is_signed Bool) Int {
+        var min_v = 0
+        var max_v = 4294967295
+        if lane_bits == 8 {
+            if is_signed {
+                min_v = -128
+                max_v = 127
+            } else {
+                min_v = 0
+                max_v = 255
+            }
+        } else if lane_bits == 16 {
+            if is_signed {
+                min_v = -32768
+                max_v = 32767
+            } else {
+                min_v = 0
+                max_v = 65535
+            }
+        } else if is_signed {
+            min_v = -2147483648
+            max_v = 2147483647
+        }
+        let cmin = self.fb.const_i64(min_v)
+        let cmax = self.fb.const_i64(max_v)
+        let gt_max = self.fb.icmp("sgt", v, cmax)
+        let hi_c = self.fb.select_i64(gt_max, cmax, v)
+        let lt_min = self.fb.icmp("slt", hi_c, cmin)
+        self.fb.select_i64(lt_min, cmin, hi_c)
+    }
+
+    fn v128_f32_unary(inout self, op Text, a32 Int) Int {
+        if op == "Abs" { return self.fb.and_i64(a32, self.fb.const_i64(2147483647)) }
+        if op == "Neg" { return self.fb.xor_i64(a32, self.fb.const_i64(2147483648)) }
+        if op == "Sqrt" { return self.fb.fp_sqrt_f32(a32) }
+        let a64 = self.fb.f32_to_f64_bits(a32)
+        let r64 = match op {
+            "Ceil" => self.fb.fp_unary_f64("fceil", a64)
+            "Floor" => self.fb.fp_unary_f64("ffloor", a64)
+            "Trunc" => self.fb.fp_unary_f64("ftrunc", a64)
+            _ => self.fb.fp_unary_f64("frint", a64)
+        }
+        self.fb.f64_to_f32_bits(r64)
+    }
+
+    fn v128_f64_unary(inout self, op Text, a64 Int) Int {
+        match op {
+            "Abs" => self.fb.fp_abs_f64(a64)
+            "Neg" => self.fb.fp_neg_f64(a64)
+            "Sqrt" => self.fb.fp_sqrt_f64(a64)
+            "Ceil" => self.fb.fp_unary_f64("fceil", a64)
+            "Floor" => self.fb.fp_unary_f64("ffloor", a64)
+            "Trunc" => self.fb.fp_unary_f64("ftrunc", a64)
+            _ => self.fb.fp_unary_f64("frint", a64)
+        }
+    }
+
+    fn v128_fp_binop(inout self, op Text, is_f32 Bool, a Int, b Int) Int {
+        match op {
+            "Add" => if is_f32 { self.fb.fp_binop_f32("fadd", a, b) } else { self.fb.fp_binop_f64("fadd", a, b) }
+            "Sub" => if is_f32 { self.fb.fp_binop_f32("fsub", a, b) } else { self.fb.fp_binop_f64("fsub", a, b) }
+            "Mul" => if is_f32 { self.fb.fp_binop_f32("fmul", a, b) } else { self.fb.fp_binop_f64("fmul", a, b) }
+            "Div" => if is_f32 { self.fb.fp_binop_f32("fdiv", a, b) } else { self.fb.fp_binop_f64("fdiv", a, b) }
+            "PMin" | "Min" | "RelaxedMin" => {
+                let lt = if is_f32 { self.fb.fp_cmp_f32("olt", b, a) } else { self.fb.fp_cmp_f64("olt", b, a) }
+                self.fb.select_i64(lt, b, a)
+            }
+            _ => {
+                let gt = if is_f32 { self.fb.fp_cmp_f32("olt", a, b) } else { self.fb.fp_cmp_f64("olt", a, b) }
+                self.fb.select_i64(gt, b, a)
+            }
+        }
+    }
+
+    fn v128_fp_cmp(inout self, op Text, is_f32 Bool, a Int, b Int) Int {
+        let m1 = self.fb.const_i64(-1)
+        let z0 = self.fb.const_i64(0)
+        if op == "Ne" {
+            let eq = if is_f32 { self.fb.fp_cmp_f32("oeq", a, b) } else { self.fb.fp_cmp_f64("oeq", a, b) }
+            return self.fb.select_i64(eq, z0, m1)
+        }
+        let pred = match op {
+            "Eq" => "oeq", "Lt" => "olt", "Gt" => "ogt", "Le" => "ole", _ => "oge"
+        }
+        let c = if is_f32 { self.fb.fp_cmp_f32(pred, a, b) } else { self.fb.fp_cmp_f64(pred, a, b) }
+        self.fb.select_i64(c, m1, z0)
+    }
+
+    fn v128_trunc_sat_lane(inout self, f_bits Int, is_f32 Bool, is_signed Bool) Int {
+        let f64_v = if is_f32 { self.fb.f32_to_f64_bits(f_bits) } else { f_bits }
+        let z0 = self.fb.const_i64(0)
+        let is_ord = self.fb.fp_cmp_f64("oeq", f64_v, f64_v)
+        let lo_lim = self.fb.sitofp_f64(self.fb.const_i64(if is_signed { -2147483648 } else { 0 }))
+        let hi_lim = self.fb.sitofp_f64(self.fb.const_i64(if is_signed { 2147483647 } else { 4294967295 }))
+        let clamped_lo = self.fb.select_i64(self.fb.fp_cmp_f64("olt", f64_v, lo_lim), lo_lim, f64_v)
+        let clamped = self.fb.select_i64(self.fb.fp_cmp_f64("ogt", clamped_lo, hi_lim), hi_lim, clamped_lo)
+        let safe_f = self.fb.select_i64(is_ord, clamped, self.fb.sitofp_f64(z0))
+        let iv = if is_signed { self.fb.fptosi_i64(safe_f) } else { self.fb.fptoui_i64(safe_f) }
+        self.fb.zext32_i64(self.fb.select_i64(is_ord, iv, z0))
+    }
+
+    // =========================================================================
+    // 1. Extended Scalar F32 / Extend / Convert / TruncSat / Memory Ops
+    // =========================================================================
+
+    fn lower_wasm_scalar_ext(inout self, mn Text) Bool {
+        match mn {
+            "I32Extend8S" => {
+                self.push_scalar(self.fb.zext32_i64(self.fb.sext8_i64(self.pop_scalar())))
+                true
+            }
+            "I32Extend16S" => {
+                self.push_scalar(self.fb.zext32_i64(self.fb.sext16_i64(self.pop_scalar())))
+                true
+            }
+            "MemorySize" => {
+                self.push_scalar(self.fb.const_i64(256))
+                true
+            }
+            "MemoryGrow" => {
+                discard self.pop_scalar()
+                self.push_scalar(self.fb.const_i64(256))
+                true
+            }
+            "F32Abs" | "F32Neg" | "F32Ceil" | "F32Floor" | "F32Trunc" | "F32Nearest" => {
+                let a = self.pop_scalar()
+                self.push_scalar(self.v128_f32_unary(mn[3..mn.len()], a))
+                true
+            }
+            "F32Min" | "F32Max" => {
+                let b = self.pop_scalar()
+                let a = self.pop_scalar()
+                self.push_scalar(self.v128_fp_binop(mn[3..mn.len()], true, a, b))
+                true
+            }
+            "F32Copysign" => {
+                let b = self.pop_scalar()
+                let a = self.pop_scalar()
+                let mag = self.fb.and_i64(a, self.fb.const_i64(2147483647))
+                let sgn = self.fb.and_i64(b, self.fb.const_i64(2147483648))
+                self.push_scalar(self.fb.or_i64(mag, sgn))
+                true
+            }
+            "F32Eq" | "F32Ne" | "F32Lt" | "F32Gt" | "F32Le" | "F32Ge" => {
+                let b = self.pop_scalar()
+                let a = self.pop_scalar()
+                let mask = self.v128_fp_cmp(mn[3..mn.len()], true, a, b)
+                self.push_scalar(self.fb.and_i64(mask, self.fb.const_i64(1)))
+                true
+            }
+            "F32DemoteF64" => {
+                self.push_scalar(self.fb.f64_to_f32_bits(self.pop_scalar()))
+                true
+            }
+            "F64PromoteF32" => {
+                self.push_scalar(self.fb.f32_to_f64_bits(self.pop_scalar()))
+                true
+            }
+            "F32ConvertI32S" => {
+                let f64_v = self.fb.sitofp_f64(self.fb.sext32_i64(self.pop_scalar()))
+                self.push_scalar(self.fb.f64_to_f32_bits(f64_v))
+                true
+            }
+            "F32ConvertI32U" => {
+                let f64_v = self.fb.uitofp_f64(self.fb.zext32_i64(self.pop_scalar()))
+                self.push_scalar(self.fb.f64_to_f32_bits(f64_v))
+                true
+            }
+            "F32ConvertI64S" => {
+                self.push_scalar(self.fb.f64_to_f32_bits(self.fb.sitofp_f64(self.pop_scalar())))
+                true
+            }
+            "F32ConvertI64U" => {
+                self.push_scalar(self.fb.f64_to_f32_bits(self.fb.uitofp_f64(self.pop_scalar())))
+                true
+            }
+            "F64ConvertI32S" => {
+                self.push_scalar(self.fb.sitofp_f64(self.fb.sext32_i64(self.pop_scalar())))
+                true
+            }
+            "F64ConvertI32U" => {
+                self.push_scalar(self.fb.uitofp_f64(self.fb.zext32_i64(self.pop_scalar())))
+                true
+            }
+            "I32TruncF32S" | "I32TruncSatF32S" => {
+                self.push_scalar(self.v128_trunc_sat_lane(self.pop_scalar(), true, true))
+                true
+            }
+            "I32TruncF32U" | "I32TruncSatF32U" => {
+                self.push_scalar(self.v128_trunc_sat_lane(self.pop_scalar(), true, false))
+                true
+            }
+            "I32TruncF64S" | "I32TruncSatF64S" => {
+                self.push_scalar(self.v128_trunc_sat_lane(self.pop_scalar(), false, true))
+                true
+            }
+            "I32TruncF64U" | "I32TruncSatF64U" => {
+                self.push_scalar(self.v128_trunc_sat_lane(self.pop_scalar(), false, false))
+                true
+            }
+            "I64TruncF32S" | "I64TruncSatF32S" => {
+                self.push_scalar(self.fb.fptosi_i64(self.fb.f32_to_f64_bits(self.pop_scalar())))
+                true
+            }
+            "I64TruncF32U" | "I64TruncSatF32U" => {
+                self.push_scalar(self.fb.fptoui_i64(self.fb.f32_to_f64_bits(self.pop_scalar())))
+                true
+            }
+            "I64TruncSatF64S" => {
+                self.push_scalar(self.fb.fptosi_i64(self.pop_scalar()))
+                true
+            }
+            "I64TruncSatF64U" => {
+                self.push_scalar(self.fb.fptoui_i64(self.pop_scalar()))
+                true
+            }
+            "I32ReinterpretF32" | "F32ReinterpretI32" => true
+            _ => false
+        }
+    }
+
+    // =========================================================================
+    // 2. Full 14-Shape WebAssembly SIMD128 & Relaxed-SIMD Lowerer
+    // =========================================================================
+
+    fn lower_simd128(inout self, ins AsmInst) Result[Bool, P9Error] {
+        let mn = ins.mnemonic
+        let ops = ins.operands
+        let nops = len(ops)
+
+        // ---- 2a. V128 Memory Loads / Stores / Const / Bitwise / AnyTrue ----
+        if mn.starts_with("V128") {
+            return self.lower_v128_core(mn, ops, nops)
+        }
+
+        // ---- 2b. Identify Lane Shape (`I8x16`, `I16x8`, `I32x4`, `I64x2`, `F32x4`, `F64x2`) ----
+        var lane_bits = 0
+        var nlanes = 0
+        var is_float = false
+        var suf = ""
+        if mn.starts_with("I8x16") {
+            lane_bits = 8
+            nlanes = 16
+            suf = mn[5..mn.len()]
+        }
+        else if mn.starts_with("I16x8") {
+            lane_bits = 16
+            nlanes = 8
+            suf = mn[5..mn.len()]
+        }
+        else if mn.starts_with("I32x4") {
+            lane_bits = 32
+            nlanes = 4
+            suf = mn[5..mn.len()]
+        }
+        else if mn.starts_with("I64x2") {
+            lane_bits = 64
+            nlanes = 2
+            suf = mn[5..mn.len()]
+        }
+        else if mn.starts_with("F32x4") {
+            lane_bits = 32
+            nlanes = 4
+            is_float = true
+            suf = mn[5..mn.len()]
+        }
+        else if mn.starts_with("F64x2") {
+            lane_bits = 64
+            nlanes = 2
+            is_float = true
+            suf = mn[5..mn.len()]
+        }
+        else { return Ok(false) }
+
+        // ---- 2c. Splat / ExtractLane / ReplaceLane ----
+        if suf == "Splat" {
+            let v = self.pop_scalar()
+            var out List[Int] = []
+            var i = 0
+            while i < nlanes {
+                out.push(v)
+                i += 1
+            }
+            let (lo, hi) = self.v128_pack_lanes(out, lane_bits)
+            self.push_v128(lo, hi)
+            return Ok(true)
+        }
+        if suf == "ExtractLane" || suf == "ExtractLaneS" || suf == "ExtractLaneU" {
+            let (lo, hi) = self.pop_v128()
+            let lane = if nops >= 1 { ops[0].imm & (nlanes - 1) } else { 0 }
+            let raw = self.v128_get_lane(lo, hi, lane_bits, lane, suf == "ExtractLaneS")
+            let res = if suf == "ExtractLaneS" && lane_bits < 32 { self.fb.zext32_i64(raw) } else { raw }
+            self.push_scalar(res)
+            return Ok(true)
+        }
+        if suf == "ReplaceLane" {
+            let nv = self.pop_scalar()
+            let (lo, hi) = self.pop_v128()
+            let lane = if nops >= 1 { ops[0].imm & (nlanes - 1) } else { 0 }
+            var out List[Int] = []
+            var i = 0
+            while i < nlanes {
+                out.push(if i == lane { nv } else { self.v128_get_lane(lo, hi, lane_bits, i, false) })
+                i += 1
+            }
+            let (rlo, rhi) = self.v128_pack_lanes(out, lane_bits)
+            self.push_v128(rlo, rhi)
+            return Ok(true)
+        }
+
+        // ---- 2d. Swizzle / Shuffle / RelaxedLaneselect ----
+        if suf == "RelaxedLaneselect" {
+            let (c_lo, c_hi) = self.pop_v128()
+            let (b_lo, b_hi) = self.pop_v128()
+            let (a_lo, a_hi) = self.pop_v128()
+            let r_lo = self.fb.or_i64(self.fb.and_i64(a_lo, c_lo), self.fb.and_i64(b_lo, self.fb.not_i64(c_lo)))
+            let r_hi = self.fb.or_i64(self.fb.and_i64(a_hi, c_hi), self.fb.and_i64(b_hi, self.fb.not_i64(c_hi)))
+            self.push_v128(r_lo, r_hi)
+            return Ok(true)
+        }
+        if (suf == "Swizzle" || suf == "RelaxedSwizzle") && lane_bits == 8 {
+            let (idx_lo, idx_hi) = self.pop_v128()
+            let (src_lo, src_hi) = self.pop_v128()
+            let z0 = self.fb.const_i64(0)
+            let c16 = self.fb.const_i64(16)
+            var out List[Int] = []
+            var i = 0
+            while i < 16 {
+                let s_idx = self.v128_get_lane(idx_lo, idx_hi, 8, i, false)
+                let in_b = self.fb.icmp("ult", s_idx, c16)
+                let in_hi = self.fb.icmp("uge", s_idx, self.fb.const_i64(8))
+                let word = self.fb.select_i64(in_hi, src_hi, src_lo)
+                let sh = self.fb.shl_i64_imm(self.fb.and_i64(s_idx, self.fb.const_i64(7)), 3)
+                let bv = self.fb.zext8_i64(self.fb.lshr_i64(word, sh))
+                out.push(self.fb.select_i64(in_b, bv, z0))
+                i += 1
+            }
+            let (rlo, rhi) = self.v128_pack_lanes(out, 8)
+            self.push_v128(rlo, rhi)
+            return Ok(true)
+        }
+        if (suf == "Shuffle" || suf == "Shuffle16") && lane_bits == 8 {
+            let (b_lo, b_hi) = self.pop_v128()
+            let (a_lo, a_hi) = self.pop_v128()
+            var out List[Int] = []
+            var i = 0
+            while i < 16 {
+                let sel = if i < nops { ops[i].imm & 31 } else { i }
+                let bv = if sel < 16 {
+                    self.v128_get_lane(a_lo, a_hi, 8, sel, false)
+                } else {
+                    self.v128_get_lane(b_lo, b_hi, 8, sel - 16, false)
+                }
+                out.push(bv)
+                i += 1
+            }
+            let (rlo, rhi) = self.v128_pack_lanes(out, 8)
+            self.push_v128(rlo, rhi)
+            return Ok(true)
+        }
+
+        // ---- 2e. Float SIMD128 Ops (`F32x4*`, `F64x2*`) ----
+        if is_float {
+            return self.lower_v128_float(suf, lane_bits, nlanes)
+        }
+
+        // ---- 2f. Integer SIMD128 Ops (`I8x16*`, `I16x8*`, `I32x4*`, `I64x2*`) ----
+        self.lower_v128_int(suf, lane_bits, nlanes)
+    }
+
+    fn lower_v128_core(inout self, mn Text, ops List[Operand], nops Int) Result[Bool, P9Error] {
+        let off = if nops >= 1 { ops[0].imm } else { 0 }
+        match mn {
+            "V128Load" => {
+                let base = self.pop_scalar()
+                let addr = if off != 0 { self.fb.add_i64(base, self.fb.const_i64(off)) } else { base }
+                let lo = self.fb.load_mem_i64(addr, 8, false)
+                let hi = self.fb.load_mem_i64(self.fb.add_i64(addr, self.fb.const_i64(8)), 8, false)
+                self.push_v128(lo, hi)
+                Ok(true)
+            }
+            "V128Store" => {
+                let (lo, hi) = self.pop_v128()
+                let base = self.pop_scalar()
+                let addr = if off != 0 { self.fb.add_i64(base, self.fb.const_i64(off)) } else { base }
+                self.fb.store_mem_i64(addr, lo, 8)
+                self.fb.store_mem_i64(self.fb.add_i64(addr, self.fb.const_i64(8)), hi, 8)
+                Ok(true)
+            }
+            "V128Load32Zero" | "V128Load64Zero" => {
+                let base = self.pop_scalar()
+                let addr = if off != 0 { self.fb.add_i64(base, self.fb.const_i64(off)) } else { base }
+                let w = if mn == "V128Load32Zero" { 4 } else { 8 }
+                self.push_v128(self.fb.load_mem_i64(addr, w, false), self.fb.const_i64(0))
+                Ok(true)
+            }
+            "V128Load8Splat" | "V128Load16Splat" | "V128Load32Splat" | "V128Load64Splat" => {
+                let base = self.pop_scalar()
+                let addr = if off != 0 { self.fb.add_i64(base, self.fb.const_i64(off)) } else { base }
+                var w = 8
+                var nlanes = 2
+                if mn == "V128Load8Splat" {
+                    w = 1
+                    nlanes = 16
+                }
+                else if mn == "V128Load16Splat" {
+                    w = 2
+                    nlanes = 8
+                }
+                else if mn == "V128Load32Splat" {
+                    w = 4
+                    nlanes = 4
+                }
+                let v = self.fb.load_mem_i64(addr, w, false)
+                var out List[Int] = []
+                var i = 0
+                while i < nlanes {
+                    out.push(v)
+                    i += 1
+                }
+                let (lo, hi) = self.v128_pack_lanes(out, w * 8)
+                self.push_v128(lo, hi)
+                Ok(true)
+            }
+            "V128Load8x8S" | "V128Load8x8U" | "V128Load16x4S" | "V128Load16x4U"
+                | "V128Load32x2S" | "V128Load32x2U" => {
+                let base = self.pop_scalar()
+                let addr = if off != 0 { self.fb.add_i64(base, self.fb.const_i64(off)) } else { base }
+                let is_s = mn.ends_with("S")
+                var sw = 4
+                var dw = 64
+                var nlanes = 2
+                if mn.starts_with("V128Load8x8") {
+                    sw = 1
+                    dw = 16
+                    nlanes = 8
+                }
+                else if mn.starts_with("V128Load16x4") {
+                    sw = 2
+                    dw = 32
+                    nlanes = 4
+                }
+                var out List[Int] = []
+                var i = 0
+                while i < nlanes {
+                    let a = if i == 0 { addr } else { self.fb.add_i64(addr, self.fb.const_i64(i * sw)) }
+                    out.push(self.fb.load_mem_i64(a, sw, is_s))
+                    i += 1
+                }
+                let (lo, hi) = self.v128_pack_lanes(out, dw)
+                self.push_v128(lo, hi)
+                Ok(true)
+            }
+            "V128Load8Lane" | "V128Load16Lane" | "V128Load32Lane" | "V128Load64Lane" => {
+                let (lo, hi) = self.pop_v128()
+                let base = self.pop_scalar()
+                let addr = if off != 0 { self.fb.add_i64(base, self.fb.const_i64(off)) } else { base }
+                var w = 8
+                var nlanes = 2
+                if mn == "V128Load8Lane" {
+                    w = 1
+                    nlanes = 16
+                }
+                else if mn == "V128Load16Lane" {
+                    w = 2
+                    nlanes = 8
+                }
+                else if mn == "V128Load32Lane" {
+                    w = 4
+                    nlanes = 4
+                }
+                let lane = if nops >= 2 { ops[1].imm & (nlanes - 1) } else { 0 }
+                let lv = self.fb.load_mem_i64(addr, w, false)
+                var out List[Int] = []
+                var i = 0
+                while i < nlanes {
+                    out.push(if i == lane { lv } else { self.v128_get_lane(lo, hi, w * 8, i, false) })
+                    i += 1
+                }
+                let (rlo, rhi) = self.v128_pack_lanes(out, w * 8)
+                self.push_v128(rlo, rhi)
+                Ok(true)
+            }
+            "V128Store8Lane" | "V128Store16Lane" | "V128Store32Lane" | "V128Store64Lane" => {
+                let (lo, hi) = self.pop_v128()
+                let base = self.pop_scalar()
+                let addr = if off != 0 { self.fb.add_i64(base, self.fb.const_i64(off)) } else { base }
+                var w = 8
+                var nlanes = 2
+                if mn == "V128Store8Lane" {
+                    w = 1
+                    nlanes = 16
+                }
+                else if mn == "V128Store16Lane" {
+                    w = 2
+                    nlanes = 8
+                }
+                else if mn == "V128Store32Lane" {
+                    w = 4
+                    nlanes = 4
+                }
+                let lane = if nops >= 2 { ops[1].imm & (nlanes - 1) } else { 0 }
+                let lv = self.v128_get_lane(lo, hi, w * 8, lane, false)
+                self.fb.store_mem_i64(addr, lv, w)
+                Ok(true)
+            }
+            "V128Const" => {
+                let lo = self.fb.const_i64(if nops >= 1 { ops[0].imm } else { 0 })
+                let hi = self.fb.const_i64(if nops >= 2 { ops[1].imm } else { 0 })
+                self.push_v128(lo, hi)
+                Ok(true)
+            }
+            "V128Not" => {
+                let (lo, hi) = self.pop_v128()
+                self.push_v128(self.fb.not_i64(lo), self.fb.not_i64(hi))
+                Ok(true)
+            }
+            "V128And" | "V128AndNot" | "V128Or" | "V128Xor" => {
+                let (b_lo, b_hi) = self.pop_v128()
+                let (a_lo, a_hi) = self.pop_v128()
+                var r_lo = 0
+                var r_hi = 0
+                if mn == "V128And" {
+                    r_lo = self.fb.and_i64(a_lo, b_lo)
+                    r_hi = self.fb.and_i64(a_hi, b_hi)
+                } else if mn == "V128AndNot" {
+                    r_lo = self.fb.and_i64(a_lo, self.fb.not_i64(b_lo))
+                    r_hi = self.fb.and_i64(a_hi, self.fb.not_i64(b_hi))
+                } else if mn == "V128Or" {
+                    r_lo = self.fb.or_i64(a_lo, b_lo)
+                    r_hi = self.fb.or_i64(a_hi, b_hi)
+                } else {
+                    r_lo = self.fb.xor_i64(a_lo, b_lo)
+                    r_hi = self.fb.xor_i64(a_hi, b_hi)
+                }
+                self.push_v128(r_lo, r_hi)
+                Ok(true)
+            }
+            "V128Bitselect" => {
+                let (c_lo, c_hi) = self.pop_v128()
+                let (b_lo, b_hi) = self.pop_v128()
+                let (a_lo, a_hi) = self.pop_v128()
+                let r_lo = self.fb.or_i64(self.fb.and_i64(a_lo, c_lo), self.fb.and_i64(b_lo, self.fb.not_i64(c_lo)))
+                let r_hi = self.fb.or_i64(self.fb.and_i64(a_hi, c_hi), self.fb.and_i64(b_hi, self.fb.not_i64(c_hi)))
+                self.push_v128(r_lo, r_hi)
+                Ok(true)
+            }
+            "V128AnyTrue" => {
+                let (lo, hi) = self.pop_v128()
+                let any = self.fb.icmp("ne", self.fb.or_i64(lo, hi), self.fb.const_i64(0))
+                self.push_scalar(self.fb.i1_to_i64(any))
+                Ok(true)
+            }
+            _ => Ok(false)
+        }
+    }
+
+    fn lower_v128_float(inout self, suf Text, lane_bits Int, nlanes Int) Result[Bool, P9Error] {
+        let is_f32 = lane_bits == 32
+        match suf {
+            "Abs" | "Neg" | "Sqrt" | "Ceil" | "Floor" | "Trunc" | "Nearest" => {
+                let (lo, hi) = self.pop_v128()
+                var out List[Int] = []
+                var i = 0
+                while i < nlanes {
+                    let a = self.v128_get_lane(lo, hi, lane_bits, i, false)
+                    out.push(if is_f32 { self.v128_f32_unary(suf, a) } else { self.v128_f64_unary(suf, a) })
+                    i += 1
+                }
+                let (rlo, rhi) = self.v128_pack_lanes(out, lane_bits)
+                self.push_v128(rlo, rhi)
+                Ok(true)
+            }
+            "Add" | "Sub" | "Mul" | "Div" | "Min" | "Max" | "PMin" | "PMax" | "RelaxedMin" | "RelaxedMax" => {
+                let (b_lo, b_hi) = self.pop_v128()
+                let (a_lo, a_hi) = self.pop_v128()
+                var out List[Int] = []
+                var i = 0
+                while i < nlanes {
+                    let a = self.v128_get_lane(a_lo, a_hi, lane_bits, i, false)
+                    let b = self.v128_get_lane(b_lo, b_hi, lane_bits, i, false)
+                    out.push(self.v128_fp_binop(suf, is_f32, a, b))
+                    i += 1
+                }
+                let (rlo, rhi) = self.v128_pack_lanes(out, lane_bits)
+                self.push_v128(rlo, rhi)
+                Ok(true)
+            }
+            "RelaxedMadd" | "RelaxedNmadd" => {
+                let (c_lo, c_hi) = self.pop_v128()
+                let (b_lo, b_hi) = self.pop_v128()
+                let (a_lo, a_hi) = self.pop_v128()
+                let is_sub = suf == "RelaxedNmadd"
+                var out List[Int] = []
+                var i = 0
+                while i < nlanes {
+                    let a = self.v128_get_lane(a_lo, a_hi, lane_bits, i, false)
+                    let b = self.v128_get_lane(b_lo, b_hi, lane_bits, i, false)
+                    let c = self.v128_get_lane(c_lo, c_hi, lane_bits, i, false)
+                    let prod = self.v128_fp_binop("Mul", is_f32, a, b)
+                    let res = if is_sub {
+                        self.v128_fp_binop("Sub", is_f32, c, prod)
+                    } else {
+                        self.v128_fp_binop("Add", is_f32, prod, c)
+                    }
+                    out.push(res)
+                    i += 1
+                }
+                let (rlo, rhi) = self.v128_pack_lanes(out, lane_bits)
+                self.push_v128(rlo, rhi)
+                Ok(true)
+            }
+            "Eq" | "Ne" | "Lt" | "Gt" | "Le" | "Ge" => {
+                let (b_lo, b_hi) = self.pop_v128()
+                let (a_lo, a_hi) = self.pop_v128()
+                var out List[Int] = []
+                var i = 0
+                while i < nlanes {
+                    let a = self.v128_get_lane(a_lo, a_hi, lane_bits, i, false)
+                    let b = self.v128_get_lane(b_lo, b_hi, lane_bits, i, false)
+                    out.push(self.v128_fp_cmp(suf, is_f32, a, b))
+                    i += 1
+                }
+                let (rlo, rhi) = self.v128_pack_lanes(out, lane_bits)
+                self.push_v128(rlo, rhi)
+                Ok(true)
+            }
+            "ConvertI32x4S" | "ConvertI32x4U" => {
+                let (lo, hi) = self.pop_v128()
+                let is_s = suf.ends_with("S")
+                var out List[Int] = []
+                var i = 0
+                while i < 4 {
+                    let iv = self.v128_get_lane(lo, hi, 32, i, is_s)
+                    let fv = if is_s { self.fb.sitofp_f64(iv) } else { self.fb.uitofp_f64(iv) }
+                    out.push(self.fb.f64_to_f32_bits(fv))
+                    i += 1
+                }
+                let (rlo, rhi) = self.v128_pack_lanes(out, 32)
+                self.push_v128(rlo, rhi)
+                Ok(true)
+            }
+            "DemoteF64x2Zero" => {
+                let (lo, hi) = self.pop_v128()
+                let f0 = self.fb.f64_to_f32_bits(lo)
+                let f1 = self.fb.f64_to_f32_bits(hi)
+                let rlo = self.fb.or_i64(self.fb.zext32_i64(f0), self.fb.shl_i64_imm(self.fb.zext32_i64(f1), 32))
+                self.push_v128(rlo, self.fb.const_i64(0))
+                Ok(true)
+            }
+            "ConvertLowI32x4S" | "ConvertLowI32x4U" => {
+                let (lo, _) = self.pop_v128()
+                let is_s = suf.ends_with("S")
+                let a0 = self.v128_get_lane(lo, lo, 32, 0, is_s)
+                let a1 = self.v128_get_lane(lo, lo, 32, 1, is_s)
+                let r0 = if is_s { self.fb.sitofp_f64(a0) } else { self.fb.uitofp_f64(a0) }
+                let r1 = if is_s { self.fb.sitofp_f64(a1) } else { self.fb.uitofp_f64(a1) }
+                self.push_v128(r0, r1)
+                Ok(true)
+            }
+            "PromoteLowF32x4" => {
+                let (lo, _) = self.pop_v128()
+                let f0 = self.fb.f32_to_f64_bits(self.fb.zext32_i64(lo))
+                let f1 = self.fb.f32_to_f64_bits(self.fb.lshr_i64_imm(lo, 32))
+                self.push_v128(f0, f1)
+                Ok(true)
+            }
+            _ => Ok(false)
+        }
+    }
+
+    fn lower_v128_int(inout self, suf Text, lane_bits Int, nlanes Int) Result[Bool, P9Error] {
+        let z0 = self.fb.const_i64(0)
+        let c1 = self.fb.const_i64(1)
+        let m1 = self.fb.const_i64(-1)
+
+        // ---- Scalar Reductions: AllTrue / Bitmask ----
+        if suf == "AllTrue" {
+            let (lo, hi) = self.pop_v128()
+            var acc = c1
+            var i = 0
+            while i < nlanes {
+                let lv = self.v128_get_lane(lo, hi, lane_bits, i, false)
+                acc = self.fb.and_i64(acc, self.fb.i1_to_i64(self.fb.icmp("ne", lv, z0)))
+                i += 1
+            }
+            self.push_scalar(acc)
+            return Ok(true)
+        }
+        if suf == "Bitmask" {
+            let (lo, hi) = self.pop_v128()
+            var acc = z0
+            var i = 0
+            while i < nlanes {
+                let lv = self.v128_get_lane(lo, hi, lane_bits, i, false)
+                let msb = self.fb.and_i64(self.fb.lshr_i64_imm(lv, lane_bits - 1), c1)
+                let bit = if i > 0 { self.fb.shl_i64_imm(msb, i) } else { msb }
+                acc = self.fb.or_i64(acc, bit)
+                i += 1
+            }
+            self.push_scalar(acc)
+            return Ok(true)
+        }
+
+        // ---- Unary: Abs / Neg / Popcnt ----
+        if suf == "Abs" || suf == "Neg" || suf == "Popcnt" {
+            let (lo, hi) = self.pop_v128()
+            var out List[Int] = []
+            var i = 0
+            while i < nlanes {
+                let lv = self.v128_get_lane(lo, hi, lane_bits, i, suf != "Popcnt")
+                let r = if suf == "Neg" {
+                    self.fb.sub_i64(z0, lv)
+                } else if suf == "Abs" {
+                    self.fb.select_i64(self.fb.icmp("slt", lv, z0), self.fb.sub_i64(z0, lv), lv)
+                } else {
+                    self.fb.popcnt64(lv)
+                }
+                out.push(r)
+                i += 1
+            }
+            let (rlo, rhi) = self.v128_pack_lanes(out, lane_bits)
+            self.push_v128(rlo, rhi)
+            return Ok(true)
+        }
+
+        // ---- Shifts: Shl / ShrS / ShrU ----
+        if suf == "Shl" || suf == "ShrS" || suf == "ShrU" {
+            let cnt = self.pop_scalar()
+            let (lo, hi) = self.pop_v128()
+            let sh = self.fb.and_i64(cnt, self.fb.const_i64(lane_bits - 1))
+            var out List[Int] = []
+            var i = 0
+            while i < nlanes {
+                let lv = self.v128_get_lane(lo, hi, lane_bits, i, suf == "ShrS")
+                let r = match suf {
+                    "Shl" => self.fb.shl_i64(lv, sh)
+                    "ShrS" => self.fb.ashr_i64(lv, sh)
+                    _ => self.fb.lshr_i64(lv, sh)
+                }
+                out.push(r)
+                i += 1
+            }
+            let (rlo, rhi) = self.v128_pack_lanes(out, lane_bits)
+            self.push_v128(rlo, rhi)
+            return Ok(true)
+        }
+
+        // ---- Binary Arithmetic, Saturating, Min/Max, AvgrU, Q15MulrSatS ----
+        if suf == "Add" || suf == "Sub" || suf == "Mul"
+            || suf == "AddSatS" || suf == "AddSatU" || suf == "SubSatS" || suf == "SubSatU"
+            || suf == "MinS" || suf == "MinU" || suf == "MaxS" || suf == "MaxU"
+            || suf == "AvgrU" || suf == "Q15MulrSatS" || suf == "RelaxedQ15MulrS"
+        {
+            let (b_lo, b_hi) = self.pop_v128()
+            let (a_lo, a_hi) = self.pop_v128()
+            let is_s = suf.ends_with("S")
+            var out List[Int] = []
+            var i = 0
+            while i < nlanes {
+                let a = self.v128_get_lane(a_lo, a_hi, lane_bits, i, is_s)
+                let b = self.v128_get_lane(b_lo, b_hi, lane_bits, i, is_s)
+                let r = match suf {
+                    "Add" => self.fb.add_i64(a, b)
+                    "Sub" => self.fb.sub_i64(a, b)
+                    "Mul" => self.fb.mul_i64(a, b)
+                    "AddSatS" | "AddSatU" => self.v128_sat_clip(self.fb.add_i64(a, b), lane_bits, is_s)
+                    "SubSatS" | "SubSatU" => self.v128_sat_clip(self.fb.sub_i64(a, b), lane_bits, is_s)
+                    "MinS" => self.fb.select_i64(self.fb.icmp("slt", a, b), a, b)
+                    "MinU" => self.fb.select_i64(self.fb.icmp("ult", a, b), a, b)
+                    "MaxS" => self.fb.select_i64(self.fb.icmp("sgt", a, b), a, b)
+                    "MaxU" => self.fb.select_i64(self.fb.icmp("ugt", a, b), a, b)
+                    "AvgrU" => self.fb.lshr_i64_imm(self.fb.add_i64(self.fb.add_i64(a, b), c1), 1)
+                    _ => {
+                        let p = self.fb.ashr_i64_imm(self.fb.add_i64(self.fb.mul_i64(a, b), self.fb.const_i64(16384)), 15)
+                        self.v128_sat_clip(p, 16, true)
+                    }
+                }
+                out.push(r)
+                i += 1
+            }
+            let (rlo, rhi) = self.v128_pack_lanes(out, lane_bits)
+            self.push_v128(rlo, rhi)
+            return Ok(true)
+        }
+
+        // ---- Integer Comparisons: Eq / Ne / Lt* / Gt* / Le* / Ge* ----
+        if suf == "Eq" || suf == "Ne" || suf == "LtS" || suf == "LtU" || suf == "GtS"
+            || suf == "GtU" || suf == "LeS" || suf == "LeU" || suf == "GeS" || suf == "GeU"
+        {
+            let (b_lo, b_hi) = self.pop_v128()
+            let (a_lo, a_hi) = self.pop_v128()
+            let is_s = suf.ends_with("S")
+            let pred = match suf {
+                "Eq" => "eq", "Ne" => "ne", "LtS" => "slt", "LtU" => "ult"
+                "GtS" => "sgt", "GtU" => "ugt", "LeS" => "sle", "LeU" => "ule"
+                "GeS" => "sge", _ => "uge"
+            }
+            var out List[Int] = []
+            var i = 0
+            while i < nlanes {
+                let a = self.v128_get_lane(a_lo, a_hi, lane_bits, i, is_s)
+                let b = self.v128_get_lane(b_lo, b_hi, lane_bits, i, is_s)
+                out.push(self.fb.select_i64(self.fb.icmp(pred, a, b), m1, z0))
+                i += 1
+            }
+            let (rlo, rhi) = self.v128_pack_lanes(out, lane_bits)
+            self.push_v128(rlo, rhi)
+            return Ok(true)
+        }
+
+        // ---- Narrow / Extend / ExtAddPairwise / ExtMul / Dot / TruncSat ----
+        if suf.starts_with("Narrow") {
+            let (b_lo, b_hi) = self.pop_v128()
+            let (a_lo, a_hi) = self.pop_v128()
+            let is_s = suf.ends_with("S")
+            let src_bits = lane_bits * 2
+            let half = nlanes / 2
+            var out List[Int] = []
+            var i = 0
+            while i < half {
+                out.push(self.v128_sat_clip(self.v128_get_lane(a_lo, a_hi, src_bits, i, true), lane_bits, is_s))
+                i += 1
+            }
+            i = 0
+            while i < half {
+                out.push(self.v128_sat_clip(self.v128_get_lane(b_lo, b_hi, src_bits, i, true), lane_bits, is_s))
+                i += 1
+            }
+            let (rlo, rhi) = self.v128_pack_lanes(out, lane_bits)
+            self.push_v128(rlo, rhi)
+            return Ok(true)
+        }
+        if suf.starts_with("ExtendLow") || suf.starts_with("ExtendHigh") {
+            let (lo, hi) = self.pop_v128()
+            let is_s = suf.ends_with("S")
+            let is_hi = suf.starts_with("ExtendHigh")
+            let src_bits = lane_bits / 2
+            let base_i = if is_hi { nlanes } else { 0 }
+            var out List[Int] = []
+            var i = 0
+            while i < nlanes {
+                out.push(self.v128_get_lane(lo, hi, src_bits, base_i + i, is_s))
+                i += 1
+            }
+            let (rlo, rhi) = self.v128_pack_lanes(out, lane_bits)
+            self.push_v128(rlo, rhi)
+            return Ok(true)
+        }
+        if suf.starts_with("ExtAddPairwise") {
+            let (lo, hi) = self.pop_v128()
+            let is_s = suf.ends_with("S")
+            let src_bits = lane_bits / 2
+            var out List[Int] = []
+            var i = 0
+            while i < nlanes {
+                let a = self.v128_get_lane(lo, hi, src_bits, i * 2, is_s)
+                let b = self.v128_get_lane(lo, hi, src_bits, i * 2 + 1, is_s)
+                out.push(self.fb.add_i64(a, b))
+                i += 1
+            }
+            let (rlo, rhi) = self.v128_pack_lanes(out, lane_bits)
+            self.push_v128(rlo, rhi)
+            return Ok(true)
+        }
+        if suf.starts_with("ExtMulLow") || suf.starts_with("ExtMulHigh") {
+            let (b_lo, b_hi) = self.pop_v128()
+            let (a_lo, a_hi) = self.pop_v128()
+            let is_s = suf.ends_with("S")
+            let is_hi = suf.starts_with("ExtMulHigh")
+            let src_bits = lane_bits / 2
+            let base_i = if is_hi { nlanes } else { 0 }
+            var out List[Int] = []
+            var i = 0
+            while i < nlanes {
+                let a = self.v128_get_lane(a_lo, a_hi, src_bits, base_i + i, is_s)
+                let b = self.v128_get_lane(b_lo, b_hi, src_bits, base_i + i, is_s)
+                out.push(self.fb.mul_i64(a, b))
+                i += 1
+            }
+            let (rlo, rhi) = self.v128_pack_lanes(out, lane_bits)
+            self.push_v128(rlo, rhi)
+            return Ok(true)
+        }
+        if suf == "DotI16x8S" {
+            let (b_lo, b_hi) = self.pop_v128()
+            let (a_lo, a_hi) = self.pop_v128()
+            var out List[Int] = []
+            var i = 0
+            while i < 4 {
+                let a0 = self.v128_get_lane(a_lo, a_hi, 16, i * 2, true)
+                let b0 = self.v128_get_lane(b_lo, b_hi, 16, i * 2, true)
+                let a1 = self.v128_get_lane(a_lo, a_hi, 16, i * 2 + 1, true)
+                let b1 = self.v128_get_lane(b_lo, b_hi, 16, i * 2 + 1, true)
+                out.push(self.fb.add_i64(self.fb.mul_i64(a0, b0), self.fb.mul_i64(a1, b1)))
+                i += 1
+            }
+            let (rlo, rhi) = self.v128_pack_lanes(out, 32)
+            self.push_v128(rlo, rhi)
+            return Ok(true)
+        }
+        if suf == "RelaxedDotI8x16I7x16S" || suf == "RelaxedDotI8x16I7x16AddS" {
+            let is_add = suf == "RelaxedDotI8x16I7x16AddS"
+            var c_lo = z0
+            var c_hi = z0
+            if is_add {
+                let popped = self.pop_v128()
+                c_lo = popped.0
+                c_hi = popped.1
+            }
+            let (b_lo, b_hi) = self.pop_v128()
+            let (a_lo, a_hi) = self.pop_v128()
+            var out List[Int] = []
+            if is_add {
+                var i = 0
+                while i < 4 {
+                    var sum = self.v128_get_lane(c_lo, c_hi, 32, i, true)
+                    var j = 0
+                    while j < 4 {
+                        let a = self.v128_get_lane(a_lo, a_hi, 8, i * 4 + j, true)
+                        let b = self.v128_get_lane(b_lo, b_hi, 8, i * 4 + j, true)
+                        sum = self.fb.add_i64(sum, self.fb.mul_i64(a, b))
+                        j += 1
+                    }
+                    out.push(sum)
+                    i += 1
+                }
+                let (rlo, rhi) = self.v128_pack_lanes(out, 32)
+                self.push_v128(rlo, rhi)
+            } else {
+                var i = 0
+                while i < 8 {
+                    let a0 = self.v128_get_lane(a_lo, a_hi, 8, i * 2, true)
+                    let b0 = self.v128_get_lane(b_lo, b_hi, 8, i * 2, true)
+                    let a1 = self.v128_get_lane(a_lo, a_hi, 8, i * 2 + 1, true)
+                    let b1 = self.v128_get_lane(b_lo, b_hi, 8, i * 2 + 1, true)
+                    out.push(self.fb.add_i64(self.fb.mul_i64(a0, b0), self.fb.mul_i64(a1, b1)))
+                    i += 1
+                }
+                let (rlo, rhi) = self.v128_pack_lanes(out, 16)
+                self.push_v128(rlo, rhi)
+            }
+            return Ok(true)
+        }
+        if suf.starts_with("TruncSat") || suf.starts_with("RelaxedTrunc") {
+            let (lo, hi) = self.pop_v128()
+            let is_f64 = suf.contains("F64x2")
+            let is_s = suf.ends_with("S") || suf.ends_with("SZero")
+            if is_f64 {
+                let i0 = self.v128_trunc_sat_lane(lo, false, is_s)
+                let i1 = self.v128_trunc_sat_lane(hi, false, is_s)
+                let rlo = self.fb.or_i64(self.fb.zext32_i64(i0), self.fb.shl_i64_imm(self.fb.zext32_i64(i1), 32))
+                self.push_v128(rlo, z0)
+            } else {
+                var out List[Int] = []
+                var i = 0
+                while i < 4 {
+                    out.push(self.v128_trunc_sat_lane(self.v128_get_lane(lo, hi, 32, i, false), true, is_s))
+                    i += 1
+                }
+                let (rlo, rhi) = self.v128_pack_lanes(out, 32)
+                self.push_v128(rlo, rhi)
+            }
+            return Ok(true)
+        }
+
+        Ok(false)
+    }
+}

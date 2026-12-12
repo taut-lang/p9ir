@@ -784,3 +784,173 @@ fn test_m22_riscv64_rvv_arm32_and_wasm_formats() {
         Err(_) => { assert false }
     }
 }
+
+@test
+fn test_m23_arm64_sve_and_raw_word() {
+    let sve_s = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·SveAndRaw(SB),NOSPLIT,$0-32",
+            "    MOVD a+0(FP), R0",
+            "    MOVD b+8(FP), R1",
+            "    MOVD ptr+16(FP), R2",
+            "    RDVL $1, R3",
+            "    ADDVL $2, R3, R3",
+            "    PPTRUE P0.D",
+            "    PWHILELO R0, R1, P1.D",
+            "    ZDUP R0, Z0.D",
+            "    ZDUP R1, Z1.D",
+            "    ZADD P0/M, Z1.D, Z0.D",
+            "    ZBDEP Z1.D, Z0.D, Z2.D",
+            "    ZSEL Z1.D, Z2.D, P1, Z3.D",
+            "    ZLD1D VL*1(R2), P0/Z, [Z4.D]",
+            "    WORD $0xdac00c00",
+            "    WORD $0xce020023",
+            "    BFI $8, R1, $16, R0",
+            "    SBFXW $4, R0, $12, R4",
+            "    ADD R4, R3, R0",
+            "    MOVD R0, ret+24(FP)",
+            "    RET",
+    ])
+    match translate_arm64("sve_raw_m23", sve_s) {
+        Ok(res) => {
+            assert len(res.funcs) == 1
+            assert res.kir.contains("intrin.bswap.i64")
+            assert !res.kir.contains("intrin.asm_word")
+        }
+        Err(_) => { assert false }
+    }
+}
+
+@test
+fn test_m23_amd64_raw_bytes_bmi_x87_avx512() {
+    let x86_s = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·X86M23(SB),NOSPLIT,$0-32",
+            "    MOVQ a+0(FP), AX",
+            "    MOVQ b+8(FP), CX",
+            "    MOVQ c+16(FP), R11",
+            "    BYTE $0x48; BYTE $0x0f; BYTE $0xc8",
+            "    BYTE $0xc4; BYTE $0xe2; BYTE $0xf8; BYTE $0xf2; BYTE $0xc1",
+            "    PDEPQ CX, AX, DX",
+            "    PEXTQ CX, DX, AX",
+            "    BZHIQ CX, AX, AX",
+            "    BLSIQ AX, AX",
+            "    BTCQ $3, AX",
+            "    SHLL CX, R11:AX",
+            "    KMOVQ AX, K1",
+            "    KANDNQ K1, K1, K2",
+            "    KMOVQ K2, DX",
+            "    FINIT",
+            "    FLD1",
+            "    FLDPI",
+            "    FADDDP F0, F1",
+            "    FSQRT",
+            "    FCHS",
+            "    FMOVDP F0, ret+24(FP)",
+            "    MOVQ R11, ret+24(FP)",
+            "    RET",
+    ])
+    match translate_amd64("x86_m23", x86_s) {
+        Ok(res) => {
+            assert len(res.funcs) == 1
+            assert res.kir.contains("intrin.bswap.i64")
+            assert res.kir.contains("intrin.fsqrt.f64")
+            assert !res.kir.contains("intrin.asm_word")
+        }
+        Err(_) => { assert false }
+    }
+
+    // Fail-closed x87 environment op (`FLDENV`) must return Err(UnsupportedOp)!
+    let bad_x87 = join_lines([
+            "TEXT ·BadX87(SB),NOSPLIT,$0-8",
+            "    MOVQ p+0(FP), AX",
+            "    FLDENV (AX)",
+            "    RET",
+    ])
+    match translate_amd64("bad_x87", bad_x87) {
+        Ok(_) => { assert false }
+        Err(e) => {
+            assert e.is_unsupported_op()
+            assert e.mnemonic == "FLDENV"
+        }
+    }
+}
+
+@test
+fn test_m23_arm32_bitfield_dsp_vfp_raw_word() {
+    let arm_s = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·ArmM23(SB),NOSPLIT,$0-16",
+            "    MOVW a+0(FP), R0",
+            "    MOVW b+4(FP), R1",
+            "    BFC $8, $4, R0",
+            "    BFI $8, $4, R1, R0",
+            "    BFXU $8, $4, R0, R2",
+            "    REVSH R2, R3",
+            "    XTABU R3, R0, R0",
+            "    MMUL R0, R1, R4",
+            "    MULBB R0, R1, R5",
+            "    WORD $0xe6bf0f30",
+            "    WORD $0xe16f0f10",
+            "    MOVWD R0, F0",
+            "    NMULD F0, F0, F1",
+            "    FMULAD F0, F1, F1",
+            "    MOVDW F1, R6",
+            "    ADD R4, R5, R0",
+            "    ADD R6, R0, R0",
+            "    MOVW R0, ret+12(FP)",
+            "    RET",
+    ])
+    match translate_arm32("arm_m23", arm_s) {
+        Ok(res) => {
+            assert len(res.funcs) == 1
+            assert res.kir.contains("intrin.bswap.i64")
+            assert res.kir.contains("intrin.clz.i64")
+            assert !res.kir.contains("intrin.asm_word")
+        }
+        Err(_) => { assert false }
+    }
+}
+
+@test
+fn test_m23_wasm_full_14shape_simd128() {
+    let wasm_s = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·WasmSimdM23(SB),NOSPLIT,$0-24",
+            "    Get SP",
+            "    I64Load a+0(FP)",
+            "    I32WrapI64",
+            "    I16x8Splat",
+            "    I64Load b+8(FP)",
+            "    I32WrapI64",
+            "    I16x8Splat",
+            "    I16x8AddSatU",
+            "    I16x8Splat",
+            "    Drop",
+            "    I64Load a+0(FP)",
+            "    I32WrapI64",
+            "    I8x16Splat",
+            "    I64Load b+8(FP)",
+            "    I32WrapI64",
+            "    I8x16Splat",
+            "    I8x16Swizzle",
+            "    I16x8ExtendLowI8x16S",
+            "    I16x8Splat",
+            "    I32x4DotI16x8S",
+            "    F32x4ConvertI32x4S",
+            "    F32x4Sqrt",
+            "    I32x4TruncSatF32x4S",
+            "    I32x4ExtractLane $0",
+            "    I32Extend8S",
+            "    I64ExtendI32U",
+            "    I64Store ret+16(FP)",
+            "    RET",
+    ])
+    match translate_wasm("wasm_simd_m23", wasm_s) {
+        Ok(res) => {
+            assert len(res.funcs) == 1
+            assert res.kir.contains("intrin.fsqrt.f32")
+        }
+        Err(_) => { assert false }
+    }
+}

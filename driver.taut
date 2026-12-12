@@ -14,7 +14,7 @@ import arch.riscv64
 import arch.arm
 import arch.wasm
 
-pub const P9IR_VERSION Text = "0.3.0"
+pub const P9IR_VERSION Text = "0.4.0"
 
 pub record TranslateConfig {
     arch          Arch
