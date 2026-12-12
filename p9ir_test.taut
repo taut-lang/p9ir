@@ -1,0 +1,373 @@
+// p9ir_test.taut — Pure-Taut Unit & Integration Test Suite for `p9ir`
+//
+// Runs via `taut test .` (both LLVM AOT & Kova backends, Perceus `live=0` zero leaks!).
+// Covers:
+//   1. Preprocessor (`#include`, `#define` object + function-like + multiline `\`, `#ifdef`/`#if`, `//go:build`)
+//   2. Lexer & Parser (UTF-8 `·`/`∕`, `<ABIInternal>`, `<>`, `.P`/`.W`, `V0.B16`, `R2.UXTB`, `<<`/`>>`/`->`/`@>`, `2(PC)`, `LOCK`)
+//   3. ABI0 & ABIInternal signatures, automatic FP offset inference, and `DATA`/`GLOBL` constant tables
+//   4. Darwin `libc_*` trampoline lowering (`JMP libc_write(SB)` -> `tailcall @write`, `BL libc_error(SB)` -> `call @__error`)
+//   5. ARM64 & AMD64 lowering of `math/bits`, `internal/bytealg`, `sync/atomic`, scalar FP, and NEON/SSE2
+//   6. Fail-closed `Err(UnsupportedOp)` on hardware crypto (`SHA256H`, `AESE`) and AVX2/AVX-512 (`VPBROADCASTB`)
+
+import std.text
+
+pure fn join_lines(lines List[Text]) Text {
+    let tb = text.TextBuilder.new()
+    var i = 0
+    while i < len(lines) {
+        tb.push(lines[i])
+        tb.push("\n")
+        i += 1
+    }
+    tb.finish()
+}
+
+@test
+fn test_preproc_macros_conditionals_and_build_tags() {
+    let src = join_lines([
+        "//go:build arm64 && !purego",
+        "#include \"textflag.h\"",
+        "#include \"go_asm.h\"",
+        "#define ADD2(a, b) \\",
+        "    ADD a, b \\",
+        "    ADD $1, b",
+        "#ifdef USE_FAST",
+        "#define DELTA 42",
+        "#else",
+        "#define DELTA 7",
+        "#endif",
+        "/* block comment",
+        "   spanning two lines */",
+        "TEXT ·Demo(SB), NOSPLIT|NOFRAME, $0-16",
+        "    MOVD x+0(FP), R0",
+        "    ADD2($DELTA, R0)",
+        "    MOVD R0, ret+8(FP)",
+        "    RET",
+    ])
+
+    var cfg = PreprocConfig.for_target("darwin", "arm64")
+    cfg.define("USE_FAST", "1")
+    match preprocess("demo.s", src, cfg) {
+        Ok(pp) => {
+            assert len(pp.build_exprs) == 1
+            assert pp.build_exprs[0] == "arm64 && !purego"
+            assert pp.build_match
+            assert pp.source.contains("ADD $42, R0")
+            assert pp.source.contains("ADD $1, R0")
+            assert pp.source.contains("4|512")
+            assert !pp.source.contains("block comment")
+        }
+        Err(_) => { assert false }
+    }
+
+    // Verify `purego` tag makes `arm64 && !purego` evaluate to false
+    var cfg_pg = PreprocConfig.for_target("darwin", "arm64")
+    cfg_pg.add_build_tag("purego")
+    match preprocess("demo.s", src, cfg_pg) {
+        Ok(pp2) => { assert !pp2.build_match }
+        Err(_) => { assert false }
+    }
+}
+
+@test
+fn test_lexer_and_parser_real_plan9_constructs() {
+    let src = join_lines([
+        "#include \"textflag.h\"",
+        "DATA ·lut<>+0(SB)/4, $0x04030201",
+        "DATA ·lut<>+4(SB)/4, $0x08070605",
+        "GLOBL ·lut<>(SB), RODATA|NOPTR, $8",
+        "TEXT ·Mixed<ABIInternal>(SB), NOSPLIT|NOFRAME, $0-32",
+        "    LDP.P 16(R0), (R4, R8)",
+        "    MOVBU.P 1(R1), R5",
+        "    CMP R2.UXTB, R5",
+        "    ADD R6>>1, R3, R0",
+        "    ADD R4<<3, R0, R0",
+        "    VLD1.P (R3), [V1.B16, V2.B16]",
+        "    VMOV V6.D[0], R6",
+        "    BEQ 2(PC)",
+        "    MOVD $-1, R0",
+        "    RET",
+    ])
+
+    let pp = match preprocess("mixed.s", src, PreprocConfig.for_target("darwin", "arm64")) {
+        Ok(v) => v
+        Err(_) => { assert false; return }
+    }
+    let asm = match parse_plan9("mixed.s", pp.source) {
+        Ok(v) => v
+        Err(_) => { assert false; return }
+    }
+    assert len(asm.datas) == 2
+    assert len(asm.globls) == 1
+    assert len(asm.texts) == 1
+    let td = asm.texts[0]
+    assert td.abi == GoAbi.AbiInternal
+    assert td.frame_size == 0
+    assert td.arg_size == 32
+    assert (td.flags & TF_NOSPLIT) != 0
+    assert (td.flags & TF_NOFRAME) != 0
+    assert len(td.items) == 10
+
+    // Verify DATA/GLOBL packing produces exact little-endian bytes [1,2,3,4,5,6,7,8]
+    match assemble_data_blobs(asm, "demo") {
+        Ok(blobs) => {
+            assert len(blobs) == 1
+            let b = blobs[0]
+            assert b.name == "demo.lut_local"
+            assert b.is_rodata
+            assert !b.is_bss
+            assert b.bytes.len() == 8
+            assert (b.bytes[0] as Int) == 1
+            assert (b.bytes[3] as Int) == 4
+            assert (b.bytes[7] as Int) == 8
+        }
+        Err(_) => { assert false }
+    }
+}
+
+@test
+fn test_verified_bounds_and_symbol_sanitization() {
+    let d = pack_reg_descriptor(1, 2, 15, 8)
+    assert ((d as Int) & 1) == 1
+    assert (((d as Int) >> 1) & 3) == 2
+    assert (((d as Int) >> 3) & 31) == 15
+    assert (((d as Int) >> 8) & 31) == 8
+
+    assert arm64_gpr_index("R0") == 0
+    assert arm64_gpr_index("R30") == 30
+    assert arm64_gpr_index("LR") == 30
+    assert arm64_gpr_index("g") == 28
+    assert arm64_gpr_index("ZR") == 31
+    assert arm64_gpr_index("BAD") == -1
+    assert arm64_fp_index("F15") == 15
+    assert arm64_vec_index("V31") == 31
+
+    let al = amd64_gpr_info("AL")
+    assert al.idx == 0 && al.width == 1 && !al.is_high8
+    let ah = amd64_gpr_info("AH")
+    assert ah.idx == 0 && ah.width == 1 && ah.is_high8
+    let r15l = amd64_gpr_info("R15L")
+    assert r15l.idx == 15 && r15l.width == 4
+    assert amd64_xmm_index("X12") == 12
+
+    assert clamp_shift64(67) == 3
+    assert clamp_shift32(35) == 3
+    assert fp_slot_valid(0, 8)
+    assert fp_slot_valid(32, 4)
+    assert !fp_slot_valid(-8, 8)
+    assert !fp_slot_valid(0, 3)
+
+    assert sanitize_kir_sym("·IndexByte", false, "") == "IndexByte"
+    assert sanitize_kir_sym("·IndexByte", false, "bytealg") == "bytealg.IndexByte"
+    assert sanitize_kir_sym("runtime·write_trampoline", false, "") == "runtime.write_trampoline"
+    assert sanitize_kir_sym("cmpbody", true, "") == "cmpbody_local"
+    assert sanitize_kir_sym("internal∕cpu·ARM64", false, "") == "internal_cpu.ARM64"
+}
+
+@test
+fn test_darwin_libc_trampoline_tailcall_and_runtime_calls() {
+    let syscall_s = join_lines([
+        "#include \"textflag.h\"",
+        "TEXT ·libc_write_trampoline(SB),NOSPLIT,$0-0",
+        "    JMP libc_write(SB)",
+        "TEXT ·libc_read_trampoline(SB),NOSPLIT,$0-0",
+        "    JMP libc_read(SB)",
+        "TEXT ·libc_mmap_trampoline(SB),NOSPLIT,$0-0",
+        "    JMP libc_mmap(SB)",
+        "TEXT ·libc_sysctl_trampoline(SB),NOSPLIT,$0-0",
+        "    JMP libc_sysctl(SB)",
+    ])
+
+    match translate_arm64("darwin_syscall", syscall_s) {
+        Ok(res) => {
+            assert len(res.funcs) == 4
+            assert res.darwin_trampolines == 4
+            assert res.kir.contains("extern fn @write(i64, i64, i64) -> (i64) cc(c)")
+            assert res.kir.contains("tailcall @write(%v0, %v1, %v2)")
+            assert res.kir.contains("extern fn @mmap(i64, i64, i64, i64, i64, i64) -> (i64) cc(c)")
+            assert res.kir.contains("tailcall @mmap(%v0, %v1, %v2, %v3, %v4, %v5)")
+            assert res.kir.contains("tailcall @sysctl(%v0, %v1, %v2, %v3, %v4, %v5)")
+        }
+        Err(_) => { assert false }
+    }
+
+    let rt_s = join_lines([
+        "#include \"textflag.h\"",
+        "TEXT runtime·write_trampoline(SB),NOSPLIT,$0",
+        "    MOVD 8(R0), R1",
+        "    MOVW 16(R0), R2",
+        "    MOVW 0(R0), R0",
+        "    BL libc_write(SB)",
+        "    MOVD $-1, R1",
+        "    CMP R0, R1",
+        "    BNE noerr",
+        "    BL libc_error(SB)",
+        "    MOVW (R0), R0",
+        "    NEG R0, R0",
+        "noerr:",
+        "    RET",
+    ])
+
+    match translate_arm64("darwin_rt", rt_s) {
+        Ok(res) => {
+            assert len(res.funcs) == 1
+            assert res.kir.contains("extern fn @write(")
+            assert res.kir.contains("extern fn @__error() -> (ptr<as0>) cc(c)")
+            assert res.kir.contains("call.i64 @write(")
+            assert res.kir.contains("call.ptr<as0> @__error()")
+        }
+        Err(_) => { assert false }
+    }
+}
+
+@test
+fn test_arm64_and_amd64_bits_and_atomics_lowering() {
+    let arm64_bits = join_lines([
+        "#include \"textflag.h\"",
+        "TEXT ·ReverseBytes64(SB),NOSPLIT,$0-16",
+        "    MOVD x+0(FP), R0",
+        "    REV R0, R0",
+        "    MOVD R0, ret+8(FP)",
+        "    RET",
+        "TEXT ·LeadingZeros64(SB),NOSPLIT,$0-16",
+        "    MOVD x+0(FP), R0",
+        "    CLZ R0, R0",
+        "    MOVD R0, ret+8(FP)",
+        "    RET",
+        "TEXT ·TrailingZeros64(SB),NOSPLIT,$0-16",
+        "    MOVD x+0(FP), R0",
+        "    RBIT R0, R0",
+        "    CLZ R0, R0",
+        "    MOVD R0, ret+8(FP)",
+        "    RET",
+        "TEXT ·RotateRight64(SB),NOSPLIT,$0-24",
+        "    MOVD x+0(FP), R0",
+        "    MOVD k+8(FP), R1",
+        "    ROR R1, R0, R0",
+        "    MOVD R0, ret+16(FP)",
+        "    RET",
+        "TEXT ·MulHi64(SB),NOSPLIT,$0-24",
+        "    MOVD a+0(FP), R0",
+        "    MOVD b+8(FP), R1",
+        "    UMULH R1, R0, R0",
+        "    MOVD R0, ret+16(FP)",
+        "    RET",
+    ])
+
+    match translate_arm64("bits_arm64", arm64_bits) {
+        Ok(res) => {
+            assert len(res.funcs) == 5
+            assert res.kir.contains("intrin.bswap.i64")
+            assert res.kir.contains("intrin.clz.i64")
+            assert res.kir.contains("intrin.bitrev.i64")
+            assert res.kir.contains("intrin.rotr.i64")
+            assert res.kir.contains("intrin.umulh.i64")
+        }
+        Err(_) => { assert false }
+    }
+
+    let amd64_s = join_lines([
+        "#include \"textflag.h\"",
+        "TEXT ·Cas64(SB),NOSPLIT,$0-25",
+        "    MOVQ ptr+0(FP), BX",
+        "    MOVQ old+8(FP), AX",
+        "    MOVQ new+16(FP), CX",
+        "    LOCK",
+        "    CMPXCHGQ CX, 0(BX)",
+        "    SETEQ ret+24(FP)",
+        "    RET",
+        "TEXT ·Xadd64(SB),NOSPLIT,$0-24",
+        "    MOVQ ptr+0(FP), BX",
+        "    MOVQ delta+8(FP), AX",
+        "    MOVQ AX, CX",
+        "    LOCK",
+        "    XADDQ AX, 0(BX)",
+        "    ADDQ CX, AX",
+        "    MOVQ AX, ret+16(FP)",
+        "    RET",
+        "TEXT ·OnesCount64(SB),NOSPLIT,$0-16",
+        "    MOVQ x+0(FP), AX",
+        "    POPCNTQ AX, AX",
+        "    MOVQ AX, ret+8(FP)",
+        "    RET",
+        "TEXT ·RotateLeft64(SB),NOSPLIT,$0-24",
+        "    MOVQ x+0(FP), AX",
+        "    MOVQ k+8(FP), CX",
+        "    ROLQ CX, AX",
+        "    MOVQ AX, ret+16(FP)",
+        "    RET",
+    ])
+
+    match translate_amd64("amd64_ops", amd64_s) {
+        Ok(res) => {
+            assert len(res.funcs) == 4
+            assert res.kir.contains("atomic_cas.acq_rel.i64")
+            assert res.kir.contains("atomic_add.acq_rel.i64")
+            assert res.kir.contains("intrin.popcnt.i64")
+            assert res.kir.contains("intrin.rotl.i64")
+        }
+        Err(_) => { assert false }
+    }
+}
+
+@test
+fn test_arm64_and_amd64_fp_and_data_table_lowering() {
+    let fp_s = join_lines([
+        "#include \"textflag.h\"",
+        "DATA ·scale<>+0(SB)/8, $4611686018427387904",
+        "GLOBL ·scale<>(SB), RODATA|NOPTR, $8",
+        "TEXT ·SqrtAdd(SB),NOSPLIT,$0-24",
+        "    FMOVD x+0(FP), F0",
+        "    FMOVD y+8(FP), F1",
+        "    FSQRTD F0, F0",
+        "    FADDD F1, F0, F0",
+        "    FMOVD F0, ret+16(FP)",
+        "    RET",
+    ])
+
+    match translate_arm64("fp_test", fp_s) {
+        Ok(res) => {
+            assert len(res.data_blobs) == 1
+            assert res.kir.contains("data @scale_local = ")
+            assert res.kir.contains("intrin.fsqrt.f64")
+            assert res.kir.contains("fadd.f64")
+        }
+        Err(_) => { assert false }
+    }
+}
+
+@test
+fn test_fail_closed_unsupported_op_for_crypto_and_avx() {
+    let sha_s = join_lines([
+        "#include \"textflag.h\"",
+        "TEXT ·blockSHA2(SB),NOSPLIT,$0",
+        "    SHA256H V9.S4, V3, V2",
+        "    RET",
+    ])
+
+    match translate_arm64("sha256", sha_s) {
+        Ok(_) => { assert false }
+        Err(e) => {
+            assert e.is_unsupported_op()
+            assert e.mnemonic == "SHA256H"
+            assert e.line == 3
+            assert e.format().contains("UnsupportedOp")
+        }
+    }
+
+    let avx_s = join_lines([
+        "#include \"textflag.h\"",
+        "TEXT ·avxKernel(SB),NOSPLIT,$0",
+        "    VPBROADCASTB X0, Y1",
+        "    RET",
+    ])
+
+    match translate_amd64("avx", avx_s) {
+        Ok(_) => { assert false }
+        Err(e) => {
+            assert e.is_unsupported_op()
+            assert e.mnemonic == "VPBROADCASTB"
+            assert e.line == 3
+        }
+    }
+}

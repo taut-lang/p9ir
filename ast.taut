@@ -1,0 +1,465 @@
+// p9kir/ast.taut — Plan 9 Assembly AST, Error Types & Verified Encoding Invariants
+//
+// Pure-Taut flat-arena (zero cyclic RC, Perceus `live=0`) representation for Go Plan 9
+// `.s` assembly targeting ARM64 and AMD64, with `@verify.checkfree` bounds & bit-packing
+// invariants checked statically by `taut check p9kir --strict-overflow`.
+
+import std.ffi
+import std.text
+import std.verify
+
+// =========================================================================
+// 1. Target Architecture, Go ABI & Plan 9 Flag Constants
+// =========================================================================
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum Arch {
+    Arm64 = 0
+    Amd64 = 1
+}
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum GoAbi {
+    Default = 0
+    Abi0 = 1
+    AbiInternal = 2
+}
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum KirTy {
+    Void = 0
+    I1 = 1
+    I8 = 2
+    I16 = 3
+    I32 = 4
+    I64 = 5
+    F32 = 6
+    F64 = 7
+    Ptr = 8
+    V128 = 9
+}
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum ShiftKind {
+    None = 0
+    Lsl = 1   // <<
+    Lsr = 2   // >>
+    Asr = 3   // ->
+    Ror = 4   // @>
+    Uxtb = 5  // .UXTB
+    Uxth = 6  // .UXTH
+    Uxtw = 7  // .UXTW
+    Uxtx = 8  // .UXTX
+    Sxtb = 9  // .SXTB
+    Sxth = 10 // .SXTH
+    Sxtw = 11 // .SXTW
+    Sxtx = 12 // .SXTX
+}
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum OperandKind {
+    Reg = 0        // R0, AX, F0, V0, ZR, RSP
+    VecReg = 1     // V0.B16, V5.S4, V6.D[0]
+    RegShift = 2   // R1<<3, R6>>1, R1->2, R1@>2, R2.UXTB
+    Imm = 3        // $16, $-1, $0x40100401
+    FloatImm = 4   // $(0.0), $(1.5)
+    SymAddr = 5    // $·_K+0(SB), $timebase<>+4(SB)
+    SymRef = 6     // libc_write(SB), ·IndexByte<ABIInternal>(SB), timebase<>+4(SB)
+    FpSlot = 7     // x+0(FP), ret+8(FP)
+    SpSlot = 8     // tmp+8(SP)
+    Mem = 9        // (R0), 8(R0), (R0)(R6), -16(SI)(BX*1), 0(BX)
+    PcRel = 10     // 2(PC), 0(PC)
+    LabelRef = 11  // loop, fail, EQ (condition/label disambiguated by mnemonic)
+    RegPair = 12   // (R4, R8) for ARM64 LDP/STP
+    VecList = 13   // [V1.B16, V2.B16] for ARM64 VLD1/VST1
+}
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum DataValKind {
+    IntVal = 0
+    FloatVal = 1
+    StrVal = 2
+    SymRef = 3
+}
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum AsmItemKind {
+    Label = 0
+    Inst = 1
+}
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum P9ErrKind {
+    PreprocError = 0
+    LexError = 1
+    ParseError = 2
+    AbiError = 3
+    UnsupportedOp = 4
+    LowerError = 5
+}
+
+// Standard Go `textflag.h` bitmask constants
+pub const TF_NOPROF        Int = 1
+pub const TF_DUPOK         Int = 2
+pub const TF_NOSPLIT       Int = 4
+pub const TF_RODATA        Int = 8
+pub const TF_NOPTR         Int = 16
+pub const TF_WRAPPER       Int = 32
+pub const TF_NEEDCTXT      Int = 64
+pub const TF_LOCAL         Int = 128
+pub const TF_REFLECTMETHOD Int = 256
+pub const TF_NOFRAME       Int = 512
+pub const TF_TOPFRAME      Int = 2048
+pub const TF_ABIWRAPPER    Int = 4096
+
+// Verified architectural limits
+pub const MAX_ARM64_GPRS   Int = 31 // R0..R30 (31 = ZR/SP)
+pub const MAX_AMD64_GPRS   Int = 16 // AX..R15
+pub const MAX_FP_OFFSET    Int = 65536
+pub const MAX_DATA_SIZE    Int = 1048576
+
+// =========================================================================
+// 2. Formally Verified Bit-Packing & Bounds Helpers (`@verify.checkfree`)
+// =========================================================================
+
+pub type RegIdxArm64 = Int where 0 <= self && self <= 31
+pub type RegIdxAmd64 = Int where 0 <= self && self <= 15
+pub type ShiftAmt64  = Int where 0 <= self && self <= 63
+pub type DataWidth   = Int where self == 1 || self == 2 || self == 4 || self == 8
+
+@verify.checkfree
+pub pure fn pack_reg_descriptor(
+    arch_id Int where 0 <= self && self <= 1,
+    reg_class Int where 0 <= self && self <= 3,
+    reg_num Int where 0 <= self && self <= 31,
+    byte_width Int where 0 <= self && self <= 16
+) UInt32
+    ensures ((result as Int) & 1) == arch_id
+    ensures (((result as Int) >> 1) & 3) == reg_class
+    ensures (((result as Int) >> 3) & 31) == reg_num
+    ensures (((result as Int) >> 8) & 31) == byte_width
+{
+    pack_bits[UInt32](
+        31..13: 0,
+        12..8: byte_width,
+        7..3: reg_num,
+        2..1: reg_class,
+        0: arch_id,
+    )
+}
+
+@verify.checkfree
+pub pure fn clamp_shift64(amt Int) ShiftAmt64
+    ensures 0 <= result && result <= 63
+{
+    amt & 63
+}
+
+@verify.checkfree
+pub pure fn clamp_shift32(amt Int) Int
+    ensures 0 <= result && result <= 31
+{
+    amt & 31
+}
+
+@verify.checkfree
+pub pure fn is_valid_data_width(w Int) Bool
+    ensures result == (w == 1 || w == 2 || w == 4 || w == 8)
+{
+    w == 1 || w == 2 || w == 4 || w == 8
+}
+
+@verify.checkfree
+pub pure fn kir_ty_name(ty KirTy) Text {
+    match ty {
+        KirTy.Void => "void"
+        KirTy.I1 => "i1"
+        KirTy.I8 => "i8"
+        KirTy.I16 => "i16"
+        KirTy.I32 => "i32"
+        KirTy.I64 => "i64"
+        KirTy.F32 => "f32"
+        KirTy.F64 => "f64"
+        KirTy.Ptr => "ptr<as0>"
+        KirTy.V128 => "v128"
+    }
+}
+
+@verify.checkfree
+pub pure fn kir_ty_bytes(ty KirTy) Int
+    ensures result >= 0 && result <= 16
+{
+    match ty {
+        KirTy.Void => 0
+        KirTy.I1 => 1
+        KirTy.I8 => 1
+        KirTy.I16 => 2
+        KirTy.I32 => 4
+        KirTy.I64 => 8
+        KirTy.F32 => 4
+        KirTy.F64 => 8
+        KirTy.Ptr => 8
+        KirTy.V128 => 16
+    }
+}
+
+@verify.checkfree
+pub pure fn kir_ty_for_width(w Int) KirTy {
+    match w {
+        0 => KirTy.Void
+        1 => KirTy.I8
+        2 => KirTy.I16
+        4 => KirTy.I32
+        8 => KirTy.I64
+        16 => KirTy.V128
+        _ => KirTy.I64
+    }
+}
+
+// =========================================================================
+// 3. Structured Fail-Closed Diagnostics (`P9Error`)
+// =========================================================================
+
+pub record P9Error {
+    kind     P9ErrKind
+    file     Text
+    line     Int
+    mnemonic Text
+    message  Text
+}
+
+impl P9Error {
+    pub pure fn preproc(file Text, line Int, msg Text) P9Error {
+        P9Error { kind = P9ErrKind.PreprocError, file, line, mnemonic = "", message = msg }
+    }
+
+    pub pure fn lex(file Text, line Int, msg Text) P9Error {
+        P9Error { kind = P9ErrKind.LexError, file, line, mnemonic = "", message = msg }
+    }
+
+    pub pure fn parse(file Text, line Int, msg Text) P9Error {
+        P9Error { kind = P9ErrKind.ParseError, file, line, mnemonic = "", message = msg }
+    }
+
+    pub pure fn abi(file Text, line Int, msg Text) P9Error {
+        P9Error { kind = P9ErrKind.AbiError, file, line, mnemonic = "", message = msg }
+    }
+
+    pub pure fn unsupported_op(file Text, line Int, mnemonic Text, detail Text) P9Error {
+        P9Error {
+            kind = P9ErrKind.UnsupportedOp,
+            file,
+            line,
+            mnemonic,
+            message = detail,
+        }
+    }
+
+    pub pure fn lower(file Text, line Int, mnemonic Text, msg Text) P9Error {
+        P9Error { kind = P9ErrKind.LowerError, file, line, mnemonic, message = msg }
+    }
+
+    pub pure fn is_unsupported_op(self) Bool {
+        self.kind == P9ErrKind.UnsupportedOp
+    }
+
+    pub pure fn format(self) Text {
+        let kname = self.kind.name()
+        if self.mnemonic.len() > 0 {
+            f"[{kname}] {self.file}:{self.line} ({self.mnemonic}): {self.message}"
+        } else {
+            f"[{kname}] {self.file}:{self.line}: {self.message}"
+        }
+    }
+}
+
+// =========================================================================
+// 4. Flat Acyclic Plan 9 AST Records
+// =========================================================================
+
+pub record Operand {
+    kind       OperandKind
+    reg        Text       // primary register, base reg, symbol name, label, or float raw
+    reg2       Text       // second reg (RegPair), index reg (Mem), or shift reg
+    arrange    Text       // VecReg arrangement: "B16", "S4", "D2", "D", "B8", etc.
+    lane       Int        // VecReg lane index >= 0, or -1 if whole vector
+    shift_kind ShiftKind  // RegShift shift/extend kind
+    imm        Int        // Imm value, Mem/Sym/Fp/Sp/PcRel offset, or RegShift imm amount
+    scale      Int        // Mem index scale (1, 2, 4, 8), default 1
+    is_local   Bool       // `<>` static/file-local symbol marker
+    abi        GoAbi      // `<ABI0>` / `<ABIInternal>` tag on SymRef/SymAddr
+    vec_regs   List[Text] // VecList register names e.g. ["V1", "V2"]
+    vec_arrs   List[Text] // VecList arrangements e.g. ["B16", "B16"]
+}
+
+impl Operand {
+    pub pure fn empty(kind OperandKind) Operand {
+        Operand {
+            kind,
+            reg = "",
+            reg2 = "",
+            arrange = "",
+            lane = -1,
+            shift_kind = ShiftKind.None,
+            imm = 0,
+            scale = 1,
+            is_local = false,
+            abi = GoAbi.Default,
+            vec_regs = [],
+            vec_arrs = [],
+        }
+    }
+
+    pub pure fn make_reg(name Text) Operand {
+        var o = Operand.empty(OperandKind.Reg)
+        o.reg = name
+        o
+    }
+
+    pub pure fn make_imm(v Int) Operand {
+        var o = Operand.empty(OperandKind.Imm)
+        o.imm = v
+        o
+    }
+
+    pub pure fn make_label(name Text) Operand {
+        var o = Operand.empty(OperandKind.LabelRef)
+        o.reg = name
+        o
+    }
+
+    pub pure fn make_mem(base Text, offset Int, index Text, scale Int) Operand {
+        var o = Operand.empty(OperandKind.Mem)
+        o.reg = base
+        o.imm = offset
+        o.reg2 = index
+        o.scale = if scale > 0 { scale } else { 1 }
+        o
+    }
+
+    pub pure fn make_fp(name Text, offset Int) Operand {
+        var o = Operand.empty(OperandKind.FpSlot)
+        o.reg = name
+        o.imm = offset
+        o
+    }
+
+    pub pure fn make_sp(name Text, offset Int) Operand {
+        var o = Operand.empty(OperandKind.SpSlot)
+        o.reg = name
+        o.imm = offset
+        o
+    }
+
+    pub pure fn make_sym_ref(sym Text, is_local Bool, offset Int, abi GoAbi) Operand {
+        var o = Operand.empty(OperandKind.SymRef)
+        o.reg = sym
+        o.is_local = is_local
+        o.imm = offset
+        o.abi = abi
+        o
+    }
+
+    pub pure fn make_sym_addr(sym Text, is_local Bool, offset Int, abi GoAbi) Operand {
+        var o = Operand.empty(OperandKind.SymAddr)
+        o.reg = sym
+        o.is_local = is_local
+        o.imm = offset
+        o.abi = abi
+        o
+    }
+}
+
+pub record AsmInst {
+    mnemonic Text
+    operands List[Operand]
+    has_lock Bool // AMD64 `LOCK` prefix attached (inline or preceding line)
+    line     Int
+}
+
+pub record AsmItem {
+    kind  AsmItemKind
+    label Text
+    inst  AsmInst
+    line  Int
+}
+
+impl AsmItem {
+    pub pure fn make_label(name Text, line Int) AsmItem {
+        AsmItem {
+            kind = AsmItemKind.Label,
+            label = name,
+            inst = AsmInst { mnemonic = "", operands = [], has_lock = false, line },
+            line,
+        }
+    }
+
+    pub pure fn make_inst(inst AsmInst) AsmItem {
+        AsmItem {
+            kind = AsmItemKind.Inst,
+            label = "",
+            inst,
+            line = inst.line,
+        }
+    }
+}
+
+pub record TextDecl {
+    raw_sym    Text
+    is_local   Bool
+    abi        GoAbi
+    flags      Int
+    frame_size Int
+    arg_size   Int // -1 when omitted (e.g. `$0`)
+    items      List[AsmItem]
+    line       Int
+}
+
+pub record DataDecl {
+    raw_sym   Text
+    is_local  Bool
+    offset    Int
+    width     Int
+    val_kind  DataValKind
+    int_val   Int
+    str_val   Text
+    sym_val   Text
+    sym_off   Int
+    line      Int
+}
+
+pub record GloblDecl {
+    raw_sym  Text
+    is_local Bool
+    flags    Int
+    size     Int
+    line     Int
+}
+
+pub record AsmFile {
+    file_name  Text
+    build_tags List[Text]
+    texts      List[TextDecl]
+    datas      List[DataDecl]
+    globls     List[GloblDecl]
+}
+
+impl AsmFile {
+    pub pure fn empty(file_name Text) AsmFile {
+        AsmFile {
+            file_name,
+            build_tags = [],
+            texts = [],
+            datas = [],
+            globls = [],
+        }
+    }
+}

@@ -1,0 +1,174 @@
+// cmd/p9ir/main.taut — Standalone `p9ir` CLI (Plan 9 `.s` -> Kova KIR v0.1 Direct Translator)
+//
+// Usage:
+//   p9ir translate <input.s> [--arch arm64|amd64] [-o <out.kir>] [--pkg <prefix>]
+//                            [-D NAME[=VAL]] [--tv] [--no-darwin-libc]
+//   p9ir check     <input.s> [--arch arm64|amd64] [-D NAME[=VAL]] [--tv]
+//   p9ir --version | version | --help | help
+
+import std.os.fs
+import std.os.io
+import std.text
+import p9ir
+
+fn print_usage() {
+    io.println(f"p9ir {p9ir.P9IR_VERSION} — Pure-Taut Go Plan 9 (.s) Assembly -> Kova KIR v0.1 Translator")
+    io.println("Zero external assembler · Fail-closed UnsupportedOp · Kova Alive2 Z3 Equivalence Ready")
+    io.println("")
+    io.println("USAGE:")
+    io.println("  p9ir translate <input.s> [--arch arm64|amd64] [-o <out.kir>] [--pkg <prefix>]")
+    io.println("                           [-D NAME[=VAL]] [--tv] [--no-darwin-libc]")
+    io.println("  p9ir check     <input.s> [--arch arm64|amd64] [-D NAME[=VAL]] [--tv]")
+    io.println("  p9ir --version | version")
+}
+
+fn infer_arch_from_path(path Text) p9ir.Arch {
+    if path.contains("amd64") || path.contains("x86_64") {
+        p9ir.Arch.Amd64
+    } else {
+        p9ir.Arch.Arm64
+    }
+}
+
+fn parse_define_flag(raw Text) (Text, Text) {
+    let n = raw.len()
+    var i = 0
+    while i < n {
+        if (raw.byte_at(i) as Int) == 61 {
+            return (raw[0..i], raw[i + 1..n])
+        }
+        i += 1
+    }
+    (raw, "1")
+}
+
+fn run_translate_or_check(is_check Bool, argv List[Text]) Int {
+    if len(argv) < 3 {
+        io.eprintln("ERR: missing input `.s` file path")
+        print_usage()
+        return 1
+    }
+    let in_path = argv[2]
+    var arch = infer_arch_from_path(in_path)
+    var out_path = ""
+    var pkg_prefix = ""
+    var tv_mode = false
+    var darwin_libc = true
+    var defines List[(Text, Text)] = []
+
+    var i = 3
+    while i < len(argv) {
+        let a = argv[i]
+        if a == "--arch" && i + 1 < len(argv) {
+            let v = argv[i + 1]
+            if v == "arm64" || v == "aarch64" {
+                arch = p9ir.Arch.Arm64
+            } else if v == "amd64" || v == "x86_64" {
+                arch = p9ir.Arch.Amd64
+            } else {
+                io.eprintln(f"ERR: unsupported architecture `{v}` (use arm64 or amd64)")
+                return 1
+            }
+            i += 2
+        } else if (a == "-o" || a == "--out") && i + 1 < len(argv) {
+            out_path = argv[i + 1]
+            i += 2
+        } else if a == "--pkg" && i + 1 < len(argv) {
+            pkg_prefix = argv[i + 1]
+            i += 2
+        } else if a == "--tv" || a == "--expand-tv" {
+            tv_mode = true
+            i += 1
+        } else if a == "--no-darwin-libc" {
+            darwin_libc = false
+            i += 1
+        } else if a == "-D" && i + 1 < len(argv) {
+            defines.push(parse_define_flag(argv[i + 1]))
+            i += 2
+        } else if a.starts_with("-D") && a.len() > 2 {
+            defines.push(parse_define_flag(a[2..a.len()]))
+            i += 1
+        } else {
+            io.eprintln(f"ERR: unknown option `{a}`")
+            return 1
+        }
+    }
+
+    let src = match fs.read_bytes(in_path) {
+        Ok(b) => b.to_text()
+        Err(e) => {
+            io.eprintln(f"ERR: failed to read `{in_path}`: {e.message()}")
+            return 1
+        }
+    }
+
+    var cfg = p9ir.TranslateConfig.for_arch(arch, in_path)
+    cfg.pkg_prefix = pkg_prefix
+    cfg.expand_non_tv = tv_mode
+    cfg.darwin_libc = darwin_libc
+    var di = 0
+    while di < len(defines) {
+        let (k, v) = defines[di]
+        cfg.with_define(k, v)
+        di += 1
+    }
+
+    let tr = p9ir.Translator.new(cfg)
+    match tr.translate_source(in_path, src) {
+        Ok(res) => {
+            if is_check {
+                io.println(
+                    f"OK  {in_path} (arch={arch.name()}, fns={len(res.funcs)}, blobs={len(res.data_blobs)}, externs={len(res.externs)}, trampolines={res.darwin_trampolines}, kir_insts={res.inst_count})"
+                )
+                return 0
+            }
+            if out_path.len() > 0 {
+                match fs.write_bytes(out_path, res.kir.to_bytes()) {
+                    Ok(_) => {
+                        io.println(
+                            f"OK  {in_path} -> {out_path} (fns={len(res.funcs)}, blobs={len(res.data_blobs)}, kir_insts={res.inst_count})"
+                        )
+                        0
+                    }
+                    Err(e) => {
+                        io.eprintln(f"ERR: failed to write `{out_path}`: {e.message()}")
+                        1
+                    }
+                }
+            } else {
+                io.print(res.kir)
+                0
+            }
+        }
+        Err(err) => {
+            io.eprintln(err.format())
+            if err.is_unsupported_op() { 2 } else { 1 }
+        }
+    }
+}
+
+pub fn main() Int {
+    let argv = read_cli_argv()
+    if len(argv) < 2 {
+        print_usage()
+        return 0
+    }
+    let cmd = argv[1]
+    if cmd == "--version" || cmd == "version" || cmd == "-V" {
+        io.println(f"p9ir {p9ir.P9IR_VERSION}")
+        return 0
+    }
+    if cmd == "--help" || cmd == "help" || cmd == "-h" {
+        print_usage()
+        return 0
+    }
+    if cmd == "translate" {
+        return run_translate_or_check(false, argv)
+    }
+    if cmd == "check" {
+        return run_translate_or_check(true, argv)
+    }
+    io.eprintln(f"ERR: unknown command `{cmd}`")
+    print_usage()
+    1
+}

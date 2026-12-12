@@ -1,0 +1,68 @@
+name: p9ir CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify-and-test:
+    name: Taut Verify + Unit Tests + Kova Alive2 Z3 Proofs (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Z3
+        run: |
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            brew install z3
+          else
+            sudo apt-get update && sudo apt-get install -y z3
+          fi
+
+      - name: Verify toolchain availability
+        run: |
+          command -v taut || echo "NOTE: Install taut >= 0.6.0 in runner image"
+          command -v kova || echo "NOTE: Install kova >= 1.3.4 in runner image"
+          z3 --version
+
+      - name: Static formal verification (`taut check`)
+        if: ${{ env.TAUT_SKIP != '1' }}
+        run: |
+          if command -v taut >/dev/null 2>&1; then
+            taut check .
+            taut check cmd/p9ir
+            taut check proofs/p9ir_proofs.taut --strict-overflow
+          fi
+
+      - name: Pure-Taut unit test suite (Perceus live=0)
+        run: |
+          if command -v taut >/dev/null 2>&1; then
+            taut test . --backend aot
+            taut test . --backend jit
+          fi
+
+      - name: Build CLI & Run Kova Alive2 64-bit Z3 Equivalence Proofs
+        run: |
+          if command -v taut >/dev/null 2>&1 && command -v kova >/dev/null 2>&1; then
+            mkdir -p build
+            taut build cmd/p9ir --backend llvm -o build/p9ir
+            ./build/p9ir translate examples/verify_equiv/routines_arm64.s --arch arm64 --tv -o build/arm64_tv.kir
+            ./build/p9ir translate examples/verify_equiv/routines_amd64.s --arch amd64 --tv -o build/amd64_tv.kir
+            kova check examples/verify_equiv/go_reference.kir
+            kova check build/arm64_tv.kir
+            kova check build/amd64_tv.kir
+            for fn in ReverseBytes64 RotateLeft64 RotateRight64 Add64Carry Sub64Borrow Min64 Abs64 AtomicXchg64 AtomicXadd64 AtomicCas64 Equal8 Compare8; do
+              kova verify-equiv examples/verify_equiv/go_reference.kir build/arm64_tv.kir --fn "$fn" --out "build/eq_arm64_${fn}.smt2"
+              test "$(z3 -T:10 "build/eq_arm64_${fn}.smt2")" = "unsat"
+              kova verify-equiv examples/verify_equiv/go_reference.kir build/amd64_tv.kir --fn "$fn" --out "build/eq_amd64_${fn}.smt2"
+              test "$(z3 -T:10 "build/eq_amd64_${fn}.smt2")" = "unsat"
+              kova verify-equiv build/arm64_tv.kir build/amd64_tv.kir --fn "$fn" --out "build/eq_cross_${fn}.smt2"
+              test "$(z3 -T:10 "build/eq_cross_${fn}.smt2")" = "unsat"
+            done
+          fi

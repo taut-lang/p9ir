@@ -1,0 +1,177 @@
+// p9kir/darwin_libc.taut — Darwin `libc_*` Trampoline Lowerer -> Kova KIR `tailcall` / `call`
+//
+// Translates Go's macOS (`darwin/arm64` & `darwin/amd64`) Plan 9 syscall trampolines:
+//   1. `syscall/zsyscall_darwin_*.s` pattern:
+//        TEXT ·libc_write_trampoline(SB),NOSPLIT,$0-0
+//            JMP libc_write(SB)
+//      -> Direct Kova KIR `tailcall @write(...)` against dynamic `libSystem.B.dylib` (0 inline asm!)
+//   2. `runtime/sys_darwin_*.s` `BL libc_<sym>(SB)` / `CALL libc_<sym>(SB)` calls:
+//      -> Resolves `libc_<sym>` to exact C-ABI symbol (`libc_error` -> `@__error`, `libc_write` -> `@write`, etc.)
+
+import std.text
+
+pub record DarwinLibcSig {
+    plan9_sym   Text
+    c_sym       Text
+    param_tys   List[KirTy]
+    ret_tys     List[KirTy]
+    is_variadic Bool
+}
+
+/// Map a Go Darwin `libc_*` Plan 9 symbol name to its native `libSystem.B.dylib` C symbol & signature.
+pub pure fn resolve_darwin_libc_sym(raw_sym Text) Option[DarwinLibcSig] {
+    if !raw_sym.starts_with("libc_") {
+        return None
+    }
+    let bare = raw_sym[5..raw_sym.len()]
+    let c_sym = if bare == "error" { "__error" } else { bare }
+
+    match bare {
+        // 0-arg C functions
+        "error" => Some(DarwinLibcSig { plan9_sym = raw_sym, c_sym, param_tys = [], ret_tys = [KirTy.Ptr], is_variadic = false })
+        "getpid" | "getppid" | "getuid" | "geteuid" | "getgid" | "getegid" | "getpgrp" | "getdtablesize" | "mach_absolute_time" => {
+            Some(DarwinLibcSig { plan9_sym = raw_sym, c_sym, param_tys = [], ret_tys = [KirTy.I64], is_variadic = false })
+        }
+
+        // 1-arg C functions
+        "close" | "exit" | "pipe" | "chdir" | "chroot" | "closedir" | "dup" | "fchdir" | "fsync"
+            | "rmdir" | "unlink" | "umask" | "fdopendir" | "mach_timebase_info" => {
+            Some(DarwinLibcSig { plan9_sym = raw_sym, c_sym, param_tys = [KirTy.I64], ret_tys = [KirTy.I64], is_variadic = false })
+        }
+
+        // 2-arg C functions
+        "munmap" | "mlock" | "kill" | "access" | "chmod" | "fchmod" | "dup2" | "flock" | "ftruncate"
+            | "truncate" | "mkdir" | "rename" | "shutdown" | "listen" | "stat" | "lstat" | "fstat"
+            | "clock_gettime" | "getrlimit" | "setrlimit" | "getrusage" | "getgroups" | "setgroups"
+            | "getpgid" | "getpriority" | "adjtime" | "chflags" | "fchflags" | "fpathconf" | "utimes" | "futimes" => {
+            Some(DarwinLibcSig { plan9_sym = raw_sym, c_sym, param_tys = [KirTy.I64, KirTy.I64], ret_tys = [KirTy.I64], is_variadic = false })
+        }
+
+        // 3-arg C functions (including variadic `open`/`fcntl`/`ioctl`!)
+        "open" | "fcntl" | "ioctl" => {
+            Some(DarwinLibcSig { plan9_sym = raw_sym, c_sym, param_tys = [KirTy.I64, KirTy.I64, KirTy.I64], ret_tys = [KirTy.I64], is_variadic = false })
+        }
+        "write" | "read" | "madvise" | "setitimer" | "socket" | "bind" | "connect" | "accept"
+            | "getpeername" | "getsockname" | "chown" | "fchown" | "recvmsg" | "sendmsg"
+            | "getfsstat" | "exchangedata" => {
+            Some(DarwinLibcSig { plan9_sym = raw_sym, c_sym, param_tys = [KirTy.I64, KirTy.I64, KirTy.I64], ret_tys = [KirTy.I64], is_variadic = false })
+        }
+
+        // 4-arg C functions
+        "wait4" | "socketpair" | "utimensat" | "pread" | "pwrite" => {
+            Some(DarwinLibcSig {
+                plan9_sym = raw_sym,
+                c_sym,
+                param_tys = [KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64],
+                ret_tys = [KirTy.I64],
+                is_variadic = false,
+            })
+        }
+
+        // 5-arg C functions
+        "getsockopt" | "setsockopt" => {
+            Some(DarwinLibcSig {
+                plan9_sym = raw_sym,
+                c_sym,
+                param_tys = [KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64],
+                ret_tys = [KirTy.I64],
+                is_variadic = false,
+            })
+        }
+
+        // 6-arg C functions (`mmap`, `sysctl`, `kevent`, `sendto`, `recvfrom`, `sendfile`)
+        "mmap" | "sysctl" | "kevent" | "sendto" | "recvfrom" | "sendfile" => {
+            Some(DarwinLibcSig {
+                plan9_sym = raw_sym,
+                c_sym,
+                param_tys = [KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64],
+                ret_tys = [KirTy.I64],
+                is_variadic = false,
+            })
+        }
+
+        // Generic fallback for any other `libc_<name>` stub (6-arg register-passthrough C ABI!)
+        _ => {
+            Some(DarwinLibcSig {
+                plan9_sym = raw_sym,
+                c_sym,
+                param_tys = [KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64],
+                ret_tys = [KirTy.I64],
+                is_variadic = false,
+            })
+        }
+    }
+}
+
+/// Detect Go's single-jump Darwin syscall trampoline:
+///   `TEXT ·libc_<sym>_trampoline(SB), NOSPLIT, $0-0`
+///   `    JMP libc_<sym>(SB)`  (or `B libc_<sym>(SB)`)
+pub pure fn detect_darwin_tailcall_trampoline(td TextDecl) Option[DarwinLibcSig] {
+    var inst_seen = 0
+    var target_sym = ""
+    var i = 0
+    while i < len(td.items) {
+        let it = td.items[i]
+        if it.kind == AsmItemKind.Inst {
+            let mn = it.inst.mnemonic
+            if mn == "PCALIGN" || mn == "NOP" || mn == "NOOP" || mn == "FUNCDATA" || mn == "PCDATA" {
+                i += 1
+                continue
+            }
+            inst_seen += 1
+            if inst_seen > 1 {
+                return None
+            }
+            if (mn == "JMP" || mn == "B") && len(it.inst.operands) == 1 {
+                let op = it.inst.operands[0]
+                if op.kind == OperandKind.SymRef && op.reg.starts_with("libc_") {
+                    target_sym = op.reg
+                } else {
+                    return None
+                }
+            } else {
+                return None
+            }
+        }
+        i += 1
+    }
+    if inst_seen == 1 && target_sym.len() > 0 {
+        return resolve_darwin_libc_sym(target_sym)
+    }
+    None
+}
+
+/// Lower a detected Darwin `JMP libc_<sym>(SB)` trampoline directly to Kova KIR `tailcall @<c_sym>(...)`!
+pub fn emit_darwin_tailcall_trampoline(
+    inout mb KirModuleBuilder,
+    td TextDecl,
+    tramp_kir_name Text,
+    sig DarwinLibcSig
+) {
+    // Declare external C libc symbol
+    mb.add_extern(KirExternDecl {
+        name = sig.c_sym,
+        param_tys = sig.param_tys,
+        ret_tys = sig.ret_tys,
+        cc = "c",
+        is_variadic = sig.is_variadic,
+    })
+
+    var fb = KirFuncBuilder.new(
+        tramp_kir_name,
+        td.is_local || ((td.flags & TF_LOCAL) != 0),
+        sig.param_tys,
+        sig.ret_tys,
+        "c",
+        false,
+    )
+    var args List[Int] = []
+    var pi = 0
+    while pi < len(sig.param_tys) {
+        args.push(fb.param_val(pi))
+        pi += 1
+    }
+    fb.emit_tailcall(sig.c_sym, args)
+    mb.add_func(tramp_kir_name, fb.finish(), fb.inst_count)
+    mb.trampolines += 1
+}

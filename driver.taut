@@ -1,0 +1,292 @@
+// driver.taut — Public High-Level API for `p9ir` (Plan 9 `.s` -> Kova KIR v0.1 Translator)
+//
+// Coordinates: Preprocess -> Lex -> Parse -> ABI/DATA Analysis -> Darwin `libc_*` Trampolines
+// -> ARM64 / AMD64 Direct SSA KIR Lowering (fail-closed `Err(UnsupportedOp)` for fallback).
+
+import std.collections
+import std.text
+
+pub const P9IR_VERSION Text = "0.1.0"
+
+pub record TranslateConfig {
+    arch           Arch
+    module_name    Text
+    pkg_prefix     Text
+    preproc        PreprocConfig
+    sigs           collections.Map[Text, FuncSig]
+    expand_non_tv  Bool // true => expand CLZ/CTZ/POPCNT/BITREV/UMULH to pure BV for `kova verify-equiv`
+    darwin_libc    Bool // true => lower `JMP/BL libc_*` directly to Kova `tailcall`/`call` against libSystem
+}
+
+pub record TranslateResult {
+    kir                Text
+    funcs              List[Text]
+    data_blobs         List[Text]
+    externs            List[Text]
+    inst_count         Int
+    darwin_trampolines Int
+    build_exprs        List[Text]
+    build_match        Bool
+}
+
+impl TranslateConfig {
+    pub pure fn arm64(module_name Text) TranslateConfig {
+        TranslateConfig {
+            arch = Arch.Arm64,
+            module_name,
+            pkg_prefix = "",
+            preproc = PreprocConfig.for_target("darwin", "arm64"),
+            sigs = collections.Map[Text, FuncSig].new(),
+            expand_non_tv = false,
+            darwin_libc = true,
+        }
+    }
+
+    pub pure fn amd64(module_name Text) TranslateConfig {
+        TranslateConfig {
+            arch = Arch.Amd64,
+            module_name,
+            pkg_prefix = "",
+            preproc = PreprocConfig.for_target("darwin", "amd64"),
+            sigs = collections.Map[Text, FuncSig].new(),
+            expand_non_tv = false,
+            darwin_libc = true,
+        }
+    }
+
+    pub pure fn for_arch(arch Arch, module_name Text) TranslateConfig {
+        if arch == Arch.Arm64 {
+            TranslateConfig.arm64(module_name)
+        } else {
+            TranslateConfig.amd64(module_name)
+        }
+    }
+
+    pub pure fn with_sig(inout self, sig FuncSig) {
+        self.sigs.set(sig.name, sig)
+    }
+
+    pub pure fn with_define(inout self, name Text, val Text) {
+        self.preproc.define(name, val)
+    }
+
+    pub pure fn with_header(inout self, name Text, content Text) {
+        self.preproc.add_header(name, content)
+    }
+
+    pub pure fn with_tv_expansion(inout self, enabled Bool) {
+        self.expand_non_tv = enabled
+    }
+}
+
+pub record Translator {
+    cfg TranslateConfig
+}
+
+impl Translator {
+    pub pure fn new(cfg TranslateConfig) Translator {
+        Translator { cfg }
+    }
+
+    /// Translate raw Go Plan 9 `.s` source text directly to verified Kova KIR v0.1.
+    pub fn translate_source(self, file_name Text, src Text) Result[TranslateResult, P9Error] {
+        let pp = preprocess(file_name, src, self.cfg.preproc)?
+        var asm = parse_plan9(file_name, pp.source)?
+        asm.build_tags = pp.build_exprs
+        let res = self.translate_ast(asm)?
+        Ok(TranslateResult {
+            kir = res.kir,
+            funcs = res.funcs,
+            data_blobs = res.data_blobs,
+            externs = res.externs,
+            inst_count = res.inst_count,
+            darwin_trampolines = res.darwin_trampolines,
+            build_exprs = pp.build_exprs,
+            build_match = pp.build_match,
+        })
+    }
+
+    /// Translate a parsed `AsmFile` AST directly to verified Kova KIR v0.1.
+    pub fn translate_ast(self, asm AsmFile) Result[TranslateResult, P9Error] {
+        var mb = KirModuleBuilder.new(self.cfg.module_name)
+
+        // 1. Assemble DATA / GLOBL tables into Kova KIR data/bss blobs
+        let blobs = assemble_data_blobs(asm, self.cfg.pkg_prefix)?
+        var blob_names List[Text] = []
+        var bi = 0
+        while bi < len(blobs) {
+            blob_names.push(blobs[bi].name)
+            mb.add_data_blob(blobs[bi])
+            bi += 1
+        }
+
+        // 2. Build module-wide signature table (explicit `cfg.sigs` + auto-inferred signatures)
+        var known_sigs = collections.Map[Text, FuncSig].new()
+        let sig_keys = self.cfg.sigs.keys()
+        var ski = 0
+        while ski < len(sig_keys) {
+            let k = sig_keys[ski]
+            match self.cfg.sigs.get(k) {
+                Some(s) => known_sigs.set(k, s)
+                None => {}
+            }
+            ski += 1
+        }
+
+        var resolved_sigs List[FuncSig] = []
+        var ti = 0
+        while ti < len(asm.texts) {
+            let td = asm.texts[ti]
+            let sname = sanitize_kir_sym(td.raw_sym, td.is_local, self.cfg.pkg_prefix)
+            let sig = match known_sigs.get(sname) {
+                Some(explicit_sig) => explicit_sig
+                None => {
+                    // Also check unsanitized/stripped bare name in `cfg.sigs`
+                    let bare = sanitize_kir_sym(td.raw_sym, false, "")
+                    match known_sigs.get(bare) {
+                        Some(bare_sig) => FuncSig {
+                            name = sname,
+                            abi = bare_sig.abi,
+                            params = bare_sig.params,
+                            rets = bare_sig.rets,
+                            cc = bare_sig.cc,
+                        }
+                        None => infer_func_sig(td, self.cfg.arch, sname)
+                    }
+                }
+            }
+            known_sigs.set(sname, sig)
+            resolved_sigs.push(sig)
+            ti += 1
+        }
+
+        // 2b. Propagate signatures for pure tail-jump alias wrappers (`TEXT ·Alias(SB); B ·Target(SB)`)
+        //     such as `runtime·cmpstring -> cmpbody<>` and `Casint64 -> Cas64` when no explicit sig was set!
+        ti = 0
+        while ti < len(asm.texts) {
+            let td = asm.texts[ti]
+            let sname = resolved_sigs[ti].name
+            if !self.cfg.sigs.contains_key(sname) && len(resolved_sigs[ti].params) == 0 {
+                match single_tailjump_target(td) {
+                    Some((tgt_raw, tgt_local)) => {
+                        let tgt_sym = sanitize_kir_sym(tgt_raw, tgt_local, self.cfg.pkg_prefix)
+                        match known_sigs.get(tgt_sym) {
+                            Some(tsig) => {
+                                let inherited = FuncSig {
+                                    name = sname,
+                                    abi = tsig.abi,
+                                    params = tsig.params,
+                                    rets = tsig.rets,
+                                    cc = tsig.cc,
+                                }
+                                resolved_sigs[ti] = inherited
+                                known_sigs.set(sname, inherited)
+                            }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+            }
+            ti += 1
+        }
+
+        let lctx = LowerContext {
+            file_name = asm.file_name,
+            pkg_prefix = self.cfg.pkg_prefix,
+            expand_non_tv = self.cfg.expand_non_tv,
+            darwin_libc = self.cfg.darwin_libc,
+            known_sigs,
+        }
+
+        // 3. Lower every `TEXT` declaration
+        ti = 0
+        while ti < len(asm.texts) {
+            let td = asm.texts[ti]
+            let sig = resolved_sigs[ti]
+
+            // Fast-path Darwin `JMP libc_<sym>(SB)` direct tailcall trampoline!
+            if self.cfg.darwin_libc {
+                match detect_darwin_tailcall_trampoline(td) {
+                    Some(dsig) => {
+                        emit_darwin_tailcall_trampoline(mb, td, sig.name, dsig)
+                        ti += 1
+                        continue
+                    }
+                    None => {}
+                }
+            }
+
+            if self.cfg.arch == Arch.Arm64 {
+                discard lower_arm64_func(lctx, td, sig, mb)?
+            } else {
+                discard lower_amd64_func(lctx, td, sig, mb)?
+            }
+            ti += 1
+        }
+
+        var ext_names List[Text] = []
+        var ei = 0
+        while ei < len(mb.externs) {
+            if !mb.defined_seen.contains(mb.externs[ei].name) {
+                ext_names.push(mb.externs[ei].name)
+            }
+            ei += 1
+        }
+
+        Ok(TranslateResult {
+            kir = mb.finish(),
+            funcs = mb.func_names,
+            data_blobs = blob_names,
+            externs = ext_names,
+            inst_count = mb.total_insts,
+            darwin_trampolines = mb.trampolines,
+            build_exprs = asm.build_tags,
+            build_match = true,
+        })
+    }
+}
+
+pure fn single_tailjump_target(td TextDecl) Option[(Text, Bool)] {
+    var count = 0
+    var sym = ""
+    var is_loc = false
+    var i = 0
+    while i < len(td.items) {
+        let it = td.items[i]
+        if it.kind == AsmItemKind.Inst {
+            let mn = it.inst.mnemonic
+            if mn == "PCALIGN" || mn == "NOP" || mn == "NOOP" || mn == "FUNCDATA" || mn == "PCDATA" {
+                i += 1
+                continue
+            }
+            count += 1
+            if count > 1 { return None }
+            if (mn == "B" || mn == "JMP") && len(it.inst.operands) == 1 {
+                let op = it.inst.operands[0]
+                if op.kind == OperandKind.SymRef {
+                    sym = op.reg
+                    is_loc = op.is_local
+                } else {
+                    return None
+                }
+            } else {
+                return None
+            }
+        }
+        i += 1
+    }
+    if count == 1 && sym.len() > 0 { Some((sym, is_loc)) } else { None }
+}
+
+/// Convenience helper: translate an ARM64 Plan 9 `.s` snippet directly to Kova KIR.
+pub fn translate_arm64(name Text, src Text) Result[TranslateResult, P9Error] {
+    let tr = Translator.new(TranslateConfig.arm64(name))
+    tr.translate_source(f"{name}.s", src)
+}
+
+/// Convenience helper: translate an AMD64 Plan 9 `.s` snippet directly to Kova KIR.
+pub fn translate_amd64(name Text, src Text) Result[TranslateResult, P9Error] {
+    let tr = Translator.new(TranslateConfig.amd64(name))
+    tr.translate_source(f"{name}.s", src)
+}

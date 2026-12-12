@@ -1,0 +1,817 @@
+// p9kir/abi.taut — Go ABI0 / ABIInternal Frame Analyzer, Verified Reg Maps & DATA/GLOBL Assembler
+//
+// Maps Go Plan 9 symbols, ABI0 `name+off(FP)` slots, ABIInternal register arguments,
+// and `DATA`/`GLOBL` constant tables into typed Kova KIR signatures & data blobs.
+
+import std.collections
+import std.text
+import std.verify
+
+// =========================================================================
+// 1. Canonical KIR Symbol Sanitization (`·`, `∕`, `<>` -> valid `@ident`)
+// =========================================================================
+
+pure fn is_kir_sym_char(b Int) Bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 46
+}
+
+/// Convert a Go Plan 9 symbol (`·IndexByte`, `runtime·write_trampoline`, `cmpbody<>`,
+/// `internal∕cpu·ARM64`) into a valid Kova KIR `@symbol` identifier (`[A-Za-z0-9_.]`).
+pub pure fn sanitize_kir_sym(raw Text, is_local Bool, pkg_prefix Text) Text {
+    let tb = text.TextBuilder.new()
+    let n = raw.len()
+    var i = 0
+
+    // Leading UTF-8 middle dot `·` (0xC2 0xB7)
+    if n >= 2 && (raw.byte_at(0) as Int) == 194 && (raw.byte_at(1) as Int) == 183 {
+        if pkg_prefix.len() > 0 {
+            tb.push(pkg_prefix)
+            tb.push(".")
+        }
+        i = 2
+    }
+
+    while i < n {
+        let b = raw.byte_at(i) as Int
+        // Middle dot `·` (0xC2 0xB7) -> `.`
+        if b == 194 && i + 1 < n && (raw.byte_at(i + 1) as Int) == 183 {
+            tb.push(".")
+            i += 2
+            continue
+        }
+        // Division slash `∕` (0xE2 0x88 0x95) -> `_`
+        if b == 226 && i + 2 < n && (raw.byte_at(i + 1) as Int) == 136 && (raw.byte_at(i + 2) as Int) == 149 {
+            tb.push("_")
+            i += 3
+            continue
+        }
+        if is_kir_sym_char(b) {
+            var one = Bytes.new(0)
+            one.push(b as UInt8)
+            tb.push(one.to_text())
+        } else {
+            tb.push("_")
+        }
+        i += 1
+    }
+
+    if is_local {
+        tb.push("_local")
+    }
+    let res = tb.finish()
+    if res.len() == 0 {
+        return "_anon"
+    }
+    let first = res.byte_at(0) as Int
+    if (first >= 48 && first <= 57) || first == 46 {
+        return f"_{res}"
+    }
+    res
+}
+
+// =========================================================================
+// 2. Verified Architectural Register Maps (`@verify.checkfree`)
+// =========================================================================
+
+@verify.checkfree
+pub pure fn parse_small_reg_num(s Text, start Int, max_val Int where 0 <= self && self <= 31) Int
+    requires start >= 0
+    ensures result >= -1 && result <= max_val
+{
+    let n = s.len()
+    if start >= n || n - start > 2 {
+        return -1
+    }
+    let d0 = (s.byte_at(start) as Int) - 48
+    if d0 < 0 || d0 > 9 {
+        return -1
+    }
+    if start + 1 == n {
+        if d0 <= max_val { return d0 }
+        return -1
+    }
+    let d1 = (s.byte_at(start + 1) as Int) - 48
+    if d1 < 0 || d1 > 9 {
+        return -1
+    }
+    let v = d0 * 10 + d1
+    if v <= max_val { v } else { -1 }
+}
+
+/// ARM64 GPR index: `R0..R30` -> `0..30`, `LR` -> `30`, `g` -> `28`, `ZR` -> `31`, else `-1`.
+@verify.checkfree
+pub pure fn arm64_gpr_index(name Text) Int
+    ensures result >= -1 && result <= 31
+{
+    if name == "ZR" { return 31 }
+    if name == "LR" { return 30 }
+    if name == "g" { return 28 }
+    if name.len() >= 2 && (name.byte_at(0) as Int) == 82 {
+        let idx = parse_small_reg_num(name, 1, 30)
+        if idx >= 0 { return idx }
+    }
+    -1
+}
+
+/// ARM64 scalar FP register index `F0..F31` -> `0..31`, else `-1`.
+@verify.checkfree
+pub pure fn arm64_fp_index(name Text) Int
+    ensures result >= -1 && result <= 31
+{
+    if name.len() >= 2 && (name.byte_at(0) as Int) == 70 {
+        return parse_small_reg_num(name, 1, 31)
+    }
+    -1
+}
+
+/// ARM64 NEON vector register index `V0..V31` -> `0..31`, else `-1`.
+@verify.checkfree
+pub pure fn arm64_vec_index(name Text) Int
+    ensures result >= -1 && result <= 31
+{
+    if name.len() >= 2 && (name.byte_at(0) as Int) == 86 {
+        return parse_small_reg_num(name, 1, 31)
+    }
+    -1
+}
+
+pub pure fn is_arm64_sp(name Text) Bool {
+    name == "RSP" || name == "SP"
+}
+
+pub record Amd64RegInfo {
+    idx      Int  // 0..15 or -1 if invalid
+    width    Int  // 1, 2, 4, or 8 bytes
+    is_high8 Bool // true for AH/BH/CH/DH
+}
+
+/// AMD64 GPR index & sub-register width (`AX`=0, `CX`=1, `DX`=2, `BX`=3, `SP`=4, `BP`=5, `SI`=6, `DI`=7, `R8..R15`=8..15).
+@verify.checkfree
+pub pure fn amd64_gpr_info(name Text) Amd64RegInfo
+    ensures result.idx >= -1 && result.idx <= 15
+{
+    match name {
+        "AX" => Amd64RegInfo { idx = 0, width = 8, is_high8 = false }
+        "CX" => Amd64RegInfo { idx = 1, width = 8, is_high8 = false }
+        "DX" => Amd64RegInfo { idx = 2, width = 8, is_high8 = false }
+        "BX" => Amd64RegInfo { idx = 3, width = 8, is_high8 = false }
+        "SP" | "RSP" => Amd64RegInfo { idx = 4, width = 8, is_high8 = false }
+        "BP" => Amd64RegInfo { idx = 5, width = 8, is_high8 = false }
+        "SI" => Amd64RegInfo { idx = 6, width = 8, is_high8 = false }
+        "DI" => Amd64RegInfo { idx = 7, width = 8, is_high8 = false }
+        "R8" => Amd64RegInfo { idx = 8, width = 8, is_high8 = false }
+        "R9" => Amd64RegInfo { idx = 9, width = 8, is_high8 = false }
+        "R10" => Amd64RegInfo { idx = 10, width = 8, is_high8 = false }
+        "R11" => Amd64RegInfo { idx = 11, width = 8, is_high8 = false }
+        "R12" => Amd64RegInfo { idx = 12, width = 8, is_high8 = false }
+        "R13" => Amd64RegInfo { idx = 13, width = 8, is_high8 = false }
+        "R14" => Amd64RegInfo { idx = 14, width = 8, is_high8 = false }
+        "R15" => Amd64RegInfo { idx = 15, width = 8, is_high8 = false }
+
+        // Low 8-bit aliases
+        "AL" => Amd64RegInfo { idx = 0, width = 1, is_high8 = false }
+        "CL" => Amd64RegInfo { idx = 1, width = 1, is_high8 = false }
+        "DL" => Amd64RegInfo { idx = 2, width = 1, is_high8 = false }
+        "BL" => Amd64RegInfo { idx = 3, width = 1, is_high8 = false }
+        "SPL" => Amd64RegInfo { idx = 4, width = 1, is_high8 = false }
+        "BPL" => Amd64RegInfo { idx = 5, width = 1, is_high8 = false }
+        "SIL" => Amd64RegInfo { idx = 6, width = 1, is_high8 = false }
+        "DIL" => Amd64RegInfo { idx = 7, width = 1, is_high8 = false }
+        "R8B" => Amd64RegInfo { idx = 8, width = 1, is_high8 = false }
+        "R9B" => Amd64RegInfo { idx = 9, width = 1, is_high8 = false }
+        "R10B" => Amd64RegInfo { idx = 10, width = 1, is_high8 = false }
+        "R11B" => Amd64RegInfo { idx = 11, width = 1, is_high8 = false }
+        "R12B" => Amd64RegInfo { idx = 12, width = 1, is_high8 = false }
+        "R13B" => Amd64RegInfo { idx = 13, width = 1, is_high8 = false }
+        "R14B" => Amd64RegInfo { idx = 14, width = 1, is_high8 = false }
+        "R15B" => Amd64RegInfo { idx = 15, width = 1, is_high8 = false }
+
+        // High 8-bit aliases
+        "AH" => Amd64RegInfo { idx = 0, width = 1, is_high8 = true }
+        "CH" => Amd64RegInfo { idx = 1, width = 1, is_high8 = true }
+        "DH" => Amd64RegInfo { idx = 2, width = 1, is_high8 = true }
+        "BH" => Amd64RegInfo { idx = 3, width = 1, is_high8 = true }
+
+        // 16-bit / 32-bit R8..R15 aliases
+        "R8W" => Amd64RegInfo { idx = 8, width = 2, is_high8 = false }
+        "R9W" => Amd64RegInfo { idx = 9, width = 2, is_high8 = false }
+        "R10W" => Amd64RegInfo { idx = 10, width = 2, is_high8 = false }
+        "R11W" => Amd64RegInfo { idx = 11, width = 2, is_high8 = false }
+        "R12W" => Amd64RegInfo { idx = 12, width = 2, is_high8 = false }
+        "R13W" => Amd64RegInfo { idx = 13, width = 2, is_high8 = false }
+        "R14W" => Amd64RegInfo { idx = 14, width = 2, is_high8 = false }
+        "R15W" => Amd64RegInfo { idx = 15, width = 2, is_high8 = false }
+        "R8L" => Amd64RegInfo { idx = 8, width = 4, is_high8 = false }
+        "R9L" => Amd64RegInfo { idx = 9, width = 4, is_high8 = false }
+        "R10L" => Amd64RegInfo { idx = 10, width = 4, is_high8 = false }
+        "R11L" => Amd64RegInfo { idx = 11, width = 4, is_high8 = false }
+        "R12L" => Amd64RegInfo { idx = 12, width = 4, is_high8 = false }
+        "R13L" => Amd64RegInfo { idx = 13, width = 4, is_high8 = false }
+        "R14L" => Amd64RegInfo { idx = 14, width = 4, is_high8 = false }
+        "R15L" => Amd64RegInfo { idx = 15, width = 4, is_high8 = false }
+        _ => Amd64RegInfo { idx = -1, width = 8, is_high8 = false }
+    }
+}
+
+/// AMD64 XMM register index `X0..X15` -> `0..15`, else `-1`.
+@verify.checkfree
+pub pure fn amd64_xmm_index(name Text) Int
+    ensures result >= -1 && result <= 15
+{
+    if name.len() >= 2 && (name.byte_at(0) as Int) == 88 {
+        return parse_small_reg_num(name, 1, 15)
+    }
+    -1
+}
+
+/// Go ABIInternal integer parameter register order on ARM64: R0..R15.
+@verify.checkfree
+pub pure fn arm64_abi_internal_reg(param_idx Int where 0 <= self && self <= 15) Int
+    ensures 0 <= result && result <= 15
+{
+    param_idx
+}
+
+/// Go ABIInternal integer parameter register order on AMD64:
+/// 0:AX(0), 1:BX(3), 2:CX(1), 3:DI(7), 4:SI(6), 5:R8(8), 6:R9(9), 7:R10(10), 8:R11(11).
+@verify.checkfree
+pub pure fn amd64_abi_internal_reg(param_idx Int where 0 <= self && self <= 8) Int
+    ensures 0 <= result && result <= 15
+{
+    match param_idx {
+        0 => 0
+        1 => 3
+        2 => 1
+        3 => 7
+        4 => 6
+        5 => 8
+        6 => 9
+        7 => 10
+        _ => 11
+    }
+}
+
+/// Verify ABI0 FP offset lies within `[0, MAX_FP_OFFSET]` and does not overflow frame bounds.
+@verify.checkfree
+pub pure fn fp_slot_valid(offset Int, size Int) Bool
+    ensures result == (offset >= 0 && (size == 1 || size == 2 || size == 4 || size == 8) && offset <= MAX_FP_OFFSET - size)
+{
+    if size >= 1 && size <= 8 && (size == 1 || size == 2 || size == 4 || size == 8) {
+        offset >= 0 && offset <= MAX_FP_OFFSET - size
+    } else {
+        false
+    }
+}
+
+// =========================================================================
+// 3. Go ABI0 / ABIInternal Function Signature (`FuncSig`) & Auto-Inference
+// =========================================================================
+
+pub record AbiSlot {
+    name    Text
+    offset  Int   // ABI0 byte offset from FP (0, 8, 16, ...)
+    ty      KirTy
+    size    Int   // byte width (1, 2, 4, 8)
+    is_ret  Bool
+    reg_idx Int   // ABIInternal register index (>= 0) or -1 for stack
+}
+
+pub record FuncSig {
+    name   Text
+    abi    GoAbi
+    params List[AbiSlot]
+    rets   List[AbiSlot]
+    cc     Text // "c" or "fast"
+}
+
+impl FuncSig {
+    pub pure fn new(name Text, abi GoAbi, params List[AbiSlot], rets List[AbiSlot]) FuncSig {
+        FuncSig { name, abi, params, rets, cc = "c" }
+    }
+
+    /// Standard ABI0 function taking `n_params` 64-bit integer args and returning `n_rets` 64-bit results.
+    pub pure fn abi0_i64(name Text, n_params Int, n_rets Int) FuncSig {
+        var ps List[AbiSlot] = []
+        var off = 0
+        var i = 0
+        while i < n_params {
+            ps.push(AbiSlot {
+                name = f"a{i}",
+                offset = off,
+                ty = KirTy.I64,
+                size = 8,
+                is_ret = false,
+                reg_idx = -1,
+            })
+            off += 8
+            i += 1
+        }
+        var rs List[AbiSlot] = []
+        var j = 0
+        while j < n_rets {
+            rs.push(AbiSlot {
+                name = f"r{j}",
+                offset = off,
+                ty = KirTy.I64,
+                size = 8,
+                is_ret = true,
+                reg_idx = -1,
+            })
+            off += 8
+            j += 1
+        }
+        FuncSig { name, abi = GoAbi.Abi0, params = ps, rets = rs, cc = "c" }
+    }
+
+    /// Standard ABI0 function with explicit parameter & return `KirTy` lists (packed at natural Go alignment).
+    pub pure fn abi0_typed(name Text, param_tys List[KirTy], ret_tys List[KirTy]) FuncSig {
+        var ps List[AbiSlot] = []
+        var off = 0
+        var i = 0
+        while i < len(param_tys) {
+            let ty = param_tys[i]
+            let sz = kir_ty_bytes(ty)
+            let al = if sz > 0 { sz } else { 1 }
+            let rem = off % al
+            if rem != 0 { off += al - rem }
+            ps.push(AbiSlot {
+                name = f"p{i}",
+                offset = off,
+                ty,
+                size = sz,
+                is_ret = false,
+                reg_idx = -1,
+            })
+            off += sz
+            i += 1
+        }
+        // Go ABI0 aligns return area to 8 bytes (pointer size) when non-empty
+        if len(ret_tys) > 0 {
+            let rem = off % 8
+            if rem != 0 { off += 8 - rem }
+        }
+        var rs List[AbiSlot] = []
+        var j = 0
+        while j < len(ret_tys) {
+            let ty = ret_tys[j]
+            let sz = kir_ty_bytes(ty)
+            let al = if sz > 0 { sz } else { 1 }
+            let rem = off % al
+            if rem != 0 { off += al - rem }
+            rs.push(AbiSlot {
+                name = f"r{j}",
+                offset = off,
+                ty,
+                size = sz,
+                is_ret = true,
+                reg_idx = -1,
+            })
+            off += sz
+            j += 1
+        }
+        FuncSig { name, abi = GoAbi.Abi0, params = ps, rets = rs, cc = "c" }
+    }
+
+    /// Go ABIInternal register-passing signature for `arch`.
+    pub pure fn abi_internal(name Text, arch Arch, param_tys List[KirTy], ret_tys List[KirTy]) FuncSig {
+        var ps List[AbiSlot] = []
+        var i = 0
+        while i < len(param_tys) {
+            let ty = param_tys[i]
+            let sz = kir_ty_bytes(ty)
+            let ridx = if arch == Arch.Arm64 {
+                if i <= 15 { arm64_abi_internal_reg(i) } else { -1 }
+            } else {
+                if i <= 8 { amd64_abi_internal_reg(i) } else { -1 }
+            }
+            ps.push(AbiSlot {
+                name = f"p{i}",
+                offset = i * 8,
+                ty,
+                size = sz,
+                is_ret = false,
+                reg_idx = ridx,
+            })
+            i += 1
+        }
+        var rs List[AbiSlot] = []
+        var j = 0
+        while j < len(ret_tys) {
+            let ty = ret_tys[j]
+            let sz = kir_ty_bytes(ty)
+            let ridx = if arch == Arch.Arm64 {
+                if j <= 15 { arm64_abi_internal_reg(j) } else { -1 }
+            } else {
+                if j <= 8 { amd64_abi_internal_reg(j) } else { -1 }
+            }
+            rs.push(AbiSlot {
+                name = f"r{j}",
+                offset = (len(param_tys) + j) * 8,
+                ty,
+                size = sz,
+                is_ret = true,
+                reg_idx = ridx,
+            })
+            j += 1
+        }
+        FuncSig { name, abi = GoAbi.AbiInternal, params = ps, rets = rs, cc = "c" }
+    }
+
+    /// Compute total ABI0 FP frame byte size needed to hold all parameter & return slots.
+    pub pure fn fp_frame_bytes(self) Int {
+        var max_end = 8
+        var i = 0
+        while i < len(self.params) {
+            let e = self.params[i].offset + self.params[i].size
+            if e > max_end { max_end = e }
+            i += 1
+        }
+        var j = 0
+        while j < len(self.rets) {
+            let e = self.rets[j].offset + self.rets[j].size
+            if e > max_end { max_end = e }
+            j += 1
+        }
+        // Align up to 8 bytes
+        let rem = max_end % 8
+        if rem != 0 { max_end + (8 - rem) } else { max_end }
+    }
+}
+
+pure fn infer_access_width(mn Text) (KirTy, Int) {
+    match mn {
+        "MOVB" | "MOVBU" | "MOVBQZX" | "MOVBQSX" | "SETEQ" | "SETNE" | "SETLT" | "SETGT" | "SETLE" | "SETGE" => (KirTy.I64, 1)
+        "MOVH" | "MOVHU" | "MOVW" => (KirTy.I64, 4)
+        "MOVWU" | "MOVL" | "MOVLQZX" | "MOVLQSX" => (KirTy.I64, 4)
+        "FMOVD" | "MOVSD" => (KirTy.F64, 8)
+        "FMOVS" | "MOVSS" => (KirTy.F32, 4)
+        _ => (KirTy.I64, 8)
+    }
+}
+
+/// Infer a `FuncSig` automatically from a `TEXT` declaration when no explicit Go signature was supplied.
+pub pure fn infer_func_sig(td TextDecl, arch Arch, sanitized_name Text) FuncSig {
+    // Check if body uses any FP slots; if so, infer ABI0 parameter & return slots by offset!
+    var read_slots = collections.Map[Int, AbiSlot].new()
+    var write_slots = collections.Map[Int, AbiSlot].new()
+    var has_fp = false
+
+    var ii = 0
+    while ii < len(td.items) {
+        let it = td.items[ii]
+        if it.kind == AsmItemKind.Inst {
+            let ins = it.inst
+            let nops = len(ins.operands)
+            let (ty, sz) = infer_access_width(ins.mnemonic)
+            var oi = 0
+            while oi < nops {
+                let op = ins.operands[oi]
+                if op.kind == OperandKind.FpSlot {
+                    has_fp = true
+                    // In Plan 9 syntax, destination is the LAST operand (except 1-op SETcc which writes op[0])
+                    let is_write = if nops == 1 {
+                        ins.mnemonic.starts_with("SET")
+                    } else if ins.mnemonic == "LEAQ" || ins.mnemonic == "LEAL" {
+                        // `LEAQ ret+32(FP), R8` takes address of a return slot if named `ret*`
+                        op.reg.starts_with("ret")
+                    } else {
+                        oi == nops - 1
+                    }
+                    let slot = AbiSlot {
+                        name = if op.reg.len() > 0 { op.reg } else { f"fp_{op.imm}" },
+                        offset = op.imm,
+                        ty,
+                        size = sz,
+                        is_ret = is_write,
+                        reg_idx = -1,
+                    }
+                    if is_write {
+                        write_slots.set(op.imm, slot)
+                    } else {
+                        if !read_slots.contains_key(op.imm) {
+                            read_slots.set(op.imm, slot)
+                        }
+                    }
+                }
+                oi += 1
+            }
+        }
+        ii += 1
+    }
+
+    if has_fp && td.abi != GoAbi.AbiInternal {
+        let params = sort_slots_by_offset(read_slots)
+        let rets = sort_slots_by_offset(write_slots)
+        return FuncSig {
+            name = sanitized_name,
+            abi = GoAbi.Abi0,
+            params,
+            rets,
+            cc = "c",
+        }
+    }
+
+    // ABIInternal or register-argument routine (e.g. `IndexByte<ABIInternal>`, `Compare<ABIInternal>`, `write_trampoline`):
+    // Scan read-before-write GPR arguments in ABIInternal register order.
+    var max_param = -1
+    var written_regs = collections.Set[Int].new()
+    var returns_val = false
+    let max_arg_regs = if arch == Arch.Arm64 { 8 } else { 6 }
+
+    ii = 0
+    while ii < len(td.items) {
+        let it = td.items[ii]
+        if it.kind == AsmItemKind.Inst {
+            let ins = it.inst
+            let nops = len(ins.operands)
+            // Check reads first (all operands except destination, or all operands for CMP/TEST/CBZ/etc.)
+            let is_cmp_or_br = ins.mnemonic.starts_with("CMP") || ins.mnemonic.starts_with("TST")
+                || ins.mnemonic.starts_with("TEST") || ins.mnemonic.starts_with("CB")
+                || ins.mnemonic.starts_with("TB") || ins.mnemonic == "B" || ins.mnemonic == "JMP"
+            var oi = 0
+            while oi < nops {
+                let op = ins.operands[oi]
+                let is_dst = !is_cmp_or_br && nops >= 2 && oi == nops - 1
+                    && (op.kind == OperandKind.Reg || op.kind == OperandKind.RegPair)
+                if !is_dst {
+                    let rnames = collect_operand_regs(op)
+                    var ri = 0
+                    while ri < len(rnames) {
+                        let ridx = reg_index_for_arch(rnames[ri], arch)
+                        if ridx >= 0 && !written_regs.contains(ridx) {
+                            let arg_pos = abi_internal_arg_pos(ridx, arch, max_arg_regs)
+                            if arg_pos > max_param { max_param = arg_pos }
+                        }
+                        ri += 1
+                    }
+                }
+                oi += 1
+            }
+            // Check destination write (including ARM64 `LDP` writing `(Rt1, Rt2)` RegPair!)
+            if !is_cmp_or_br && nops >= 1 {
+                let dst = ins.operands[nops - 1]
+                if dst.kind == OperandKind.Reg {
+                    let ridx = reg_index_for_arch(dst.reg, arch)
+                    if ridx >= 0 {
+                        written_regs.insert(ridx)
+                        if ridx == 0 { returns_val = true }
+                    }
+                } else if dst.kind == OperandKind.RegPair {
+                    let r1 = reg_index_for_arch(dst.reg, arch)
+                    let r2 = reg_index_for_arch(dst.reg2, arch)
+                    if r1 >= 0 { written_regs.insert(r1) }
+                    if r2 >= 0 { written_regs.insert(r2) }
+                }
+            }
+            // Calls (`BL`/`CALL`) produce a return value in R0 / AX
+            if ins.mnemonic == "BL" || ins.mnemonic == "CALL" {
+                written_regs.insert(0)
+                returns_val = true
+            }
+        }
+        ii += 1
+    }
+
+    var p_tys List[KirTy] = []
+    var pi = 0
+    while pi <= max_param {
+        p_tys.push(KirTy.I64)
+        pi += 1
+    }
+    var r_tys List[KirTy] = []
+    if returns_val || td.abi == GoAbi.AbiInternal {
+        r_tys.push(KirTy.I64)
+    }
+    FuncSig.abi_internal(sanitized_name, arch, p_tys, r_tys)
+}
+
+pure fn reg_index_for_arch(name Text, arch Arch) Int {
+    if arch == Arch.Arm64 {
+        let idx = arm64_gpr_index(name)
+        if idx >= 0 && idx <= 30 { idx } else { -1 }
+    } else {
+        amd64_gpr_info(name).idx
+    }
+}
+
+pure fn abi_internal_arg_pos(ridx Int, arch Arch, max_n Int) Int {
+    if arch == Arch.Arm64 {
+        if ridx >= 0 && ridx < max_n { ridx } else { -1 }
+    } else {
+        // Check Go ABIInternal order: AX(0), BX(3), CX(1), DI(7), SI(6), R8(8)
+        match ridx {
+            0 => 0
+            3 => 1
+            1 => 2
+            7 => 3
+            6 => 4
+            8 => 5
+            _ => -1
+        }
+    }
+}
+
+pure fn collect_operand_regs(op Operand) List[Text] {
+    var out List[Text] = []
+    match op.kind {
+        OperandKind.Reg | OperandKind.RegShift => {
+            if op.reg.len() > 0 { out.push(op.reg) }
+            if op.reg2.len() > 0 { out.push(op.reg2) }
+        }
+        OperandKind.Mem => {
+            if op.reg.len() > 0 { out.push(op.reg) }
+            if op.reg2.len() > 0 { out.push(op.reg2) }
+        }
+        OperandKind.RegPair => {
+            if op.reg.len() > 0 { out.push(op.reg) }
+            if op.reg2.len() > 0 { out.push(op.reg2) }
+        }
+        _ => {}
+    }
+    out
+}
+
+pure fn sort_slots_by_offset(m collections.Map[Int, AbiSlot]) List[AbiSlot] {
+    var keys = m.keys()
+    // Simple insertion sort on offset keys (usually <= 16 parameters)
+    var i = 1
+    while i < len(keys) {
+        let kv = keys[i]
+        var j = i - 1
+        while j >= 0 && keys[j] > kv {
+            keys[j + 1] = keys[j]
+            j -= 1
+        }
+        keys[j + 1] = kv
+        i += 1
+    }
+    var out List[AbiSlot] = []
+    var k = 0
+    while k < len(keys) {
+        match m.get(keys[k]) {
+            Some(s) => out.push(s)
+            None => {}
+        }
+        k += 1
+    }
+    out
+}
+
+// =========================================================================
+// 4. `DATA` / `GLOBL` Table Assembler -> Kova KIR Data / BSS Blobs
+// =========================================================================
+
+pub record KirDataReloc {
+    offset     Int
+    target_sym Text
+}
+
+pub record KirDataBlob {
+    name      Text
+    is_rodata Bool
+    is_bss    Bool
+    is_local  Bool
+    align     Int
+    bytes     Bytes
+    bss_size  Int
+    relocs    List[KirDataReloc]
+}
+
+/// Assemble all `GLOBL` and `DATA` directives from `file` into Kova KIR data/bss blobs.
+pub pure fn assemble_data_blobs(file AsmFile, pkg_prefix Text) Result[List[KirDataBlob], P9Error] {
+    var order List[Text] = []
+    var seen = collections.Set[Text].new()
+    var globl_map = collections.Map[Text, GloblDecl].new()
+
+    var gi = 0
+    while gi < len(file.globls) {
+        let g = file.globls[gi]
+        let sym = sanitize_kir_sym(g.raw_sym, g.is_local, pkg_prefix)
+        globl_map.set(sym, g)
+        if !seen.contains(sym) {
+            seen.insert(sym)
+            order.push(sym)
+        }
+        gi += 1
+    }
+
+    // Group DATA entries by sanitized symbol name
+    var data_syms = collections.Set[Text].new()
+    var di = 0
+    while di < len(file.datas) {
+        let d = file.datas[di]
+        let sym = sanitize_kir_sym(d.raw_sym, d.is_local, pkg_prefix)
+        data_syms.insert(sym)
+        if !seen.contains(sym) {
+            seen.insert(sym)
+            order.push(sym)
+        }
+        di += 1
+    }
+
+    var blobs List[KirDataBlob] = []
+    var oi = 0
+    while oi < len(order) {
+        let sym = order[oi]
+        var is_rodata = false
+        var is_local = false
+        var decl_size = 0
+        match globl_map.get(sym) {
+            Some(g) => {
+                is_rodata = (g.flags & TF_RODATA) != 0
+                is_local = g.is_local || ((g.flags & TF_LOCAL) != 0)
+                decl_size = g.size
+            }
+            None => {}
+        }
+
+        if !data_syms.contains(sym) {
+            // Pure uninitialized BSS global!
+            let bsz = if decl_size > 0 { decl_size } else { 8 }
+            blobs.push(KirDataBlob {
+                name = sym,
+                is_rodata = false,
+                is_bss = true,
+                is_local,
+                align = 8,
+                bytes = Bytes.new(0),
+                bss_size = bsz,
+                relocs = [],
+            })
+            oi += 1
+            continue
+        }
+
+        // Compute required size across all DATA entries for `sym`
+        var total_size = decl_size
+        di = 0
+        while di < len(file.datas) {
+            let d = file.datas[di]
+            if sanitize_kir_sym(d.raw_sym, d.is_local, pkg_prefix) == sym {
+                if d.offset < 0 || d.width <= 0 || d.offset > MAX_DATA_SIZE - d.width {
+                    return Err(P9Error.abi(file.file_name, d.line, f"DATA offset/width out of range for `{sym}`"))
+                }
+                let end_off = d.offset + d.width
+                if end_off > total_size { total_size = end_off }
+            }
+            di += 1
+        }
+        if total_size <= 0 { total_size = 1 }
+
+        // Allocate zero-initialized byte buffer and fill entries in little-endian order
+        var buf = Bytes.new(0)
+        var zi = 0
+        while zi < total_size {
+            buf.push(0u8)
+            zi += 1
+        }
+        var relocs List[KirDataReloc] = []
+
+        di = 0
+        while di < len(file.datas) {
+            let d = file.datas[di]
+            if sanitize_kir_sym(d.raw_sym, d.is_local, pkg_prefix) == sym {
+                match d.val_kind {
+                    DataValKind.IntVal => {
+                        var bi = 0
+                        while bi < d.width && d.offset + bi < total_size {
+                            let shift = (bi * 8) & 63
+                            let byte_v = (d.int_val >> shift) & 255
+                            buf[d.offset + bi] = byte_v as UInt8
+                            bi += 1
+                        }
+                    }
+                    DataValKind.StrVal => {
+                        let sbytes = d.str_val.to_bytes()
+                        var bi = 0
+                        while bi < d.width && bi < sbytes.len() && d.offset + bi < total_size {
+                            buf[d.offset + bi] = sbytes[bi]
+                            bi += 1
+                        }
+                    }
+                    DataValKind.SymRef => {
+                        let target = sanitize_kir_sym(d.sym_val, false, pkg_prefix)
+                        relocs.push(KirDataReloc { offset = d.offset, target_sym = target })
+                    }
+                    DataValKind.FloatVal => {
+                        // Float DATA literals encoded as 0 if non-int (or exact bits via integer DATA)
+                    }
+                }
+            }
+            di += 1
+        }
+
+        blobs.push(KirDataBlob {
+            name = sym,
+            is_rodata,
+            is_bss = false,
+            is_local,
+            align = 8,
+            bytes = buf,
+            bss_size = 0,
+            relocs,
+        })
+        oi += 1
+    }
+    Ok(blobs)
+}

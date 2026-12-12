@@ -1,0 +1,890 @@
+// p9kir/preproc.taut — Pure-Taut Plan 9 `.s` Preprocessor
+//
+// Implements Go's Plan 9 assembly preprocessing phase in pure Taut:
+//   - `//go:build` tag extraction & optional filtering
+//   - `/* ... */` and `//` comment stripping (preserving exact source line numbers!)
+//   - Backslash `\` line continuation handling inside `#define` and directives
+//   - `#include "textflag.h"`, `"funcdata.h"`, `"go_asm.h"`, `"go_tls.h"` + injectable headers
+//   - `#define` object-like & function-like macros (used heavily in `crypto/sha256` & `bytealg`)
+//   - `#undef`, `#ifdef`, `#ifndef`, `#if` (`defined(X)`, `&&`, `||`, `!`), `#elif`, `#else`, `#endif`
+
+import std.collections
+import std.mem
+import std.text
+
+pub const MAX_MACRO_EXPANSION_DEPTH Int = 32
+
+pub record MacroDef {
+    name        Text
+    is_func     Bool
+    params      List[Text]
+    body        Text
+}
+
+pub record PreprocConfig {
+    defines             collections.Map[Text, MacroDef]
+    headers             collections.Map[Text, Text]
+    build_tags          collections.Set[Text]
+    include_std_headers Bool
+}
+
+pub record PreprocOutput {
+    source      Text
+    build_exprs List[Text]
+    build_match Bool
+}
+
+impl PreprocConfig {
+    pub pure fn new() PreprocConfig {
+        PreprocConfig {
+            defines = collections.Map[Text, MacroDef].new(),
+            headers = collections.Map[Text, Text].new(),
+            build_tags = collections.Set[Text].new(),
+            include_std_headers = true,
+        }
+    }
+
+    pub pure fn for_target(goos Text, goarch Text) PreprocConfig {
+        var cfg = PreprocConfig.new()
+        cfg.define(f"GOOS_{goos}", "1")
+        cfg.define(f"GOARCH_{goarch}", "1")
+        cfg.build_tags.insert(goos)
+        cfg.build_tags.insert(goarch)
+        if goos == "darwin" || goos == "linux" || goos == "freebsd" || goos == "openbsd" || goos == "netbsd" {
+            cfg.build_tags.insert("unix")
+        }
+        cfg
+    }
+
+    pub pure fn define(inout self, name Text, body Text) {
+        self.defines.set(name, MacroDef { name, is_func = false, params = [], body })
+    }
+
+    pub pure fn define_fn(inout self, name Text, params List[Text], body Text) {
+        self.defines.set(name, MacroDef { name, is_func = true, params, body })
+    }
+
+    pub pure fn undef(inout self, name Text) {
+        self.defines.remove(name)
+    }
+
+    pub pure fn add_header(inout self, name Text, content Text) {
+        self.headers.set(name, content)
+    }
+
+    pub pure fn add_build_tag(inout self, tag Text) {
+        self.build_tags.insert(tag)
+    }
+}
+
+@mem.no_cow
+pure fn pp_is_ident_start(b Int) Bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+@mem.no_cow
+pure fn pp_is_ident_cont(b Int) Bool {
+    pp_is_ident_start(b) || (b >= 48 && b <= 57)
+}
+
+@mem.no_cow
+pure fn pp_is_space(b Int) Bool {
+    b == 32 || b == 9 || b == 13
+}
+
+pure fn std_header_content(name Text) Option[Text] {
+    if name == "textflag.h" {
+        let tb = text.TextBuilder.new()
+        tb.push("#define NOPROF 1\n")
+        tb.push("#define DUPOK 2\n")
+        tb.push("#define NOSPLIT 4\n")
+        tb.push("#define RODATA 8\n")
+        tb.push("#define NOPTR 16\n")
+        tb.push("#define WRAPPER 32\n")
+        tb.push("#define NEEDCTXT 64\n")
+        tb.push("#define LOCAL 128\n")
+        tb.push("#define REFLECTMETHOD 256\n")
+        tb.push("#define NOFRAME 512\n")
+        tb.push("#define TOPFRAME 2048\n")
+        tb.push("#define ABIWRAPPER 4096\n")
+        return Some(tb.finish())
+    }
+    if name == "funcdata.h" {
+        let tb = text.TextBuilder.new()
+        tb.push("#define PCDATA_UnsafePoint 0\n")
+        tb.push("#define PCDATA_StackMapIndex 1\n")
+        tb.push("#define PCDATA_InlTreeIndex 2\n")
+        tb.push("#define PCDATA_ArgLiveIndex 3\n")
+        tb.push("#define FUNCDATA_ArgsPointerMaps 0\n")
+        tb.push("#define FUNCDATA_LocalsPointerMaps 1\n")
+        tb.push("#define FUNCDATA_StackObjects 2\n")
+        tb.push("#define FUNCDATA_InlTree 3\n")
+        tb.push("#define FUNCDATA_OpenCodedDeferInfo 4\n")
+        tb.push("#define FUNCDATA_ArgInfo 5\n")
+        tb.push("#define FUNCDATA_ArgLiveInfo 6\n")
+        tb.push("#define FUNCDATA_WrapInfo 7\n")
+        tb.push("#define GO_ARGS FUNCDATA $0, go_args_stackmap(SB)\n")
+        tb.push("#define GO_RESULTS_INITIALIZED PCDATA $1, $1\n")
+        tb.push("#define NO_LOCAL_POINTERS FUNCDATA $1, no_pointers_stackmap(SB)\n")
+        return Some(tb.finish())
+    }
+    if name == "go_asm.h" || name == "go_tls.h" || name == "cgo/abi_arm64.h" || name == "cgo/abi_amd64.h" {
+        return Some("")
+    }
+    None
+}
+
+// Strip `//` and `/* ... */` comments while preserving exact line count (`\n`) and capturing `//go:build`.
+pure fn strip_comments_and_collect_build(
+    file Text,
+    src Text,
+    inout build_exprs List[Text]
+) Result[Text, P9Error] {
+    let tb = text.TextBuilder.new()
+    let n = src.len()
+    var i = 0
+    var line = 1
+    while i < n {
+        let b = src.byte_at(i) as Int
+        if b == 34 {
+            // Double-quoted string literal: preserve verbatim
+            let st = i
+            i += 1
+            while i < n {
+                let c = src.byte_at(i) as Int
+                if c == 92 && i + 1 < n {
+                    i += 2
+                } else if c == 34 {
+                    i += 1
+                    break
+                } else {
+                    if c == 10 { line += 1 }
+                    i += 1
+                }
+            }
+            tb.push(src[st..i])
+        } else if b == 39 {
+            // Single-quoted char literal: preserve verbatim
+            let st = i
+            i += 1
+            while i < n {
+                let c = src.byte_at(i) as Int
+                if c == 92 && i + 1 < n {
+                    i += 2
+                } else if c == 39 {
+                    i += 1
+                    break
+                } else {
+                    if c == 10 { line += 1 }
+                    i += 1
+                }
+            }
+            tb.push(src[st..i])
+        } else if b == 47 && i + 1 < n && (src.byte_at(i + 1) as Int) == 47 {
+            // Line comment `// ...`
+            let st = i
+            while i < n && (src.byte_at(i) as Int) != 10 {
+                i += 1
+            }
+            let cmt = src[st..i].trim()
+            if cmt.starts_with("//go:build ") {
+                let expr = cmt[11..cmt.len()].trim()
+                if expr.len() > 0 {
+                    build_exprs.push(expr)
+                }
+            }
+        } else if b == 47 && i + 1 < n && (src.byte_at(i + 1) as Int) == 42 {
+            // Block comment `/* ... */`: preserve embedded newlines!
+            let start_line = line
+            i += 2
+            var closed = false
+            while i + 1 < n {
+                let c0 = src.byte_at(i) as Int
+                let c1 = src.byte_at(i + 1) as Int
+                if c0 == 42 && c1 == 47 {
+                    i += 2
+                    closed = true
+                    break
+                }
+                if c0 == 10 {
+                    tb.push("\n")
+                    line += 1
+                }
+                i += 1
+            }
+            if !closed {
+                return Err(P9Error.preproc(file, start_line, "unterminated block comment `/*`"))
+            }
+            tb.push(" ")
+        } else {
+            if b == 10 {
+                line += 1
+                tb.push("\n")
+            } else if b != 13 {
+                var one = Bytes.new(0)
+                one.push(b as UInt8)
+                tb.push(one.to_text())
+            }
+            i += 1
+        }
+    }
+    Ok(tb.finish())
+}
+
+// Split source into logical lines, joining trailing `\` continuations and recording physical line count.
+record LogicalLine {
+    text       Text
+    line_num   Int
+    extra_nls  Int
+}
+
+pure fn split_logical_lines(src Text) List[LogicalLine] {
+    var out List[LogicalLine] = []
+    let n = src.len()
+    var i = 0
+    var cur_line = 1
+    while i <= n {
+        let start_line = cur_line
+        let tb = text.TextBuilder.new()
+        var extra = 0
+        var any_char = false
+        while i < n {
+            let st = i
+            while i < n && (src.byte_at(i) as Int) != 10 {
+                i += 1
+            }
+            any_char = true
+            let raw_seg = src[st..i]
+            let seg = raw_seg.trim_end()
+            let has_nl = i < n && (src.byte_at(i) as Int) == 10
+            if has_nl {
+                i += 1
+                cur_line += 1
+            }
+            if seg.len() > 0 && (seg.byte_at(seg.len() - 1) as Int) == 92 {
+                // Trailing backslash continuation!
+                tb.push(seg[0..seg.len() - 1])
+                // Insert separator semicolon/newline marker only inside macro bodies via space/newline:
+                // Plan 9 `#define HASHUPDATE \n INST1 \n INST2` needs `;` between instructions!
+                tb.push(" ; ")
+                extra += 1
+                if !has_nl { break }
+            } else {
+                tb.push(raw_seg)
+                break
+            }
+        }
+        if !any_char && i >= n {
+            break
+        }
+        out.push(LogicalLine { text = tb.finish(), line_num = start_line, extra_nls = extra })
+        if i >= n { break }
+    }
+    out
+}
+
+// Evaluate simple `//go:build` boolean expressions (`&&`, `||`, `!`, parentheses, tag idents).
+pure fn eval_build_expr_at(expr Text, tags collections.Set[Text], inout pos Int) Bool {
+    eval_build_or(expr, tags, pos)
+}
+
+pure fn skip_expr_ws(s Text, inout pos Int) {
+    let n = s.len()
+    while pos < n && pp_is_space(s.byte_at(pos) as Int) {
+        pos += 1
+    }
+}
+
+pure fn eval_build_or(s Text, tags collections.Set[Text], inout pos Int) Bool {
+    var v = eval_build_and(s, tags, pos)
+    let n = s.len()
+    while true {
+        skip_expr_ws(s, pos)
+        if pos + 1 < n && (s.byte_at(pos) as Int) == 124 && (s.byte_at(pos + 1) as Int) == 124 {
+            pos += 2
+            let rhs = eval_build_and(s, tags, pos)
+            v = v || rhs
+        } else {
+            break
+        }
+    }
+    v
+}
+
+pure fn eval_build_and(s Text, tags collections.Set[Text], inout pos Int) Bool {
+    var v = eval_build_unary(s, tags, pos)
+    let n = s.len()
+    while true {
+        skip_expr_ws(s, pos)
+        if pos + 1 < n && (s.byte_at(pos) as Int) == 38 && (s.byte_at(pos + 1) as Int) == 38 {
+            pos += 2
+            let rhs = eval_build_unary(s, tags, pos)
+            v = v && rhs
+        } else {
+            break
+        }
+    }
+    v
+}
+
+pure fn eval_build_unary(s Text, tags collections.Set[Text], inout pos Int) Bool {
+    skip_expr_ws(s, pos)
+    let n = s.len()
+    if pos < n && (s.byte_at(pos) as Int) == 33 {
+        pos += 1
+        return !eval_build_unary(s, tags, pos)
+    }
+    if pos < n && (s.byte_at(pos) as Int) == 40 {
+        pos += 1
+        let inner = eval_build_or(s, tags, pos)
+        skip_expr_ws(s, pos)
+        if pos < n && (s.byte_at(pos) as Int) == 41 {
+            pos += 1
+        }
+        return inner
+    }
+    let st = pos
+    while pos < n {
+        let c = s.byte_at(pos) as Int
+        if pp_is_ident_cont(c) || c == 46 {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    let tag = s[st..pos]
+    tags.contains(tag)
+}
+
+// Evaluate `#if` condition (`defined(X)`, `defined X`, `!`, `&&`, `||`, `==`, `!=`, integer constants).
+pure fn eval_pp_if(expr Text, defs collections.Map[Text, MacroDef]) Bool {
+    var pos = 0
+    eval_pp_or(expr, defs, pos) != 0
+}
+
+pure fn eval_pp_or(s Text, defs collections.Map[Text, MacroDef], inout pos Int) Int {
+    var v = eval_pp_and(s, defs, pos)
+    let n = s.len()
+    while true {
+        skip_expr_ws(s, pos)
+        if pos + 1 < n && (s.byte_at(pos) as Int) == 124 && (s.byte_at(pos + 1) as Int) == 124 {
+            pos += 2
+            let r = eval_pp_and(s, defs, pos)
+            v = if v != 0 || r != 0 { 1 } else { 0 }
+        } else {
+            break
+        }
+    }
+    v
+}
+
+pure fn eval_pp_and(s Text, defs collections.Map[Text, MacroDef], inout pos Int) Int {
+    var v = eval_pp_eq(s, defs, pos)
+    let n = s.len()
+    while true {
+        skip_expr_ws(s, pos)
+        if pos + 1 < n && (s.byte_at(pos) as Int) == 38 && (s.byte_at(pos + 1) as Int) == 38 {
+            pos += 2
+            let r = eval_pp_eq(s, defs, pos)
+            v = if v != 0 && r != 0 { 1 } else { 0 }
+        } else {
+            break
+        }
+    }
+    v
+}
+
+pure fn eval_pp_eq(s Text, defs collections.Map[Text, MacroDef], inout pos Int) Int {
+    var v = eval_pp_unary(s, defs, pos)
+    let n = s.len()
+    while true {
+        skip_expr_ws(s, pos)
+        if pos + 1 < n && (s.byte_at(pos) as Int) == 61 && (s.byte_at(pos + 1) as Int) == 61 {
+            pos += 2
+            let r = eval_pp_unary(s, defs, pos)
+            v = if v == r { 1 } else { 0 }
+        } else if pos + 1 < n && (s.byte_at(pos) as Int) == 33 && (s.byte_at(pos + 1) as Int) == 61 {
+            pos += 2
+            let r = eval_pp_unary(s, defs, pos)
+            v = if v != r { 1 } else { 0 }
+        } else {
+            break
+        }
+    }
+    v
+}
+
+pure fn eval_pp_unary(s Text, defs collections.Map[Text, MacroDef], inout pos Int) Int {
+    skip_expr_ws(s, pos)
+    let n = s.len()
+    if pos < n && (s.byte_at(pos) as Int) == 33 {
+        pos += 1
+        return if eval_pp_unary(s, defs, pos) == 0 { 1 } else { 0 }
+    }
+    if pos < n && (s.byte_at(pos) as Int) == 40 {
+        pos += 1
+        let inner = eval_pp_or(s, defs, pos)
+        skip_expr_ws(s, pos)
+        if pos < n && (s.byte_at(pos) as Int) == 41 { pos += 1 }
+        return inner
+    }
+    if pos < n && (s.byte_at(pos) as Int) >= 48 && (s.byte_at(pos) as Int) <= 57 {
+        let st = pos
+        while pos < n {
+            let c = s.byte_at(pos) as Int
+            if (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) || c == 120 || c == 88 {
+                pos += 1
+            } else {
+                break
+            }
+        }
+        return parse_pp_int(s[st..pos])
+    }
+    if pos < n && pp_is_ident_start(s.byte_at(pos) as Int) {
+        let st = pos
+        while pos < n && pp_is_ident_cont(s.byte_at(pos) as Int) {
+            pos += 1
+        }
+        let id = s[st..pos]
+        if id == "defined" {
+            skip_expr_ws(s, pos)
+            var has_paren = false
+            if pos < n && (s.byte_at(pos) as Int) == 40 {
+                has_paren = true
+                pos += 1
+                skip_expr_ws(s, pos)
+            }
+            let mst = pos
+            while pos < n && pp_is_ident_cont(s.byte_at(pos) as Int) {
+                pos += 1
+            }
+            let mname = s[mst..pos]
+            if has_paren {
+                skip_expr_ws(s, pos)
+                if pos < n && (s.byte_at(pos) as Int) == 41 { pos += 1 }
+            }
+            return if defs.contains_key(mname) { 1 } else { 0 }
+        }
+        match defs.get(id) {
+            Some(m) => {
+                if !m.is_func {
+                    return parse_pp_int(m.body.trim())
+                }
+                return 1
+            }
+            None => return 0
+        }
+    }
+    0
+}
+
+pure fn parse_pp_int(s Text) Int {
+    if s.len() == 0 { return 0 }
+    if s.starts_with("0x") || s.starts_with("0X") {
+        var acc = 0
+        var i = 2
+        while i < s.len() {
+            let c = s.byte_at(i) as Int
+            let d = if c >= 48 && c <= 57 { c - 48 }
+                else if c >= 65 && c <= 70 { c - 55 }
+                else if c >= 97 && c <= 102 { c - 87 }
+                else { break }
+            acc = (acc << 4) | d
+            i += 1
+        }
+        return acc
+    }
+    match s.parse_int() {
+        Ok(v) => v
+        Err(_) => 0
+    }
+}
+
+// Parse `#define` directive body after `#define`.
+pure fn parse_define_directive(rest Text) Option[MacroDef] {
+    let n = rest.len()
+    var i = 0
+    while i < n && pp_is_space(rest.byte_at(i) as Int) { i += 1 }
+    if i >= n || !pp_is_ident_start(rest.byte_at(i) as Int) {
+        return None
+    }
+    let name_st = i
+    while i < n && pp_is_ident_cont(rest.byte_at(i) as Int) { i += 1 }
+    let name = rest[name_st..i]
+
+    // Function-like macro ONLY when `(` immediately follows macro name with NO whitespace!
+    if i < n && (rest.byte_at(i) as Int) == 40 {
+        i += 1
+        var params List[Text] = []
+        while i < n {
+            while i < n && pp_is_space(rest.byte_at(i) as Int) { i += 1 }
+            if i < n && (rest.byte_at(i) as Int) == 41 {
+                i += 1
+                break
+            }
+            let pst = i
+            while i < n && pp_is_ident_cont(rest.byte_at(i) as Int) { i += 1 }
+            let pname = rest[pst..i]
+            if pname.len() > 0 {
+                params.push(pname)
+            }
+            while i < n && pp_is_space(rest.byte_at(i) as Int) { i += 1 }
+            if i < n && (rest.byte_at(i) as Int) == 44 {
+                i += 1
+            } else if i < n && (rest.byte_at(i) as Int) == 41 {
+                i += 1
+                break
+            } else {
+                break
+            }
+        }
+        let body = rest[i..n].trim()
+        return Some(MacroDef { name, is_func = true, params, body })
+    }
+    let body = rest[i..n].trim()
+    Some(MacroDef { name, is_func = false, params = [], body })
+}
+
+// Substitute parameter tokens in a function-like macro body.
+pure fn substitute_macro_params(body Text, params List[Text], args List[Text]) Text {
+    let tb = text.TextBuilder.new()
+    let n = body.len()
+    var i = 0
+    while i < n {
+        let b = body.byte_at(i) as Int
+        if b == 34 {
+            let st = i
+            i += 1
+            while i < n {
+                let c = body.byte_at(i) as Int
+                if c == 92 && i + 1 < n { i += 2 }
+                else if c == 34 { i += 1; break }
+                else { i += 1 }
+            }
+            tb.push(body[st..i])
+        } else if pp_is_ident_start(b) {
+            let st = i
+            while i < n && pp_is_ident_cont(body.byte_at(i) as Int) { i += 1 }
+            let id = body[st..i]
+            var matched = false
+            var pi = 0
+            while pi < len(params) {
+                if params[pi] == id && pi < len(args) {
+                    tb.push(args[pi])
+                    matched = true
+                    break
+                }
+                pi += 1
+            }
+            if !matched {
+                tb.push(id)
+            }
+        } else {
+            var one = Bytes.new(0)
+            one.push(b as UInt8)
+            tb.push(one.to_text())
+            i += 1
+        }
+    }
+    tb.finish()
+}
+
+// Expand macros in a single line (bounded recursion depth to fail closed on cycles).
+pure fn expand_macros_line(
+    file Text,
+    line_num Int,
+    line_text Text,
+    defs collections.Map[Text, MacroDef],
+    depth Int
+) Result[Text, P9Error] {
+    if depth > MAX_MACRO_EXPANSION_DEPTH {
+        return Err(P9Error.preproc(file, line_num, "macro expansion exceeded max depth (possible cycle)"))
+    }
+    let tb = text.TextBuilder.new()
+    let n = line_text.len()
+    var i = 0
+    var changed = false
+    while i < n {
+        let b = line_text.byte_at(i) as Int
+        if b == 34 {
+            let st = i
+            i += 1
+            while i < n {
+                let c = line_text.byte_at(i) as Int
+                if c == 92 && i + 1 < n { i += 2 }
+                else if c == 34 { i += 1; break }
+                else { i += 1 }
+            }
+            tb.push(line_text[st..i])
+        } else if pp_is_ident_start(b) {
+            let st = i
+            while i < n && pp_is_ident_cont(line_text.byte_at(i) as Int) { i += 1 }
+            let id = line_text[st..i]
+            match defs.get(id) {
+                Some(m) => {
+                    if !m.is_func {
+                        tb.push(m.body)
+                        changed = true
+                    } else {
+                        // Look ahead for `(`
+                        var j = i
+                        while j < n && pp_is_space(line_text.byte_at(j) as Int) { j += 1 }
+                        if j < n && (line_text.byte_at(j) as Int) == 40 {
+                            j += 1
+                            var args List[Text] = []
+                            var arg_st = j
+                            var pdepth = 0
+                            var closed = false
+                            while j < n {
+                                let c = line_text.byte_at(j) as Int
+                                if c == 40 {
+                                    pdepth += 1
+                                    j += 1
+                                } else if c == 41 {
+                                    if pdepth == 0 {
+                                        let seg = line_text[arg_st..j].trim()
+                                        if seg.len() > 0 || len(args) > 0 {
+                                            args.push(seg)
+                                        }
+                                        j += 1
+                                        closed = true
+                                        break
+                                    }
+                                    pdepth -= 1
+                                    j += 1
+                                } else if c == 44 && pdepth == 0 {
+                                    args.push(line_text[arg_st..j].trim())
+                                    j += 1
+                                    arg_st = j
+                                } else {
+                                    j += 1
+                                }
+                            }
+                            if closed {
+                                let sub = substitute_macro_params(m.body, m.params, args)
+                                tb.push(sub)
+                                i = j
+                                changed = true
+                            } else {
+                                tb.push(id)
+                            }
+                        } else {
+                            tb.push(id)
+                        }
+                    }
+                }
+                None => {
+                    tb.push(id)
+                }
+            }
+        } else {
+            var one = Bytes.new(0)
+            one.push(b as UInt8)
+            tb.push(one.to_text())
+            i += 1
+        }
+    }
+    let out = tb.finish()
+    if changed {
+        return expand_macros_line(file, line_num, out, defs, depth + 1)
+    }
+    Ok(out)
+}
+
+record IfFrame {
+    parent_active Bool
+    this_active   Bool
+    any_taken     Bool
+}
+
+pure fn preprocess_internal(
+    file Text,
+    src Text,
+    cfg PreprocConfig,
+    inout defs collections.Map[Text, MacroDef],
+    inout build_exprs List[Text],
+    include_depth Int
+) Result[Text, P9Error] {
+    if include_depth > 16 {
+        return Err(P9Error.preproc(file, 1, "nested #include exceeded max depth"))
+    }
+    let stripped = strip_comments_and_collect_build(file, src, build_exprs)?
+    let lines = split_logical_lines(stripped)
+    let tb = text.TextBuilder.new()
+    var if_stack List[IfFrame] = []
+
+    var li = 0
+    while li < len(lines) {
+        let ln = lines[li]
+        let trimmed = ln.text.trim()
+        let active = if len(if_stack) == 0 {
+            true
+        } else {
+            let top = if_stack[len(if_stack) - 1]
+            top.parent_active && top.this_active
+        }
+
+        if trimmed.starts_with("#") {
+            let after_hash = trimmed[1..trimmed.len()].trim()
+            if after_hash.starts_with("ifdef ") || after_hash.starts_with("ifdef\t") {
+                let sym = after_hash[5..after_hash.len()].trim()
+                let cond = defs.contains_key(sym)
+                if_stack.push(IfFrame { parent_active = active, this_active = cond, any_taken = cond })
+            } else if after_hash.starts_with("ifndef ") || after_hash.starts_with("ifndef\t") {
+                let sym = after_hash[6..after_hash.len()].trim()
+                let cond = !defs.contains_key(sym)
+                if_stack.push(IfFrame { parent_active = active, this_active = cond, any_taken = cond })
+            } else if after_hash.starts_with("if ") || after_hash.starts_with("if\t") || after_hash.starts_with("if(") {
+                let expr = after_hash[2..after_hash.len()].trim()
+                let cond = if active { eval_pp_if(expr, defs) } else { false }
+                if_stack.push(IfFrame { parent_active = active, this_active = cond, any_taken = cond })
+            } else if after_hash.starts_with("elif ") || after_hash.starts_with("elif\t") || after_hash.starts_with("elif(") {
+                if len(if_stack) == 0 {
+                    return Err(P9Error.preproc(file, ln.line_num, "#elif without matching #if"))
+                }
+                let idx = len(if_stack) - 1
+                var fr = if_stack[idx]
+                if fr.parent_active && !fr.any_taken {
+                    let expr = after_hash[4..after_hash.len()].trim()
+                    let cond = eval_pp_if(expr, defs)
+                    fr.this_active = cond
+                    fr.any_taken = cond
+                } else {
+                    fr.this_active = false
+                }
+                if_stack[idx] = fr
+            } else if after_hash == "else" || after_hash.starts_with("else ") || after_hash.starts_with("else\t") {
+                if len(if_stack) == 0 {
+                    return Err(P9Error.preproc(file, ln.line_num, "#else without matching #if"))
+                }
+                let idx = len(if_stack) - 1
+                var fr = if_stack[idx]
+                fr.this_active = fr.parent_active && !fr.any_taken
+                fr.any_taken = true
+                if_stack[idx] = fr
+            } else if after_hash == "endif" || after_hash.starts_with("endif ") || after_hash.starts_with("endif\t") {
+                if len(if_stack) == 0 {
+                    return Err(P9Error.preproc(file, ln.line_num, "#endif without matching #if"))
+                }
+                discard if_stack.pop()
+            } else if active && (after_hash.starts_with("define ") || after_hash.starts_with("define\t")) {
+                let rest = after_hash[6..after_hash.len()]
+                match parse_define_directive(rest) {
+                    Some(m) => defs.set(m.name, m)
+                    None => return Err(P9Error.preproc(file, ln.line_num, "malformed #define directive"))
+                }
+            } else if active && (after_hash.starts_with("undef ") || after_hash.starts_with("undef\t")) {
+                let sym = after_hash[5..after_hash.len()].trim()
+                defs.remove(sym)
+            } else if active && (after_hash.starts_with("include ") || after_hash.starts_with("include\t") || after_hash.starts_with("include\"")) {
+                let rest = after_hash[7..after_hash.len()].trim()
+                let hname = strip_include_quotes(rest)
+                var hcontent = ""
+                var found = false
+                match cfg.headers.get(hname) {
+                    Some(c) => {
+                        hcontent = c
+                        found = true
+                    }
+                    None => {
+                        if cfg.include_std_headers {
+                            match std_header_content(hname) {
+                                Some(sc) => {
+                                    hcontent = sc
+                                    found = true
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                }
+                if found && hcontent.len() > 0 {
+                    var ignored_tags List[Text] = []
+                    let expanded_hdr = preprocess_internal(hname, hcontent, cfg, defs, ignored_tags, include_depth + 1)?
+                    let htrim = expanded_hdr.trim()
+                    if htrim.len() > 0 {
+                        tb.push(htrim)
+                    }
+                }
+            }
+            // Emit blank lines to preserve exact line numbers!
+            tb.push("\n")
+            var en = 0
+            while en < ln.extra_nls {
+                tb.push("\n")
+                en += 1
+            }
+        } else if active {
+            let expanded = expand_macros_line(file, ln.line_num, ln.text, defs, 0)?
+            tb.push(expanded)
+            tb.push("\n")
+            var en = 0
+            while en < ln.extra_nls {
+                tb.push("\n")
+                en += 1
+            }
+        } else {
+            // Skipped inactive conditional branch: preserve line numbers!
+            tb.push("\n")
+            var en = 0
+            while en < ln.extra_nls {
+                tb.push("\n")
+                en += 1
+            }
+        }
+        li += 1
+    }
+
+    if len(if_stack) != 0 {
+        return Err(P9Error.preproc(file, len(lines), "unterminated #if/#ifdef/#ifndef block"))
+    }
+    Ok(tb.finish())
+}
+
+pure fn strip_include_quotes(s Text) Text {
+    let n = s.len()
+    if n >= 2 {
+        let b0 = s.byte_at(0) as Int
+        let b1 = s.byte_at(n - 1) as Int
+        if (b0 == 34 && b1 == 34) || (b0 == 60 && b1 == 62) {
+            return s[1..n - 1]
+        }
+    }
+    s
+}
+
+/// Preprocess a Plan 9 `.s` assembly file using `cfg`.
+pub pure fn preprocess(file Text, src Text, cfg PreprocConfig) Result[PreprocOutput, P9Error] {
+    // Clone initial defines so preprocessing is pure and repeatable.
+    var defs = collections.Map[Text, MacroDef].new()
+    let keys = cfg.defines.keys()
+    var ki = 0
+    while ki < len(keys) {
+        let k = keys[ki]
+        match cfg.defines.get(k) {
+            Some(v) => defs.set(k, v)
+            None => {}
+        }
+        ki += 1
+    }
+    var build_exprs List[Text] = []
+    let out_src = preprocess_internal(file, src, cfg, defs, build_exprs, 0)?
+
+    var matches = true
+    if cfg.build_tags.len() > 0 && len(build_exprs) > 0 {
+        var bi = 0
+        while bi < len(build_exprs) {
+            var pos = 0
+            if !eval_build_expr_at(build_exprs[bi], cfg.build_tags, pos) {
+                matches = false
+                break
+            }
+            bi += 1
+        }
+    }
+    Ok(PreprocOutput {
+        source = out_src,
+        build_exprs,
+        build_match = matches,
+    })
+}

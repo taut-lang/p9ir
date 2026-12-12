@@ -1,0 +1,318 @@
+module "go_reference"
+
+// Pure-Go `math/bits.ReverseBytes64` (shift/mask tree — NO bswap intrinsic!)
+fn @ReverseBytes64(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %k00ff = const.i64 71777214294589695
+    %kff00 = const.i64 -71777214294589696
+    %c8 = const.i64 8
+    %a1 = and.i64 %x, %k00ff
+    %b1 = shl.i64 %a1, %c8
+    %c1 = and.i64 %x, %kff00
+    %d1 = lshr.i64 %c1, %c8
+    %s1 = or.i64 %b1, %d1
+
+    %k0000ffff = const.i64 281470681808895
+    %kffff0000 = const.i64 -281470681808896
+    %c16 = const.i64 16
+    %a2 = and.i64 %s1, %k0000ffff
+    %b2 = shl.i64 %a2, %c16
+    %c2 = and.i64 %s1, %kffff0000
+    %d2 = lshr.i64 %c2, %c16
+    %s2 = or.i64 %b2, %d2
+
+    %c32 = const.i64 32
+    %lo = shl.i64 %s2, %c32
+    %hi = lshr.i64 %s2, %c32
+    %res = or.i64 %lo, %hi
+    ret %res
+}
+
+// Pure-Go `math/bits.RotateLeft64(x, k)`: `(x << (k&63)) | (x >> ((64 - (k&63)) & 63))`
+fn @RotateLeft64(i64, i64) -> (i64) cc(c) {
+bb0(i64 %x, i64 %k):
+    %m63 = const.i64 63
+    %c64 = const.i64 64
+    %s = and.i64 %k, %m63
+    %inv_raw = sub.wrap.i64 %c64, %s
+    %inv = and.i64 %inv_raw, %m63
+    %lo = shl.i64 %x, %s
+    %hi = lshr.i64 %x, %inv
+    %res = or.i64 %lo, %hi
+    ret %res
+}
+
+// Pure-Go `math/bits.RotateRight64(x, k)`: `(x >> (k&63)) | (x << ((64 - (k&63)) & 63))`
+fn @RotateRight64(i64, i64) -> (i64) cc(c) {
+bb0(i64 %x, i64 %k):
+    %m63 = const.i64 63
+    %c64 = const.i64 64
+    %s = and.i64 %k, %m63
+    %inv_raw = sub.wrap.i64 %c64, %s
+    %inv = and.i64 %inv_raw, %m63
+    %lo = lshr.i64 %x, %s
+    %hi = shl.i64 %x, %inv
+    %res = or.i64 %lo, %hi
+    ret %res
+}
+
+// Pure-Go `math/bits.Add64` carry out: `((a & b) | ((a | b) & ^(a + b))) >> 63`
+fn @Add64Carry(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %sum = add.wrap.i64 %a, %b
+    %ab = and.i64 %a, %b
+    %aob = or.i64 %a, %b
+    %m1 = const.i64 -1
+    %nsum = xor.i64 %sum, %m1
+    %t = and.i64 %aob, %nsum
+    %cbit = or.i64 %ab, %t
+    %c63 = const.i64 63
+    %res = lshr.i64 %cbit, %c63
+    ret %res
+}
+
+// Pure-Go `math/bits.Sub64` borrow out: `((^a & b) | (^(a ^ b) & (a - b))) >> 63`
+fn @Sub64Borrow(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %lt = icmp.ult.i1 %a, %b
+    %res = zext.i64 %lt
+    ret %res
+}
+
+// Pure-Go `Min64(a, b)`
+fn @Min64(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %res = intrin.smin.i64 %a, %b
+    ret %res
+}
+
+// Pure-Go `Abs64(x)`
+fn @Abs64(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %res = intrin.abs.i64 %x
+    ret %res
+}
+
+// Pure-Go `atomic.LoadUint64`
+fn @AtomicLoad64(i64) -> (i64) cc(c) {
+bb0(i64 %p_i64):
+    %p = bitcast.ptr<as0> %p_i64
+    %v = atomic_load.acquire.i64 %p
+    ret %v
+}
+
+// Pure-Go `atomic.SwapUint64`
+fn @AtomicXchg64(i64, i64) -> (i64) cc(c) {
+bb0(i64 %p_i64, i64 %nv):
+    %p = bitcast.ptr<as0> %p_i64
+    %old = atomic_xchg.acq_rel.i64 %p, %nv
+    ret %old
+}
+
+// Pure-Go `atomic.AddUint64` (returns NEW value = old + delta!)
+fn @AtomicXadd64(i64, i64) -> (i64) cc(c) {
+bb0(i64 %p_i64, i64 %delta):
+    %p = bitcast.ptr<as0> %p_i64
+    %old = atomic_add.acq_rel.i64 %p, %delta
+    %nv = add.wrap.i64 %old, %delta
+    ret %nv
+}
+
+// Pure-Go `atomic.CompareAndSwapUint64` (returns 1 if swapped, else 0)
+fn @AtomicCas64(i64, i64, i64) -> (i64) cc(c) {
+bb0(i64 %p_i64, i64 %old, i64 %nv):
+    %p = bitcast.ptr<as0> %p_i64
+    %prev = atomic_cas.acq_rel.i64 %p, %old, %nv
+    %ok = icmp.eq.i1 %prev, %old
+    %res = zext.i64 %ok
+    ret %res
+}
+
+// Pure-Go `internal/bytealg/equal_generic.go` for 8 bytes (byte-by-byte loop unrolled!)
+fn @Equal8(i64, i64) -> (i64) cc(c) {
+bb0(i64 %pa, i64 %pb):
+    %p0 = bitcast.ptr<as0> %pa
+    %q0 = bitcast.ptr<as0> %pb
+    %a0 = load.i8 %p0, align 1
+    %b0 = load.i8 %q0, align 1
+    %e0 = icmp.eq.i1 %a0, %b0
+    br %e0, bb1(), bb_ne()
+bb1():
+    %c1 = const.i64 1
+    %p1 = ptr_add.ptr<as0> %p0, %c1
+    %q1 = ptr_add.ptr<as0> %q0, %c1
+    %a1 = load.i8 %p1, align 1
+    %b1 = load.i8 %q1, align 1
+    %e1 = icmp.eq.i1 %a1, %b1
+    br %e1, bb2(), bb_ne()
+bb2():
+    %c2 = const.i64 2
+    %p2 = ptr_add.ptr<as0> %p0, %c2
+    %q2 = ptr_add.ptr<as0> %q0, %c2
+    %a2 = load.i8 %p2, align 1
+    %b2 = load.i8 %q2, align 1
+    %e2 = icmp.eq.i1 %a2, %b2
+    br %e2, bb3(), bb_ne()
+bb3():
+    %c3 = const.i64 3
+    %p3 = ptr_add.ptr<as0> %p0, %c3
+    %q3 = ptr_add.ptr<as0> %q0, %c3
+    %a3 = load.i8 %p3, align 1
+    %b3 = load.i8 %q3, align 1
+    %e3 = icmp.eq.i1 %a3, %b3
+    br %e3, bb4(), bb_ne()
+bb4():
+    %c4 = const.i64 4
+    %p4 = ptr_add.ptr<as0> %p0, %c4
+    %q4 = ptr_add.ptr<as0> %q0, %c4
+    %a4 = load.i8 %p4, align 1
+    %b4 = load.i8 %q4, align 1
+    %e4 = icmp.eq.i1 %a4, %b4
+    br %e4, bb5(), bb_ne()
+bb5():
+    %c5 = const.i64 5
+    %p5 = ptr_add.ptr<as0> %p0, %c5
+    %q5 = ptr_add.ptr<as0> %q0, %c5
+    %a5 = load.i8 %p5, align 1
+    %b5 = load.i8 %q5, align 1
+    %e5 = icmp.eq.i1 %a5, %b5
+    br %e5, bb6(), bb_ne()
+bb6():
+    %c6 = const.i64 6
+    %p6 = ptr_add.ptr<as0> %p0, %c6
+    %q6 = ptr_add.ptr<as0> %q0, %c6
+    %a6 = load.i8 %p6, align 1
+    %b6 = load.i8 %q6, align 1
+    %e6 = icmp.eq.i1 %a6, %b6
+    br %e6, bb7(), bb_ne()
+bb7():
+    %c7 = const.i64 7
+    %p7 = ptr_add.ptr<as0> %p0, %c7
+    %q7 = ptr_add.ptr<as0> %q0, %c7
+    %a7 = load.i8 %p7, align 1
+    %b7 = load.i8 %q7, align 1
+    %e7 = icmp.eq.i1 %a7, %b7
+    %r = zext.i64 %e7
+    ret %r
+bb_ne():
+    %z = const.i64 0
+    ret %z
+}
+
+// Pure-Go `internal/bytealg/compare_generic.go` for 8 bytes (byte-by-byte lexicographic order!)
+fn @Compare8(i64, i64) -> (i64) cc(c) {
+bb0(i64 %pa, i64 %pb):
+    %p0 = bitcast.ptr<as0> %pa
+    %q0 = bitcast.ptr<as0> %pb
+    %a0 = load.i8 %p0, align 1
+    %b0 = load.i8 %q0, align 1
+    %eq0 = icmp.eq.i1 %a0, %b0
+    br %eq0, bb1(), bb_diff0()
+bb_diff0():
+    %lt0 = icmp.ult.i1 %a0, %b0
+    %m1_0 = const.i64 -1
+    %p1_0 = const.i64 1
+    %r0 = select.i64 %lt0, %m1_0, %p1_0
+    ret %r0
+bb1():
+    %c1 = const.i64 1
+    %p1 = ptr_add.ptr<as0> %p0, %c1
+    %q1 = ptr_add.ptr<as0> %q0, %c1
+    %a1 = load.i8 %p1, align 1
+    %b1 = load.i8 %q1, align 1
+    %eq1 = icmp.eq.i1 %a1, %b1
+    br %eq1, bb2(), bb_diff1()
+bb_diff1():
+    %lt1 = icmp.ult.i1 %a1, %b1
+    %m1_1 = const.i64 -1
+    %p1_1 = const.i64 1
+    %r1 = select.i64 %lt1, %m1_1, %p1_1
+    ret %r1
+bb2():
+    %c2 = const.i64 2
+    %p2 = ptr_add.ptr<as0> %p0, %c2
+    %q2 = ptr_add.ptr<as0> %q0, %c2
+    %a2 = load.i8 %p2, align 1
+    %b2 = load.i8 %q2, align 1
+    %eq2 = icmp.eq.i1 %a2, %b2
+    br %eq2, bb3(), bb_diff2()
+bb_diff2():
+    %lt2 = icmp.ult.i1 %a2, %b2
+    %m1_2 = const.i64 -1
+    %p1_2 = const.i64 1
+    %r2 = select.i64 %lt2, %m1_2, %p1_2
+    ret %r2
+bb3():
+    %c3 = const.i64 3
+    %p3 = ptr_add.ptr<as0> %p0, %c3
+    %q3 = ptr_add.ptr<as0> %q0, %c3
+    %a3 = load.i8 %p3, align 1
+    %b3 = load.i8 %q3, align 1
+    %eq3 = icmp.eq.i1 %a3, %b3
+    br %eq3, bb4(), bb_diff3()
+bb_diff3():
+    %lt3 = icmp.ult.i1 %a3, %b3
+    %m1_3 = const.i64 -1
+    %p1_3 = const.i64 1
+    %r3 = select.i64 %lt3, %m1_3, %p1_3
+    ret %r3
+bb4():
+    %c4 = const.i64 4
+    %p4 = ptr_add.ptr<as0> %p0, %c4
+    %q4 = ptr_add.ptr<as0> %q0, %c4
+    %a4 = load.i8 %p4, align 1
+    %b4 = load.i8 %q4, align 1
+    %eq4 = icmp.eq.i1 %a4, %b4
+    br %eq4, bb5(), bb_diff4()
+bb_diff4():
+    %lt4 = icmp.ult.i1 %a4, %b4
+    %m1_4 = const.i64 -1
+    %p1_4 = const.i64 1
+    %r4 = select.i64 %lt4, %m1_4, %p1_4
+    ret %r4
+bb5():
+    %c5 = const.i64 5
+    %p5 = ptr_add.ptr<as0> %p0, %c5
+    %q5 = ptr_add.ptr<as0> %q0, %c5
+    %a5 = load.i8 %p5, align 1
+    %b5 = load.i8 %q5, align 1
+    %eq5 = icmp.eq.i1 %a5, %b5
+    br %eq5, bb6(), bb_diff5()
+bb_diff5():
+    %lt5 = icmp.ult.i1 %a5, %b5
+    %m1_5 = const.i64 -1
+    %p1_5 = const.i64 1
+    %r5 = select.i64 %lt5, %m1_5, %p1_5
+    ret %r5
+bb6():
+    %c6 = const.i64 6
+    %p6 = ptr_add.ptr<as0> %p0, %c6
+    %q6 = ptr_add.ptr<as0> %q0, %c6
+    %a6 = load.i8 %p6, align 1
+    %b6 = load.i8 %q6, align 1
+    %eq6 = icmp.eq.i1 %a6, %b6
+    br %eq6, bb7(), bb_diff6()
+bb_diff6():
+    %lt6 = icmp.ult.i1 %a6, %b6
+    %m1_6 = const.i64 -1
+    %p1_6 = const.i64 1
+    %r6 = select.i64 %lt6, %m1_6, %p1_6
+    ret %r6
+bb7():
+    %c7 = const.i64 7
+    %p7 = ptr_add.ptr<as0> %p0, %c7
+    %q7 = ptr_add.ptr<as0> %q0, %c7
+    %a7 = load.i8 %p7, align 1
+    %b7 = load.i8 %q7, align 1
+    %eq7 = icmp.eq.i1 %a7, %b7
+    br %eq7, bb_eq(), bb_diff7()
+bb_diff7():
+    %lt7 = icmp.ult.i1 %a7, %b7
+    %m1_7 = const.i64 -1
+    %p1_7 = const.i64 1
+    %r7 = select.i64 %lt7, %m1_7, %p1_7
+    ret %r7
+bb_eq():
+    %z = const.i64 0
+    ret %z
+}

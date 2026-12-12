@@ -1,0 +1,9 @@
+.taut-cache/
+build/
+target/
+*.o
+*.a
+*.kbc
+*.smt2
+*.out
+.DS_Store
