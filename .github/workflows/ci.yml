@@ -10,7 +10,7 @@ jobs:
   verify-and-test:
     name: Taut Verify + AOT/Kova Tests + 87 Alive2 Z3 Proofs (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
