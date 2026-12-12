@@ -130,7 +130,7 @@ impl WasmLower {
 
     fn read_local(inout self, name Text, line Int, mn Text) Result[(Int, Int), P9Error] {
         let idx = wasm_local_index(name)
-        if idx >= 0 && idx < 36 {
+        if idx >= 0 && idx < 41 {
             let slo = self.ensure_local_lo(idx)
             let lo = self.fb.load_slot_i64(slo)
             let hi = if self.local_hi[idx] >= 0 { self.fb.load_slot_i64(self.local_hi[idx]) } else { -1 }
@@ -141,7 +141,7 @@ impl WasmLower {
 
     fn write_local(inout self, name Text, lo Int, hi Int, line Int, mn Text) Result[Bool, P9Error] {
         let idx = wasm_local_index(name)
-        if idx >= 0 && idx < 36 {
+        if idx >= 0 && idx < 41 {
             let slo = self.ensure_local_lo(idx)
             self.fb.store_slot_i64(slo, lo)
             if hi >= 0 {
@@ -413,7 +413,7 @@ impl WasmLower {
             self.fb.switch_to(cont_bb)
             return Ok(true)
         }
-        if mn == "RET" {
+        if mn == "RET" || mn == "RETUNWIND" || mn == "RetUnwind" {
             self.emit_epilogue_ret(false)
             return Ok(true)
         }
@@ -422,12 +422,26 @@ impl WasmLower {
             return Ok(true)
         }
         if mn == "JMP" {
+            if nops == 0 {
+                // Go Wasm 0-operand `JMP`: pop fn_addr from stack, indirect tail-call & return!
+                let fn_addr = self.pop_scalar()
+                discard self.fb.emit_call_indirect(KirTy.I64, fn_addr, [])
+                self.emit_epilogue_ret(false)
+                return Ok(true)
+            }
             if nops == 1 && ops[0].kind == OperandKind.SymRef {
                 return self.lower_tailjump(ops[0], mb)
             }
             return Err(P9Error.lower(self.ctx.file_name, line, mn, "unsupported Wasm JMP target"))
         }
-        if mn == "Call" || mn == "CALL" || mn == "CallImport" {
+        if mn == "Call" || mn == "CALL" || mn == "CallImport" || mn == "CALLNORESUME" || mn == "CallNoResume" {
+            if nops == 0 {
+                // Go Wasm 0-operand `CALL`: pops function address from stack (indirect call!)
+                let fn_addr = self.pop_scalar()
+                let r = self.fb.emit_call_indirect(KirTy.I64, fn_addr, [])
+                self.push_scalar(r)
+                return Ok(true)
+            }
             if nops != 1 || ops[0].kind != OperandKind.SymRef {
                 return Err(P9Error.lower(self.ctx.file_name, line, mn, "Call requires symbol"))
             }
@@ -498,12 +512,18 @@ impl WasmLower {
             self.push_scalar(v)
             return Ok(true)
         }
-        if mn == "MOVD" || mn == "MOVW" {
-            // Go Wasm pseudo-move `MOVD src, dst` (used in runtime/math_big stubs)
+        if mn == "MOVD" || mn == "MOVW" || mn == "MOVB" {
+            // Go Wasm pseudo-move `MOVD/MOVW/MOVB src, dst`
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "MOV requires 2 operands")) }
-            let w = if mn == "MOVW" { 4 } else { 8 }
+            let w = match mn { "MOVB" => 1, "MOVW" => 4, _ => 8 }
             let val = self.eval_pseudo_read(ops[0], w, line, mn)?
             discard self.eval_pseudo_write(ops[1], w, val, line, mn)?
+            return Ok(true)
+        }
+        if mn == "Not" {
+            let v = self.fb.zext32_i64(self.pop_scalar())
+            let c = self.fb.icmp("eq", v, self.fb.const_i64(0))
+            self.push_scalar(self.fb.i1_to_i64(c))
             return Ok(true)
         }
 
@@ -798,8 +818,14 @@ impl WasmLower {
             "F64Eq" | "F64Ne" | "F64Lt" | "F64Gt" | "F64Le" | "F64Ge" => {
                 let b = self.pop_scalar()
                 let a = self.pop_scalar()
-                let pred = match mn { "F64Eq" => "oeq", "F64Ne" => "une", "F64Lt" => "olt", "F64Gt" => "ogt", "F64Le" => "ole", _ => "oge" }
-                self.push_scalar(self.fb.i1_to_i64(self.fb.fp_cmp_f64(pred, a, b)))
+                if mn == "F64Ne" {
+                    // IEEE-754 `a != b` (true on NaN) == `!(a == b)`
+                    let eq = self.fb.i1_to_i64(self.fb.fp_cmp_f64("oeq", a, b))
+                    self.push_scalar(self.fb.xor_i64(eq, self.fb.const_i64(1)))
+                } else {
+                    let pred = match mn { "F64Eq" => "oeq", "F64Lt" => "olt", "F64Gt" => "ogt", "F64Le" => "ole", _ => "oge" }
+                    self.push_scalar(self.fb.i1_to_i64(self.fb.fp_cmp_f64(pred, a, b)))
+                }
                 true
             }
             "F64ConvertI64S" => {
@@ -1042,11 +1068,31 @@ impl WasmLower {
                 let p = self.fb.ptr_add_imm(self.fp_frame_ptr, op.imm)
                 Ok(self.fb.load_mem_ptr(p, w, false))
             }
+            OperandKind.FpAddr => {
+                let p = self.fb.ptr_add_imm(self.fp_frame_ptr, op.imm)
+                Ok(self.fb.bitcast("i64", p))
+            }
+            OperandKind.SpSlot => {
+                let (sp, _) = self.read_local("SP", line, mn)?
+                let addr = if op.imm != 0 { self.fb.add_i64(sp, self.fb.const_i64(op.imm)) } else { sp }
+                Ok(self.fb.load_mem_i64(addr, w, false))
+            }
+            OperandKind.SpAddr => {
+                let (sp, _) = self.read_local("SP", line, mn)?
+                Ok(if op.imm != 0 { self.fb.add_i64(sp, self.fb.const_i64(op.imm)) } else { sp })
+            }
             OperandKind.SymAddr => {
                 let sym = sanitize_kir_sym(op.reg, op.is_local, self.ctx.pkg_prefix)
                 self.data_refs.push(sym)
                 let base = self.fb.sym_addr_i64(sym)
                 Ok(if op.imm != 0 { self.fb.add_i64(base, self.fb.const_i64(op.imm)) } else { base })
+            }
+            OperandKind.SymRef => {
+                let sym = sanitize_kir_sym(op.reg, op.is_local, self.ctx.pkg_prefix)
+                self.data_refs.push(sym)
+                let base = self.fb.sym_addr_i64(sym)
+                let addr = if op.imm != 0 { self.fb.add_i64(base, self.fb.const_i64(op.imm)) } else { base }
+                Ok(self.fb.load_mem_i64(addr, w, false))
             }
             OperandKind.MemAddr => {
                 let (base, _) = self.read_local(op.reg, line, mn)?
@@ -1057,27 +1103,32 @@ impl WasmLower {
                 let addr = if op.imm != 0 { self.fb.add_i64(base, self.fb.const_i64(op.imm)) } else { base }
                 Ok(self.fb.load_mem_i64(addr, w, false))
             }
+            OperandKind.LabelRef => Ok(self.fb.const_i64(0))
             _ => Err(P9Error.lower(self.ctx.file_name, line, mn, f"unsupported Wasm MOV src {op.kind.name()}"))
         }
     }
 
     fn eval_pseudo_write(inout self, op Operand, w Int, val Int, line Int, mn Text) Result[Bool, P9Error] {
         match op.kind {
-            OperandKind.Reg => self.write_local(op.reg, val, self.fb.const_i64(0), line, mn)
+            OperandKind.Reg => self.write_local(op.reg, val, -1, line, mn)
             OperandKind.FpSlot => {
                 let p = self.fb.ptr_add_imm(self.fp_frame_ptr, op.imm)
                 self.fb.store_mem_ptr(p, val, w)
                 Ok(true)
             }
-            OperandKind.SymAddr => {
+            OperandKind.SpSlot => {
+                let (sp, _) = self.read_local("SP", line, mn)?
+                let addr = if op.imm != 0 { self.fb.add_i64(sp, self.fb.const_i64(op.imm)) } else { sp }
+                self.fb.store_mem_i64(addr, val, w)
+                Ok(true)
+            }
+            OperandKind.SymRef => {
                 let sym = sanitize_kir_sym(op.reg, op.is_local, self.ctx.pkg_prefix)
                 self.data_refs.push(sym)
                 let base = self.fb.sym_addr_i64(sym)
-                Ok(if op.imm != 0 { self.fb.add_i64(base, self.fb.const_i64(op.imm)) } else { base })
-            }
-            OperandKind.MemAddr => {
-                let (base, _) = self.read_local(op.reg, line, mn)?
-                Ok(if op.imm != 0 { self.fb.add_i64(base, self.fb.const_i64(op.imm)) } else { base })
+                let addr = if op.imm != 0 { self.fb.add_i64(base, self.fb.const_i64(op.imm)) } else { base }
+                self.fb.store_mem_i64(addr, val, w)
+                Ok(true)
             }
             OperandKind.Mem => {
                 let (base, _) = self.read_local(op.reg, line, mn)?
@@ -1126,30 +1177,62 @@ impl WasmLower {
 
     fn lower_tailjump(inout self, target Operand, inout mb KirModuleBuilder) Result[Bool, P9Error] {
         let callee_sym = sanitize_kir_sym(target.reg, target.is_local, self.ctx.pkg_prefix)
-        var ptys List[KirTy] = []
-        var rtys List[KirTy] = []
-        var cargs List[Int] = []
-        var pi = 0
-        while pi < len(self.sig.params) {
-            ptys.push(self.sig.params[pi].ty)
-            let raw = if self.sig.abi == GoAbi.Abi0 {
-                let p = self.fb.ptr_add_imm(self.fp_frame_ptr, self.sig.params[pi].offset)
-                self.fb.load_mem_ptr(p, self.sig.params[pi].size, false)
-            } else {
-                let slo = self.ensure_local_lo(pi)
-                self.fb.load_slot_i64(slo)
+        match self.ctx.known_sigs.get(callee_sym) {
+            Some(csig) => {
+                var cargs List[Int] = []
+                var pi = 0
+                while pi < len(csig.params) {
+                    let ps = csig.params[pi]
+                    let raw = if self.sig.abi == GoAbi.Abi0 && pi < len(self.sig.params) {
+                        let p = self.fb.ptr_add_imm(self.fp_frame_ptr, ps.offset)
+                        self.fb.load_mem_ptr(p, ps.size, false)
+                    } else {
+                        let slo = self.ensure_local_lo(if pi < 16 { pi } else { 0 })
+                        self.fb.load_slot_i64(slo)
+                    }
+                    cargs.push(self.fb.coerce_i64_to_ty(raw, ps.ty))
+                    pi += 1
+                }
+                if abi_slot_tys_match(csig.rets, self.sig.rets) {
+                    self.fb.emit_tailcall(callee_sym, cargs)
+                } else {
+                    let rty = if len(csig.rets) > 0 { csig.rets[0].ty } else { KirTy.Void }
+                    let r = self.fb.emit_call(rty, callee_sym, cargs)
+                    if r >= 0 {
+                        let v64 = self.fb.coerce_ty_to_i64(r, rty)
+                        self.push_scalar(v64)
+                    }
+                    self.emit_epilogue_ret(false)
+                }
+                Ok(true)
             }
-            cargs.push(self.fb.coerce_i64_to_ty(raw, self.sig.params[pi].ty))
-            pi += 1
+            None => {
+                var ptys List[KirTy] = []
+                var rtys List[KirTy] = []
+                var cargs List[Int] = []
+                var pi = 0
+                while pi < len(self.sig.params) {
+                    ptys.push(self.sig.params[pi].ty)
+                    let raw = if self.sig.abi == GoAbi.Abi0 {
+                        let p = self.fb.ptr_add_imm(self.fp_frame_ptr, self.sig.params[pi].offset)
+                        self.fb.load_mem_ptr(p, self.sig.params[pi].size, false)
+                    } else {
+                        let slo = self.ensure_local_lo(pi)
+                        self.fb.load_slot_i64(slo)
+                    }
+                    cargs.push(self.fb.coerce_i64_to_ty(raw, self.sig.params[pi].ty))
+                    pi += 1
+                }
+                var ri = 0
+                while ri < len(self.sig.rets) {
+                    rtys.push(self.sig.rets[ri].ty)
+                    ri += 1
+                }
+                mb.add_extern(KirExternDecl { name = callee_sym, param_tys = ptys, ret_tys = rtys, cc = "c", is_variadic = false })
+                self.fb.emit_tailcall(callee_sym, cargs)
+                Ok(true)
+            }
         }
-        var ri = 0
-        while ri < len(self.sig.rets) {
-            rtys.push(self.sig.rets[ri].ty)
-            ri += 1
-        }
-        mb.add_extern(KirExternDecl { name = callee_sym, param_tys = ptys, ret_tys = rtys, cc = "c", is_variadic = false })
-        self.fb.emit_tailcall(callee_sym, cargs)
-        Ok(true)
     }
 }
 
@@ -1185,7 +1268,7 @@ pub fn lower_wasm_func(
     var local_lo List[Int] = []
     var local_hi List[Int] = []
     var li = 0
-    while li < 36 {
+    while li < 41 {
         local_lo.push(-1)
         local_hi.push(-1)
         li += 1

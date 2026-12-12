@@ -13,25 +13,32 @@ import std.text
 import core.*
 
 record Amd64Lower {
-    ctx          LowerContext
-    arch         Arch
-    is_32bit     Bool
-    td           TextDecl
-    sig          FuncSig
-    fb           KirFuncBuilder
-    gpr_slots    List[Int] // 16 slots (AX=0, CX=1, DX=2, BX=3, SP=4, BP=5, SI=6, DI=7, R8..R15=8..15)
-    xmm_lo       List[Int] // 16 slots (X0..X15 low 64b)
-    xmm_hi       List[Int] // 16 slots (X0..X15 high 64b)
-    tls_slot     Int       // i64 holding virtual TLS/FS/GS base pointer
-    fp_frame_ptr Int       // ptr<as0> for ABI0 FP frame (-1 if ABIInternal)
-    flag_zf      Int       // ZF (zero)
-    flag_sf      Int       // SF (sign)
-    flag_cf      Int       // CF (carry / borrow)
-    flag_of      Int       // OF (signed overflow)
-    label_to_bb  collections.Map[Text, Int]
-    inst_to_bb   collections.Map[Int, Int]
-    insts        List[AsmInst]
-    data_refs    List[Text]
+    ctx           LowerContext
+    arch          Arch
+    is_32bit      Bool
+    td            TextDecl
+    sig           FuncSig
+    fb            KirFuncBuilder
+    gpr_slots     List[Int] // 16 slots (AX=0, CX=1, DX=2, BX=3, SP=4, BP=5, SI=6, DI=7, R8..R15=8..15)
+    xmm_lo        List[Int] // 16 slots (X0..X15 low 64b)
+    xmm_hi        List[Int] // 16 slots (X0..X15 high 64b)
+    ext_vec_slots List[Int] // lazy 32x8 64-bit lanes for X16..31 / Y0..31 / Z0..31
+    k_slots       List[Int] // lazy 8 AVX-512 opmask registers K0..K7
+    x87_slots     List[Int] // lazy 8 x87 FP stack slots ST0..ST7
+    x87_cw_slot   Int       // lazy x87 control word slot
+    x87_sw_slot   Int       // lazy x87 status word slot
+    tls_slot      Int       // i64 holding virtual TLS/FS/GS base pointer
+    fp_frame_ptr  Int       // ptr<as0> for ABI0 FP frame
+    flag_zf       Int       // ZF (zero)
+    flag_sf       Int       // SF (sign)
+    flag_cf       Int       // CF (carry / borrow)
+    flag_of       Int       // OF (signed overflow)
+    df_is_neg     Bool      // x86 Direction Flag (CLD=false, STD=true)
+    pending_rep   Int       // 0=none, 1=REP/REPE, 2=REPN/REPNE
+    label_to_bb   collections.Map[Text, Int]
+    inst_to_bb    collections.Map[Int, Int]
+    insts         List[AsmInst]
+    data_refs     List[Text]
 }
 
 impl Amd64Lower {
@@ -75,6 +82,9 @@ impl Amd64Lower {
     }
 
     fn read_gpr(inout self, name Text, op_width Int, line Int, mn Text) Result[Int, P9Error] {
+        if name == "TLS" || name == "FS" || name == "GS" {
+            return Ok(self.fb.load_slot_i64(self.tls_slot))
+        }
         let info = amd64_gpr_info(name)
         if info.idx < 0 {
             return Err(P9Error.lower(self.ctx.file_name, line, mn, f"unknown AMD64 GPR `{name}`"))
@@ -84,6 +94,10 @@ impl Amd64Lower {
     }
 
     fn write_gpr(inout self, name Text, op_width Int, val Int, line Int, mn Text) Result[Bool, P9Error] {
+        if name == "TLS" || name == "FS" || name == "GS" {
+            self.fb.store_slot_i64(self.tls_slot, val)
+            return Ok(true)
+        }
         let info = amd64_gpr_info(name)
         if info.idx < 0 {
             return Err(P9Error.lower(self.ctx.file_name, line, mn, f"unknown AMD64 dest GPR `{name}`"))
@@ -114,9 +128,11 @@ impl Amd64Lower {
     fn eval_mem_addr(inout self, op Operand, line Int, mn Text) Result[Int, P9Error] {
         match op.kind {
             OperandKind.Mem => {
-                var addr = self.read_gpr(op.reg, 8, line, mn)?
-                if op.imm != 0 {
-                    addr = self.fb.add_i64(addr, self.fb.const_i64(op.imm))
+                var addr = if op.reg.len() > 0 {
+                    let b = self.read_gpr(op.reg, 8, line, mn)?
+                    if op.imm != 0 { self.fb.add_i64(b, self.fb.const_i64(op.imm)) } else { b }
+                } else {
+                    self.fb.const_i64(op.imm)
                 }
                 if op.reg2.len() > 0 {
                     var idx_v = self.read_gpr(op.reg2, 8, line, mn)?
@@ -146,22 +162,32 @@ impl Amd64Lower {
                 }
             }
             OperandKind.TlsMem => {
-                let tls = self.fb.load_slot_i64(self.tls_slot)
-                if op.imm != 0 {
-                    Ok(self.fb.add_i64(tls, self.fb.const_i64(op.imm)))
-                } else {
-                    Ok(tls)
+                var addr = self.fb.load_slot_i64(self.tls_slot)
+                if op.reg2.len() > 0 {
+                    let b = self.read_gpr(op.reg2, 8, line, mn)?
+                    addr = self.fb.add_i64(addr, b)
                 }
+                if op.imm != 0 {
+                    addr = self.fb.add_i64(addr, self.fb.const_i64(op.imm))
+                }
+                Ok(addr)
             }
             OperandKind.SymRef => {
                 let sym = sanitize_kir_sym(op.reg, op.is_local, self.ctx.pkg_prefix)
                 self.data_refs.push(sym)
-                let base = self.fb.sym_addr_i64(sym)
+                var addr = self.fb.sym_addr_i64(sym)
                 if op.imm != 0 {
-                    Ok(self.fb.add_i64(base, self.fb.const_i64(op.imm)))
-                } else {
-                    Ok(base)
+                    addr = self.fb.add_i64(addr, self.fb.const_i64(op.imm))
                 }
+                if op.reg2.len() > 0 {
+                    var idx_v = self.read_gpr(op.reg2, 8, line, mn)?
+                    if op.scale == 2 { idx_v = self.fb.shl_i64_imm(idx_v, 1) }
+                    else if op.scale == 4 { idx_v = self.fb.shl_i64_imm(idx_v, 2) }
+                    else if op.scale == 8 { idx_v = self.fb.shl_i64_imm(idx_v, 3) }
+                    else if op.scale > 1 { idx_v = self.fb.mul_i64(idx_v, self.fb.const_i64(op.scale)) }
+                    addr = self.fb.add_i64(addr, idx_v)
+                }
+                Ok(addr)
             }
             OperandKind.Imm => {
                 // Absolute memory literal e.g. `MOVL $0xf1, 0xf1` (crash stub)
@@ -321,7 +347,7 @@ impl Amd64Lower {
         let z0 = self.fb.const_i64(0)
         let c1 = self.fb.const_i64(1)
         match cond {
-            "EQ" | "Z" => Ok(self.fb.icmp("ne", self.fb.load_slot_i64(self.flag_zf), z0))
+            "EQ" | "E" | "Z" => Ok(self.fb.icmp("ne", self.fb.load_slot_i64(self.flag_zf), z0))
             "NE" | "NZ" => Ok(self.fb.icmp("eq", self.fb.load_slot_i64(self.flag_zf), z0))
             "B" | "CS" | "C" | "LO" => Ok(self.fb.icmp("ne", self.fb.load_slot_i64(self.flag_cf), z0))
             "AE" | "CC" | "NC" | "HS" => Ok(self.fb.icmp("eq", self.fb.load_slot_i64(self.flag_cf), z0))
@@ -502,10 +528,26 @@ impl Amd64Lower {
             }
             let src = ops[0]
             let dst = ops[1]
-            // Handle XMM moves (`MOVD AX, X0`, `MOVQ X0, AX`, `MOVQ (SI), X0`)
+            // Handle XMM & MMX moves (`MOVD AX, X0`, `MOVQ X0, AX`, `MOVQ (SI), X0`, `MOVQ (AX), M0`)
             let src_xmm = src.kind == OperandKind.Reg && amd64_xmm_index(src.reg) >= 0
             let dst_xmm = dst.kind == OperandKind.Reg && amd64_xmm_index(dst.reg) >= 0
+            let src_mmx = if src.kind == OperandKind.Reg { amd64_mmx_index(src.reg) } else { -1 }
+            let dst_mmx = if dst.kind == OperandKind.Reg { amd64_mmx_index(dst.reg) } else { -1 }
             let w = match mn { "MOVB" => 1, "MOVW" => 2, "MOVL" | "MOVD" => 4, _ => 8 }
+            if src_mmx >= 0 && dst_mmx >= 0 {
+                self.x87_write_st(dst_mmx, self.x87_read_st(src_mmx))
+                return Ok(true)
+            }
+            if dst_mmx >= 0 {
+                let v = self.read_op(src, w, line, mn)?
+                self.x87_write_st(dst_mmx, v)
+                return Ok(true)
+            }
+            if src_mmx >= 0 {
+                let v = self.x87_read_st(src_mmx)
+                discard self.write_op(dst, w, v, line, mn)?
+                return Ok(true)
+            }
             if src_xmm && dst_xmm {
                 let (lo, _) = self.read_xmm(src.reg, line, mn)?
                 discard self.write_xmm(dst.reg, lo, self.fb.const_i64(0), line, mn)?
@@ -948,6 +990,22 @@ impl Amd64Lower {
             if target.kind == OperandKind.SymRef {
                 return self.lower_amd64_tailjump(target, mb, line, mn)
             }
+            if target.kind == OperandKind.Reg && !self.label_to_bb.contains_key(target.reg) {
+                let fn_addr = self.read_gpr(target.reg, 8, line, mn)?
+                let r = self.fb.emit_call_indirect(KirTy.I64, fn_addr, [])
+                self.fb.store_slot_i64(self.gpr_slots[0], r)
+                self.emit_epilogue_ret()
+                return Ok(true)
+            }
+            if target.kind == OperandKind.Mem || target.kind == OperandKind.SpSlot
+                || target.kind == OperandKind.FpSlot {
+                let addr = self.eval_mem_addr(target, line, mn)?
+                let fn_addr = self.fb.load_mem_i64(addr, if self.is_32bit { 4 } else { 8 }, false)
+                let r = self.fb.emit_call_indirect(KirTy.I64, fn_addr, [])
+                self.fb.store_slot_i64(self.gpr_slots[0], r)
+                self.emit_epilogue_ret()
+                return Ok(true)
+            }
             let dst_bb = self.resolve_branch_bb(target, idx, line, mn)?
             self.fb.emit_jmp(dst_bb)
             return Ok(true)
@@ -967,8 +1025,14 @@ impl Amd64Lower {
             }
         }
 
-        // ---- 7. Scalar FP & Core SSE2 (`lower_amd64_vec.taut`) ----
+        // ---- 7. Scalar FP, Core SSE2, AVX/AVX-512/Crypto & x87 (`lower_amd64_vec.taut`, `lower_amd64_avx.taut`, `lower_x87.taut`) ----
         if self.lower_amd64_fp_sse(ins)? {
+            return Ok(true)
+        }
+        if self.lower_amd64_ext(ins, mb)? {
+            return Ok(true)
+        }
+        if self.lower_x87(ins)? {
             return Ok(true)
         }
 
@@ -992,7 +1056,7 @@ pure fn amd64_op_width(mn Text) Int {
 
 pure fn is_amd64_cond_name(c Text) Bool {
     match c {
-        "EQ" | "Z" | "NE" | "NZ" | "B" | "CS" | "C" | "LO"
+        "EQ" | "E" | "Z" | "NE" | "NZ" | "B" | "CS" | "C" | "LO"
             | "AE" | "CC" | "NC" | "HS" | "BE" | "LS" | "A" | "HI"
             | "L" | "LT" | "GE" | "LE" | "G" | "GT"
             | "S" | "MI" | "NS" | "PL" | "O" | "VS" | "NO" | "VC" => true
@@ -1073,10 +1137,8 @@ fn lower_x86_func(
     let flag_cf = fb.alloc_slot(8, 8)
     let flag_of = fb.alloc_slot(8, 8)
 
-    var fp_frame_ptr = -1
-    if sig.abi == GoAbi.Abi0 {
-        fp_frame_ptr = fb.alloc_slot(sig.fp_frame_bytes(), 8)
-    }
+    let fp_sz = if sig.abi == GoAbi.Abi0 { sig.fp_frame_bytes() } else { 64 }
+    let fp_frame_ptr = fb.alloc_slot(fp_sz, 8)
 
     let sp_top_ptr = fb.ptr_add_imm(raw_sp_buf, local_sz - 16)
     fb.store_slot_i64(gpr_slots[4], fb.bitcast("i64", sp_top_ptr))
@@ -1197,12 +1259,19 @@ fn lower_x86_func(
         gpr_slots,
         xmm_lo,
         xmm_hi,
+        ext_vec_slots = [],
+        k_slots = [],
+        x87_slots = [],
+        x87_cw_slot = -1,
+        x87_sw_slot = -1,
         tls_slot,
         fp_frame_ptr,
         flag_zf,
         flag_sf,
         flag_cf,
         flag_of,
+        df_is_neg = false,
+        pending_rep = 0,
         label_to_bb,
         inst_to_bb,
         insts,

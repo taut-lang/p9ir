@@ -1,0 +1,262 @@
+// arch/amd64/lower_x87.taut — 386 / x86 x87 Software FP Stack Lowerer
+//
+// Models the 8-entry x87 FPU stack (`ST(0)..ST(7)` / Go Plan 9 `F0..F7`) in IEEE-754 f64
+// using lazily allocated stack slots (zero overhead for non-x87 functions!), inspired by
+// `cpunion/p9ir`'s `x87_spec.go`:
+//   - Stack moves & constants: `FMOVD`, `FMOVDP`, `FMOVF`, `FMOVFP`, `FMOVV`, `FMOVVP`, `FLD1`, `FLDZ`, `FXCHD`
+//   - Control/Status words: `FLDCW`, `FSTCW`, `FSTSW` (tracks rounding mode bits 10..11!)
+//   - Arithmetic & rounding: `FADDD`/`FADDDP`, `FSUBD`/`FSUBDP`, `FMULD`/`FMULDP`, `FDIVD`/`FDIVDP`,
+//     `FABS`, `FCHS`, `FSQRT`, `FRNDINT` (respecting `FLDCW` rounding mode!)
+//   - Comparisons: `FTST`, `FUCOMI`/`FUCOMIP`, `FCOMI`/`FCOMIP`
+
+import core.*
+
+impl Amd64Lower {
+    fn ensure_x87_slots(inout self) {
+        if len(self.x87_slots) == 0 {
+            var i = 0
+            while i < 8 {
+                let sl = self.fb.alloc_slot(8, 8)
+                self.fb.store_slot_i64(sl, self.fb.const_i64(0))
+                self.x87_slots.push(sl)
+                i += 1
+            }
+            self.x87_cw_slot = self.fb.alloc_slot(8, 8)
+            self.x87_sw_slot = self.fb.alloc_slot(8, 8)
+            self.fb.store_slot_i64(self.x87_cw_slot, self.fb.const_i64(895)) // default CW = 0x037F
+            self.fb.store_slot_i64(self.x87_sw_slot, self.fb.const_i64(0))
+        }
+    }
+
+    fn x87_read_st(inout self, idx Int) Int {
+        self.ensure_x87_slots()
+        let p = idx & 7
+        self.fb.load_slot_i64(self.x87_slots[p])
+    }
+
+    fn x87_write_st(inout self, idx Int, bits Int) {
+        self.ensure_x87_slots()
+        let p = idx & 7
+        self.fb.store_slot_i64(self.x87_slots[p], bits)
+    }
+
+    fn x87_push(inout self, bits Int) {
+        self.ensure_x87_slots()
+        // Shift ST(6)->ST(7) .. ST(0)->ST(1), then write ST(0) = bits
+        var i = 7
+        while i > 0 {
+            let v = self.fb.load_slot_i64(self.x87_slots[i - 1])
+            self.fb.store_slot_i64(self.x87_slots[i], v)
+            i -= 1
+        }
+        self.fb.store_slot_i64(self.x87_slots[0], bits)
+    }
+
+    fn x87_pop(inout self) Int {
+        self.ensure_x87_slots()
+        let top = self.fb.load_slot_i64(self.x87_slots[0])
+        var i = 0
+        while i < 7 {
+            let v = self.fb.load_slot_i64(self.x87_slots[i + 1])
+            self.fb.store_slot_i64(self.x87_slots[i], v)
+            i += 1
+        }
+        self.fb.store_slot_i64(self.x87_slots[7], self.fb.const_i64(0))
+        top
+    }
+
+    fn lower_x87(inout self, ins AsmInst) Result[Bool, P9Error] {
+        let mn = ins.mnemonic
+        let ops = ins.operands
+        let nops = len(ops)
+        let line = ins.line
+
+        if mn == "FMOVD" || mn == "FMOVDP" || mn == "FMOVF" || mn == "FMOVFP" || mn == "FMOVV" || mn == "FMOVVP" {
+            if nops != 2 {
+                return Err(P9Error.lower(self.ctx.file_name, line, mn, "x87 FMOV requires 2 operands"))
+            }
+            let src = ops[0]
+            let dst = ops[1]
+            let is_pop = mn == "FMOVDP" || mn == "FMOVFP" || mn == "FMOVVP"
+            let is_f32 = mn == "FMOVF" || mn == "FMOVFP"
+            let is_i64 = mn == "FMOVV" || mn == "FMOVVP"
+            let src_st = if src.kind == OperandKind.Reg { amd64_x87_index(src.reg) } else { -1 }
+            let dst_st = if dst.kind == OperandKind.Reg { amd64_x87_index(dst.reg) } else { -1 }
+
+            // Memory/FloatImm -> F0 (push onto x87 stack!)
+            if dst_st >= 0 && src_st < 0 {
+                let bits = if src.kind == OperandKind.FloatImm {
+                    self.fb.const_f64_lit_bits(src.reg)
+                } else {
+                    let addr = self.eval_mem_addr(src, line, mn)?
+                    if is_f32 {
+                        self.fb.f32_to_f64_bits(self.fb.load_mem_i64(addr, 4, false))
+                    } else if is_i64 {
+                        self.fb.sitofp_f64(self.fb.load_mem_i64(addr, 8, false))
+                    } else {
+                        self.fb.load_mem_i64(addr, 8, false)
+                    }
+                }
+                self.x87_push(bits)
+                return Ok(true)
+            }
+            // F0 -> Memory (store, optionally pop!)
+            if src_st >= 0 && dst_st < 0 {
+                let bits = if is_pop { self.x87_pop() } else { self.x87_read_st(src_st) }
+                let addr = self.eval_mem_addr(dst, line, mn)?
+                if is_f32 {
+                    self.fb.store_mem_i64(addr, self.fb.f64_to_f32_bits(bits), 4)
+                } else if is_i64 {
+                    self.fb.store_mem_i64(addr, self.fb.fptosi_i64(bits), 8)
+                } else {
+                    self.fb.store_mem_i64(addr, bits, 8)
+                }
+                return Ok(true)
+            }
+            // Reg-to-Reg (`FMOVD F1, F0` / `FMOVDP F0, F1`)
+            if src_st >= 0 && dst_st >= 0 {
+                let bits = self.x87_read_st(src_st)
+                if is_pop {
+                    self.x87_write_st(dst_st, bits)
+                    discard self.x87_pop()
+                } else if dst_st == 0 {
+                    self.x87_push(bits)
+                } else {
+                    self.x87_write_st(dst_st, bits)
+                }
+                return Ok(true)
+            }
+        }
+        if mn == "FLD1" || mn == "FLDZ" {
+            let bits = if mn == "FLD1" { self.fb.const_i64(4607182418800017408) } else { self.fb.const_i64(0) }
+            self.x87_push(bits)
+            return Ok(true)
+        }
+        if mn == "FXCHD" {
+            let a = if nops >= 1 && ops[0].kind == OperandKind.Reg { amd64_x87_index(ops[0].reg) } else { 0 }
+            let b = if nops >= 2 && ops[1].kind == OperandKind.Reg { amd64_x87_index(ops[1].reg) } else { 1 }
+            let idx_a = if a >= 0 { a } else { 0 }
+            let idx_b = if b >= 0 { b } else { 1 }
+            let va = self.x87_read_st(idx_a)
+            let vb = self.x87_read_st(idx_b)
+            self.x87_write_st(idx_a, vb)
+            self.x87_write_st(idx_b, va)
+            return Ok(true)
+        }
+        if mn == "FLDCW" {
+            self.ensure_x87_slots()
+            if nops == 1 {
+                let addr = self.eval_mem_addr(ops[0], line, mn)?
+                let cw = self.fb.load_mem_i64(addr, 2, false)
+                self.fb.store_slot_i64(self.x87_cw_slot, cw)
+            }
+            return Ok(true)
+        }
+        if mn == "FSTCW" {
+            self.ensure_x87_slots()
+            if nops == 1 {
+                let cw = self.fb.load_slot_i64(self.x87_cw_slot)
+                let addr = self.eval_mem_addr(ops[0], line, mn)?
+                self.fb.store_mem_i64(addr, cw, 2)
+            }
+            return Ok(true)
+        }
+        if mn == "FSTSW" {
+            self.ensure_x87_slots()
+            let sw = self.fb.load_slot_i64(self.x87_sw_slot)
+            if nops == 1 {
+                discard self.write_op(ops[0], 2, sw, line, mn)?
+            } else {
+                self.write_gpr_idx(0, 2, false, sw)
+            }
+            return Ok(true)
+        }
+        if mn == "FABS" || mn == "FCHS" || mn == "FSQRT" || mn == "FRNDINT" {
+            let v = self.x87_read_st(0)
+            let res = if mn == "FABS" {
+                self.fb.fp_abs_f64(v)
+            } else if mn == "FCHS" {
+                self.fb.fp_neg_f64(v)
+            } else if mn == "FSQRT" {
+                self.fb.fp_sqrt_f64(v)
+            } else {
+                // FRNDINT: select rounding mode from CW bits 10..11 (0=nearest, 1=floor, 2=ceil, 3=trunc)!
+                let cw = self.fb.load_slot_i64(self.x87_cw_slot)
+                let rm = self.fb.and_i64(self.fb.lshr_i64_imm(cw, 10), self.fb.const_i64(3))
+                let r_near = self.fb.fp_unary_f64("frint", v)
+                let r_flr = self.fb.fp_unary_f64("ffloor", v)
+                let r_ceil = self.fb.fp_unary_f64("fceil", v)
+                let r_tr = self.fb.fp_unary_f64("ftrunc", v)
+                let is1 = self.fb.icmp("eq", rm, self.fb.const_i64(1))
+                let is2 = self.fb.icmp("eq", rm, self.fb.const_i64(2))
+                let is3 = self.fb.icmp("eq", rm, self.fb.const_i64(3))
+                let t1 = self.fb.select_i64(is1, r_flr, r_near)
+                let t2 = self.fb.select_i64(is2, r_ceil, t1)
+                self.fb.select_i64(is3, r_tr, t2)
+            }
+            self.x87_write_st(0, res)
+            return Ok(true)
+        }
+        if mn == "FADDD" || mn == "FADDDP" || mn == "FSUBD" || mn == "FSUBDP"
+            || mn == "FMULD" || mn == "FMULDP" || mn == "FDIVD" || mn == "FDIVDP"
+        {
+            let is_pop = mn.ends_with("DP")
+            let kop = if mn.starts_with("FADD") { "fadd" }
+            else if mn.starts_with("FSUB") { "fsub" }
+            else if mn.starts_with("FMUL") { "fmul" }
+            else { "fdiv" }
+            if nops == 2 {
+                let s_idx = if ops[0].kind == OperandKind.Reg { amd64_x87_index(ops[0].reg) } else { -1 }
+                let d_idx = if ops[1].kind == OperandKind.Reg { amd64_x87_index(ops[1].reg) } else { 0 }
+                let rhs = if s_idx >= 0 {
+                    self.x87_read_st(s_idx)
+                } else {
+                    let addr = self.eval_mem_addr(ops[0], line, mn)?
+                    self.fb.load_mem_i64(addr, 8, false)
+                }
+                let dst_i = if d_idx >= 0 { d_idx } else { 0 }
+                let lhs = self.x87_read_st(dst_i)
+                let r = self.fb.fp_binop_f64(kop, lhs, rhs)
+                self.x87_write_st(dst_i, r)
+                if is_pop { discard self.x87_pop() }
+                return Ok(true)
+            }
+            if nops == 1 {
+                let addr = self.eval_mem_addr(ops[0], line, mn)?
+                let rhs = self.fb.load_mem_i64(addr, 8, false)
+                let lhs = self.x87_read_st(0)
+                self.x87_write_st(0, self.fb.fp_binop_f64(kop, lhs, rhs))
+                if is_pop { discard self.x87_pop() }
+                return Ok(true)
+            }
+        }
+        if mn == "FTST" {
+            let a = self.x87_read_st(0)
+            let z = self.fb.const_i64(0)
+            let eq = self.fb.fp_cmp_f64("oeq", a, z)
+            let lt = self.fb.fp_cmp_f64("olt", a, z)
+            // Store x87 status word C3 (bit 14 = eq) and C0 (bit 8 = lt)
+            let c3 = self.fb.select_i64(eq, self.fb.const_i64(16384), z)
+            let c0 = self.fb.select_i64(lt, self.fb.const_i64(256), z)
+            self.fb.store_slot_i64(self.x87_sw_slot, self.fb.or_i64(c3, c0))
+            return Ok(true)
+        }
+        if mn == "FUCOMI" || mn == "FUCOMIP" || mn == "FCOMI" || mn == "FCOMIP" {
+            let a = self.x87_read_st(0)
+            let b_idx = if nops >= 2 && ops[1].kind == OperandKind.Reg { amd64_x87_index(ops[1].reg) }
+            else if nops >= 1 && ops[0].kind == OperandKind.Reg { amd64_x87_index(ops[0].reg) }
+            else { 1 }
+            let b = self.x87_read_st(if b_idx >= 0 { b_idx } else { 1 })
+            let eq = self.fb.fp_cmp_f64("oeq", a, b)
+            let lt = self.fb.fp_cmp_f64("olt", a, b)
+            let z0 = self.fb.const_i64(0)
+            self.fb.store_slot_i64(self.flag_zf, self.fb.i1_to_i64(eq))
+            self.fb.store_slot_i64(self.flag_cf, self.fb.i1_to_i64(lt))
+            self.fb.store_slot_i64(self.flag_sf, z0)
+            self.fb.store_slot_i64(self.flag_of, z0)
+            if mn == "FUCOMIP" || mn == "FCOMIP" { discard self.x87_pop() }
+            return Ok(true)
+        }
+        Ok(false)
+    }
+}

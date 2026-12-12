@@ -131,3 +131,43 @@ TEXT ·Compare8(SB),NOSPLIT,$0-24
 	SUB	T2, T3, A0
 	MOV	A0, ret+16(FP)
 	RET
+
+
+// =========================================================================
+// M2.2 RISC-V64 Zbb & RVV 1.0 Routines
+// =========================================================================
+
+// RV64 Zbb ANDN: (~a) & b (proved == ARM64 BIC == AMD64 ANDNQ == Wasm!)
+TEXT ·Andn64(SB),NOSPLIT,$0-24
+	MOV	a+0(FP), A0
+	MOV	b+8(FP), A1
+	ANDN	A0, A1, A0
+	MOV	A0, ret+16(FP)
+	RET
+
+// RV64 Zbb RORI $19: ROR64(x, 19) (proved == AMD64 BMI2 RORXQ!)
+TEXT ·Rorx19_64(SB),NOSPLIT,$0-16
+	MOV	x+0(FP), A0
+	RORI	$19, A0, A0
+	MOV	A0, ret+8(FP)
+	RET
+
+// RVV 1.0 VIDV + VMSNEVX + VFIRSTM: first non-zero byte of index vector [0, 1] is byte 4!
+TEXT ·RvVidFirstNonZero(SB),NOSPLIT,$0-8
+	VIDV	V0
+	VMSNEVX	$0, V0, V1
+	VFIRSTM	V1, A0
+	MOV	A0, ret+0(FP)
+	RET
+
+// RVV 1.0 VMVVX + VMV4RV + VMSEQVV + VCPOPM: count equal bytes across 64-bit vectors!
+TEXT ·RvVmv4rEqualBytes(SB),NOSPLIT,$0-24
+	MOV	a+0(FP), A0
+	MOV	b+8(FP), A1
+	VMVVX	A0, V0
+	VMV4RV	V0, V4
+	VMVVX	A1, V8
+	VMSEQVV	V4, V8, V12
+	VCPOPM	V12, A0
+	MOV	A0, ret+16(FP)
+	RET

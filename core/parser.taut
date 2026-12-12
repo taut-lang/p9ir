@@ -333,11 +333,25 @@ impl Parser {
                     return Ok(Operand.make_sp_addr(nm, off))
                 }
             }
-            // Float immediate `$(0.0)` or `$0.0` or `$(-1.5)`
+            // Float immediate `$(0.0)` or `$0.0` or `$-1.5` or `$(-1.5)`
             if nxt.kind == P9TokKind.FloatLit {
                 self.pos += 1
                 var fo = Operand.empty(OperandKind.FloatImm)
                 fo.reg = nxt.text
+                return Ok(fo)
+            }
+            if nxt.kind == P9TokKind.Minus && self.peek_at(1).kind == P9TokKind.FloatLit {
+                self.pos += 1
+                let ft = self.advance()
+                var fo = Operand.empty(OperandKind.FloatImm)
+                fo.reg = f"-{ft.text}"
+                return Ok(fo)
+            }
+            if nxt.kind == P9TokKind.Plus && self.peek_at(1).kind == P9TokKind.FloatLit {
+                self.pos += 1
+                let ft = self.advance()
+                var fo = Operand.empty(OperandKind.FloatImm)
+                fo.reg = ft.text
                 return Ok(fo)
             }
             if nxt.kind == P9TokKind.LParen {
@@ -356,6 +370,21 @@ impl Parser {
                     fo.reg = f"-{p2.text}"
                     return Ok(fo)
                 }
+            }
+            if nxt.kind == P9TokKind.IntLit && self.peek_at(1).kind == P9TokKind.Dot {
+                self.pos += 2
+                var fo = Operand.empty(OperandKind.FloatImm)
+                fo.reg = f"{nxt.text}.0"
+                return Ok(fo)
+            }
+            if nxt.kind == P9TokKind.Minus && self.peek_at(1).kind == P9TokKind.IntLit
+                && self.peek_at(2).kind == P9TokKind.Dot
+            {
+                let num_t = self.peek_at(1)
+                self.pos += 3
+                var fo = Operand.empty(OperandKind.FloatImm)
+                fo.reg = f"-{num_t.text}.0"
+                return Ok(fo)
             }
             // Integer constant expression `$const` OR address-of-mem `$off(REG)` (e.g. `MOVW $4(R13), R1`)
             let iv = self.parse_const_expr()?
@@ -451,9 +480,12 @@ impl Parser {
                 }
                 return self.parse_optional_mem_index(p1.text, 0)
             }
-            // Expression offset `(expr)(REG)`
+            // Expression offset `(expr)(REG)` OR absolute memory dereference `(expr)` (e.g. Windows `_INTERRUPT_TIME+time_hi1`)
             let off = self.parse_const_expr()?
-            return self.parse_mem_after_offset(off)
+            if self.peek().kind == P9TokKind.LParen {
+                return self.parse_mem_after_offset(off)
+            }
+            return Ok(Operand.make_mem("", off, "", 1))
         }
 
         // 4. Numeric offset leading a memory / PC-relative operand: `8(R0)`, `-16(SI)(BX*1)`, `2(PC)`
@@ -478,7 +510,25 @@ impl Parser {
                 discard self.expect(P9TokKind.LParen, "`(`")?
                 discard self.expect(P9TokKind.Ident, "`SB`")?
                 discard self.expect(P9TokKind.RParen, "`)`")?
-                return Ok(Operand.make_sym_ref(sym, is_local, off, abi))
+                var so = Operand.make_sym_ref(sym, is_local, off, abi)
+                // Optional indexed symbol memory: `masks<>(SB)(BX*8)`
+                if self.peek().kind == P9TokKind.LParen {
+                    self.pos += 1
+                    let idx_tok = self.expect(P9TokKind.Ident, "index register")?
+                    var scale = 1
+                    if self.peek().kind == P9TokKind.Star {
+                        self.pos += 1
+                        scale = self.parse_const_expr()?
+                    } else if self.peek().kind == P9TokKind.Shl {
+                        self.pos += 1
+                        let sh = self.parse_const_expr()?
+                        scale = 1 << (sh & 3)
+                    }
+                    discard self.expect(P9TokKind.RParen, "`)`")?
+                    so.reg2 = idx_tok.text
+                    so.scale = scale
+                }
+                return Ok(so)
             }
             if base_tag == "TLS" || base_tag == "FS" || base_tag == "GS" {
                 discard self.advance()
@@ -512,15 +562,15 @@ impl Parser {
                 if breg.text == "FP" {
                     return Ok(Operand.make_fp(nm, off))
                 }
+                if self.peek().kind == P9TokKind.LParen {
+                    return self.parse_optional_mem_index("SP", off)
+                }
                 return Ok(Operand.make_sp(nm, off))
             }
-            // Symbolic offset before `(REG)` e.g. `machTimebaseInfo_numer(RSP)` or `g_m(g)`
-            if self.peek_at(1).kind == P9TokKind.LParen && self.peek_at(2).kind == P9TokKind.Ident
-                && self.peek_at(3).kind == P9TokKind.RParen {
-                let sym_off_tok = self.advance()
-                let off_v = lookup_known_const(sym_off_tok.text)
-                let final_off = if off_v >= 0 { off_v } else { 0 }
-                return self.parse_mem_after_offset(final_off)
+            // Symbolic offset sum before `(REG)` e.g. `machTimebaseInfo_numer(RSP)`, `g_m(g)`, `g_sched+gobuf_pc(g)`
+            if self.lookahead_sym_offset_mem() {
+                let off_v = self.parse_const_expr()?
+                return self.parse_mem_after_offset(off_v)
             }
 
             let id = self.advance()
@@ -573,6 +623,18 @@ impl Parser {
                 } else {
                     ro.imm = self.parse_const_expr()?
                 }
+                // ARM32 scaled-register-offset memory operand: `R3<<2(R12)` -> base=R12, idx=R3, scale=4
+                if sk == ShiftKind.Lsl && ro.reg2.len() == 0
+                    && self.peek().kind == P9TokKind.LParen
+                    && self.peek_at(1).kind == P9TokKind.Ident
+                    && self.peek_at(2).kind == P9TokKind.RParen
+                {
+                    self.pos += 1
+                    let base_t = self.advance()
+                    self.pos += 1
+                    let scale = 1 << (ro.imm & 3)
+                    return Ok(Operand.make_mem(base_t.text, 0, id.text, scale))
+                }
                 return Ok(ro)
             }
 
@@ -586,9 +648,56 @@ impl Parser {
         Err(P9Error.parse(self.file, t.line, f"unexpected token `{t.text}` in operand"))
     }
 
+    fn lookahead_sym_offset_mem(self) Bool {
+        // Matches `sym1 [ (+/- (sym|int))... ] ( REG )` where sym1 is NOT a plain register
+        var p = self.pos
+        if p >= len(self.toks) || self.toks[p].kind != P9TokKind.Ident {
+            return false
+        }
+        p += 1
+        while p < len(self.toks) {
+            let k = self.toks[p].kind
+            if k == P9TokKind.LParen {
+                if p + 2 < len(self.toks) && self.toks[p + 1].kind == P9TokKind.Ident
+                    && self.toks[p + 2].kind == P9TokKind.RParen
+                {
+                    let b = self.toks[p + 1].text
+                    return b != "SB" && b != "FP" && b != "SP" && b != "TLS" && b != "FS" && b != "GS"
+                }
+                return false
+            }
+            if k == P9TokKind.Plus || k == P9TokKind.Minus {
+                p += 1
+                if p < len(self.toks)
+                    && (self.toks[p].kind == P9TokKind.Ident || self.toks[p].kind == P9TokKind.IntLit) {
+                    p += 1
+                } else {
+                    return false
+                }
+            } else {
+                return false
+            }
+        }
+        false
+    }
+
     fn parse_mem_after_offset(inout self, off Int) Result[Operand, P9Error] {
         discard self.expect(P9TokKind.LParen, "`(`")?
         let base_tok = self.expect(P9TokKind.Ident, "base register")?
+        // Base-less scaled index operand: `-1(AX*2)` or `0(BX*8)`
+        if self.peek().kind == P9TokKind.Star || self.peek().kind == P9TokKind.Shl {
+            var scale = 1
+            if self.peek().kind == P9TokKind.Star {
+                self.pos += 1
+                scale = self.parse_const_expr()?
+            } else {
+                self.pos += 1
+                let sh = self.parse_const_expr()?
+                scale = 1 << (sh & 3)
+            }
+            discard self.expect(P9TokKind.RParen, "`)`")?
+            return Ok(Operand.make_mem("", off, base_tok.text, scale))
+        }
         discard self.expect(P9TokKind.RParen, "`)`")?
         if base_tok.text == "PC" {
             var po = Operand.empty(OperandKind.PcRel)
@@ -599,6 +708,9 @@ impl Parser {
             return Ok(Operand.make_fp("", off))
         }
         if base_tok.text == "SP" {
+            if self.peek().kind == P9TokKind.LParen {
+                return self.parse_optional_mem_index("SP", off)
+            }
             return Ok(Operand.make_sp("", off))
         }
         if base_tok.text == "TLS" || base_tok.text == "FS" || base_tok.text == "GS" {
@@ -611,7 +723,7 @@ impl Parser {
         if self.peek().kind != P9TokKind.LParen {
             return Ok(Operand.make_mem(base, off, "", 1))
         }
-        // Indexed memory `(R0)(R6)`, `-16(SI)(BX*1)`, `(R0)(R6<<3)`
+        // Indexed memory `(R0)(R6)`, `-16(SI)(BX*1)`, `(R0)(R6<<3)`, segment `0(CX)(FS)`, TLS `0(r)(TLS*1)`
         self.pos += 1
         let idx_tok = self.expect(P9TokKind.Ident, "index register")?
         var scale = 1
@@ -633,6 +745,11 @@ impl Parser {
             }
         }
         discard self.expect(P9TokKind.RParen, "`)`")?
+        if idx_tok.text == "TLS" || idx_tok.text == "FS" || idx_tok.text == "GS" {
+            var to = Operand.make_tls_mem(idx_tok.text, off)
+            to.reg2 = base
+            return Ok(to)
+        }
         Ok(Operand.make_mem(base, off, idx_tok.text, scale))
     }
 
@@ -716,6 +833,17 @@ impl Parser {
                 let real_mn = self.expect(P9TokKind.Ident, "instruction after LOCK")?
                 mn = real_mn.text
                 pending_lock = true
+            }
+            // Inline `REP`/`REPN` prefix (`REP; MOVSQ` or `REP MOVSQ`): emit prefix inst then real inst!
+            if (mn == "REP" || mn == "REPN" || mn == "REPE" || mn == "REPNE") && !self.at_stmt_end() {
+                items.push(AsmItem.make_inst(AsmInst {
+                            mnemonic = mn,
+                            operands = [],
+                            has_lock = false,
+                            line = mn_tok.line,
+                }))
+                let real_mn = self.expect(P9TokKind.Ident, "instruction after REP/REPN")?
+                mn = real_mn.text
             }
 
             var ops List[Operand] = []
@@ -961,7 +1089,13 @@ pure fn parse_extend_kind(s Text) ShiftKind {
 pub pure fn is_likely_reg_name(s Text) Bool {
     match s {
         // Common / ARM64 / ARM32 / RISC-V64 / Wasm special & Go aliases
-        "ZR" | "ZERO" | "RA" | "GP" | "TP" | "RSP" | "LR" | "g" | "FP" | "SP" | "SB" | "PC" | "CTXT" | "PC_B" => true
+        "ZR" | "ZERO" | "RA" | "GP" | "TP" | "RSP" | "LR" | "g" | "FP" | "SP" | "SB" | "PC" | "CTXT" | "PC_B"
+            | "PAUSE" | "RET0" | "RET1" | "RET2" | "RET3"
+            | "NZCV" | "FPSR" | "FPCR" | "CPSR" | "TLS" | "FS" | "GS" | "R18_PLATFORM" => true
+        // AVX-512 opmask, MMX, & x87 FP stack registers
+        "K0" | "K1" | "K2" | "K3" | "K4" | "K5" | "K6" | "K7"
+            | "M0" | "M1" | "M2" | "M3" | "M4" | "M5" | "M6" | "M7"
+            | "ST0" | "ST1" | "ST2" | "ST3" | "ST4" | "ST5" | "ST6" | "ST7" => true
         // AMD64 / 386 GPRs & sub-registers
         "AX" | "BX" | "CX" | "DX" | "SI" | "DI" | "BP"
             | "EAX" | "EBX" | "ECX" | "EDX" | "ESI" | "EDI" | "EBP" | "ESP"

@@ -1,0 +1,69 @@
+// arch/riscv64/lower_riscv64_vec.taut — Extended RVV 1.0 Vector Lowering (ChaCha8 / Segment Loads / Whole-Reg Moves)
+//
+// Lowers RVV 1.0 instructions used across Go 1.24–1.27 stdlib (`internal/chacha8rand/chacha8_riscv64.s`):
+//   - `VLSSEG4E32V`, `VLSSEG8E32V`: strided segment loads into 4 or 8 consecutive vector registers
+//   - `VIDV`: element index vector `[0, 1]` (SEW=32, VLMAX=64b = 2x32b lanes)
+//   - `VMV1RV`, `VMV2RV`, `VMV4RV`, `VMV8RV`: whole-register group moves
+
+import core.*
+
+impl Riscv64Lower {
+    fn lower_rvv_ext(inout self, mn Text, raw_mn Text, ops List[Operand], line Int) Result[Bool, P9Error] {
+        let nops = len(ops)
+        if mn == "VLSSEG4E32V" || mn == "VLSSEG8E32V" {
+            if nops != 3 || ops[2].kind != OperandKind.Reg {
+                return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "VLSSEG* requires (base), stride, Vd"))
+            }
+            let nf = if mn == "VLSSEG8E32V" { 8 } else { 4 }
+            let base = self.eval_mem_addr(ops[0], line, raw_mn)?
+            let stride = self.eval_scalar(ops[1], line, raw_mn)?
+            let vd_base = riscv64_vec_index(ops[2].reg)
+            if vd_base < 0 || vd_base + nf > 32 {
+                return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, f"invalid VLSSEG destination `{ops[2].reg}`"))
+            }
+            // VLMAX = 64 bits => 2 x 32-bit lanes per vector register:
+            //   lane 0 at `base + f * 4`, lane 1 at `base + stride + f * 4`
+            let base1 = self.fb.add_i64(base, stride)
+            var fi = 0
+            while fi < nf {
+                let off_v = self.fb.const_i64(fi * 4)
+                let a0 = if fi == 0 { base } else { self.fb.add_i64(base, off_v) }
+                let a1 = if fi == 0 { base1 } else { self.fb.add_i64(base1, off_v) }
+                let w0 = self.fb.zext32_i64(self.fb.load_mem_i64(a0, 4, false))
+                let w1 = self.fb.zext32_i64(self.fb.load_mem_i64(a1, 4, false))
+                let packed = self.fb.or_i64(w0, self.fb.shl_i64_imm(w1, 32))
+                self.fb.store_slot_i64(self.vec_slots[vd_base + fi], packed)
+                fi += 1
+            }
+            return Ok(true)
+        }
+        if mn == "VIDV" {
+            if nops != 1 || ops[0].kind != OperandKind.Reg {
+                return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "VIDV requires Vd"))
+            }
+            // SEW=32, 2 lanes in 64-bit register: lane0 = 0, lane1 = 1 -> `(1 << 32) | 0`
+            let idx_vec = self.fb.const_i64(4294967296)
+            discard self.write_vec(ops[0].reg, idx_vec, line, raw_mn)?
+            return Ok(true)
+        }
+        if mn == "VMV1RV" || mn == "VMV2RV" || mn == "VMV4RV" || mn == "VMV8RV" {
+            if nops != 2 || ops[0].kind != OperandKind.Reg || ops[1].kind != OperandKind.Reg {
+                return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "VMV*RV requires Vs, Vd"))
+            }
+            let cnt = match mn { "VMV1RV" => 1, "VMV2RV" => 2, "VMV4RV" => 4, _ => 8 }
+            let vs = riscv64_vec_index(ops[0].reg)
+            let vd = riscv64_vec_index(ops[1].reg)
+            if vs < 0 || vd < 0 || vs + cnt > 32 || vd + cnt > 32 {
+                return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "VMV*RV register group out of range"))
+            }
+            var k = 0
+            while k < cnt {
+                let v = self.fb.load_slot_i64(self.vec_slots[vs + k])
+                self.fb.store_slot_i64(self.vec_slots[vd + k], v)
+                k += 1
+            }
+            return Ok(true)
+        }
+        Ok(false)
+    }
+}

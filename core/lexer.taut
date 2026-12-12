@@ -439,9 +439,37 @@ pub pure fn lex_plan9(file Text, src Text) Result[List[P9Token], P9Error] {
                         i += 1
                         col += 1
                     }
+                    // Hex floating-point literal (e.g. `0xfffffffffffff800p0` or `0x1.fp-4`)
+                    var is_hex_float = false
+                    if i < n && (src.byte_at(i) as Int) == 46 {
+                        is_hex_float = true
+                        i += 1
+                        col += 1
+                        while i < n && (lex_is_hex(src.byte_at(i) as Int) || (src.byte_at(i) as Int) == 95) {
+                            i += 1
+                            col += 1
+                        }
+                    }
+                    if i < n && ((src.byte_at(i) as Int) == 112 || (src.byte_at(i) as Int) == 80) {
+                        is_hex_float = true
+                        i += 1
+                        col += 1
+                        if i < n && ((src.byte_at(i) as Int) == 43 || (src.byte_at(i) as Int) == 45) {
+                            i += 1
+                            col += 1
+                        }
+                        while i < n && lex_is_digit(src.byte_at(i) as Int) {
+                            i += 1
+                            col += 1
+                        }
+                    }
                     let txt = src[st..i]
-                    let iv = parse_uint_radix(txt, 2, 16)
-                    toks.push(P9Token { kind = P9TokKind.IntLit, text = txt, int_val = iv, line, col = start_col })
+                    if is_hex_float {
+                        toks.push(P9Token { kind = P9TokKind.FloatLit, text = txt, int_val = 0, line, col = start_col })
+                    } else {
+                        let iv = parse_uint_radix(txt, 2, 16)
+                        toks.push(P9Token { kind = P9TokKind.IntLit, text = txt, int_val = iv, line, col = start_col })
+                    }
                     continue
                 }
                 if nxt == 98 || nxt == 66 {

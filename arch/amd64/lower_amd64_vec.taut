@@ -56,8 +56,14 @@ impl Amd64Lower {
                 return Ok(true)
             }
             if dst_xmm {
-                let addr = self.eval_mem_addr(ops[0], line, mn)?
-                let bits = self.fb.load_mem_i64(addr, w, false)
+                let bits = if ops[0].kind == OperandKind.FloatImm {
+                    self.fb.const_f64_lit_bits(ops[0].reg)
+                } else if ops[0].kind == OperandKind.Imm {
+                    self.fb.const_i64(ops[0].imm)
+                } else {
+                    let addr = self.eval_mem_addr(ops[0], line, mn)?
+                    self.fb.load_mem_i64(addr, w, false)
+                }
                 discard self.write_xmm(ops[1].reg, bits, self.fb.const_i64(0), line, mn)?
                 return Ok(true)
             }
@@ -70,7 +76,15 @@ impl Amd64Lower {
         }
         if mn == "ADDSD" || mn == "SUBSD" || mn == "MULSD" || mn == "DIVSD" {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "SSE FP binop requires 2 operands")) }
-            let (s_lo, _) = self.read_xmm(ops[0].reg, line, mn)?
+            let s_lo = if ops[0].kind == OperandKind.Reg && amd64_xmm_index(ops[0].reg) >= 0 {
+                let (lo, _) = self.read_xmm(ops[0].reg, line, mn)?
+                lo
+            } else if ops[0].kind == OperandKind.FloatImm {
+                self.fb.const_f64_lit_bits(ops[0].reg)
+            } else {
+                let addr = self.eval_mem_addr(ops[0], line, mn)?
+                self.fb.load_mem_i64(addr, 8, false)
+            }
             let (d_lo, d_hi) = self.read_xmm(ops[1].reg, line, mn)?
             let kop = match mn { "ADDSD" => "fadd", "SUBSD" => "fsub", "MULSD" => "fmul", _ => "fdiv" }
             let res = self.fb.fp_binop_f64(kop, d_lo, s_lo)
@@ -155,7 +169,8 @@ impl Amd64Lower {
             if nops != 2 {
                 return Err(P9Error.lower(self.ctx.file_name, line, mn, "PXOR/PAND/POR requires 2 operands"))
             }
-            let (s_lo, s_hi) = self.read_xmm(ops[0].reg, line, mn)?
+            let s = self.read_vec_qwords(ops[0], 2, line, mn)?
+            let (s_lo, s_hi) = (s[0], s[1])
             let (d_lo, d_hi) = self.read_xmm(ops[1].reg, line, mn)?
             let (r_lo, r_hi) = match mn {
                 "PXOR" => (self.fb.xor_i64(d_lo, s_lo), self.fb.xor_i64(d_hi, s_hi))
@@ -167,7 +182,8 @@ impl Amd64Lower {
         }
         if mn == "PADDQ" || mn == "PSUBQ" {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "PADDQ/PSUBQ requires 2 operands")) }
-            let (s_lo, s_hi) = self.read_xmm(ops[0].reg, line, mn)?
+            let s = self.read_vec_qwords(ops[0], 2, line, mn)?
+            let (s_lo, s_hi) = (s[0], s[1])
             let (d_lo, d_hi) = self.read_xmm(ops[1].reg, line, mn)?
             let (r_lo, r_hi) = if mn == "PADDQ" {
                 (self.fb.add_i64(d_lo, s_lo), self.fb.add_i64(d_hi, s_hi))
@@ -179,7 +195,8 @@ impl Amd64Lower {
         }
         if mn == "PADDD" || mn == "PADDL" || mn == "PSUBL" {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "PADDL/PSUBL requires 2 operands")) }
-            let (s_lo, s_hi) = self.read_xmm(ops[0].reg, line, mn)?
+            let s = self.read_vec_qwords(ops[0], 2, line, mn)?
+            let (s_lo, s_hi) = (s[0], s[1])
             let (d_lo, d_hi) = self.read_xmm(ops[1].reg, line, mn)?
             let is_sub = mn == "PSUBL"
             let lo0 = self.fb.zext32_i64(if is_sub { self.fb.sub_i64(d_lo, s_lo) } else { self.fb.add_i64(d_lo, s_lo) })
@@ -211,7 +228,8 @@ impl Amd64Lower {
         }
         if mn == "PCMPEQB" {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "PCMPEQB requires 2 operands")) }
-            let (s_lo, s_hi) = self.read_xmm(ops[0].reg, line, mn)?
+            let s = self.read_vec_qwords(ops[0], 2, line, mn)?
+            let (s_lo, s_hi) = (s[0], s[1])
             let (d_lo, d_hi) = self.read_xmm(ops[1].reg, line, mn)?
             let r_lo = self.sse_cmpeq_bytes64(d_lo, s_lo)
             let r_hi = self.sse_cmpeq_bytes64(d_hi, s_hi)
@@ -227,7 +245,8 @@ impl Amd64Lower {
         }
         if mn == "PUNPCKLBW" {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "PUNPCKLBW requires 2 operands")) }
-            let (s_lo, _) = self.read_xmm(ops[0].reg, line, mn)?
+            let s = self.read_vec_qwords(ops[0], 2, line, mn)?
+            let s_lo = s[0]
             let (d_lo, _) = self.read_xmm(ops[1].reg, line, mn)?
             let m8 = self.fb.const_i64(255)
             var out_lo = self.fb.const_i64(0)
@@ -254,7 +273,8 @@ impl Amd64Lower {
         if mn == "PSHUFL" || mn == "PSHUFD" {
             if nops != 3 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "PSHUFL requires $imm, src, dst")) }
             let imm = ops[0].imm
-            let (s_lo, s_hi) = self.read_xmm(ops[1].reg, line, mn)?
+            let s = self.read_vec_qwords(ops[1], 2, line, mn)?
+            let (s_lo, s_hi) = (s[0], s[1])
             let d0 = self.fb.zext32_i64(s_lo)
             let d1 = self.fb.lshr_i64_imm(s_lo, 32)
             let d2 = self.fb.zext32_i64(s_hi)
@@ -398,6 +418,19 @@ impl Amd64Lower {
         line Int,
         mn Text
     ) Result[Bool, P9Error] {
+        if target.kind == OperandKind.Reg {
+            let fn_addr = self.read_gpr(target.reg, if self.is_32bit { 4 } else { 8 }, line, mn)?
+            let r = self.fb.emit_call_indirect(KirTy.I64, fn_addr, [])
+            self.fb.store_slot_i64(self.gpr_slots[0], r)
+            return Ok(true)
+        }
+        if target.kind == OperandKind.Mem || target.kind == OperandKind.SpSlot || target.kind == OperandKind.FpSlot {
+            let addr = self.eval_mem_addr(target, line, mn)?
+            let fn_addr = self.fb.load_mem_i64(addr, if self.is_32bit { 4 } else { 8 }, false)
+            let r = self.fb.emit_call_indirect(KirTy.I64, fn_addr, [])
+            self.fb.store_slot_i64(self.gpr_slots[0], r)
+            return Ok(true)
+        }
         if target.kind != OperandKind.SymRef {
             return Err(P9Error.lower(self.ctx.file_name, line, mn, "unsupported CALL target operand"))
         }
@@ -430,9 +463,35 @@ impl Amd64Lower {
             }
         }
         let callee_sym = sanitize_kir_sym(target.reg, target.is_local, self.ctx.pkg_prefix)
-        mb.add_extern(KirExternDecl { name = callee_sym, param_tys = [], ret_tys = [KirTy.I64], cc = "c", is_variadic = false })
-        let r = self.fb.emit_call(KirTy.I64, callee_sym, [])
-        self.fb.store_slot_i64(self.gpr_slots[0], r)
-        Ok(true)
+        match self.ctx.known_sigs.get(callee_sym) {
+            Some(csig) => {
+                var cargs List[Int] = []
+                var pi = 0
+                while pi < len(csig.params) {
+                    let ps = csig.params[pi]
+                    let raw = if ps.reg_idx >= 0 && ps.reg_idx < 16 {
+                        self.fb.load_slot_i64(self.gpr_slots[ps.reg_idx])
+                    } else if pi >= 0 && pi <= 8 {
+                        self.fb.load_slot_i64(self.gpr_slots[amd64_abi_internal_reg(pi)])
+                    } else {
+                        self.fb.const_i64(0)
+                    }
+                    cargs.push(self.fb.coerce_i64_to_ty(raw, ps.ty))
+                    pi += 1
+                }
+                let rty = if len(csig.rets) > 0 { csig.rets[0].ty } else { KirTy.Void }
+                let r = self.fb.emit_call(rty, callee_sym, cargs)
+                if r >= 0 {
+                    self.fb.store_slot_i64(self.gpr_slots[0], self.fb.coerce_ty_to_i64(r, rty))
+                }
+                Ok(true)
+            }
+            None => {
+                mb.add_extern(KirExternDecl { name = callee_sym, param_tys = [], ret_tys = [KirTy.I64], cc = "c", is_variadic = false })
+                let r = self.fb.emit_call(KirTy.I64, callee_sym, [])
+                self.fb.store_slot_i64(self.gpr_slots[0], r)
+                Ok(true)
+            }
+        }
     }
 }

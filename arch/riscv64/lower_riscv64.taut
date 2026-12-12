@@ -1075,6 +1075,9 @@ impl Riscv64Lower {
             discard self.write_vec(ops[1].reg, sc, line, raw_mn)?
             return Ok(true)
         }
+        if self.lower_rvv_ext(mn, raw_mn, ops, line)? {
+            return Ok(true)
+        }
 
         // ---- Fail-Closed Explicit UnsupportedOp (Feature-classified via OpSpec) ----
         let spec = lookup_op_spec(Arch.Riscv64, raw_mn)
@@ -1168,8 +1171,12 @@ impl Riscv64Lower {
     }
 
     fn lower_call(inout self, target Operand, inout mb KirModuleBuilder, line Int, mn Text) Result[Bool, P9Error] {
-        if target.kind == OperandKind.Reg {
-            let fn_addr = self.read_gpr(target.reg, line, mn)?
+        if target.kind == OperandKind.Reg || target.kind == OperandKind.Mem {
+            let fn_addr = if target.kind == OperandKind.Reg {
+                self.read_gpr(target.reg, line, mn)?
+            } else {
+                self.eval_mem_addr(target, line, mn)?
+            }
             let a0 = self.fb.load_slot_i64(self.gpr_slots[10])
             let a1 = self.fb.load_slot_i64(self.gpr_slots[11])
             let a2 = self.fb.load_slot_i64(self.gpr_slots[12])

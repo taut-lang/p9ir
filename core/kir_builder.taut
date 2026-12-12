@@ -137,6 +137,10 @@ impl KirFuncBuilder {
         self.bitcast("f64", iv)
     }
 
+    pub fn const_f64_lit_bits(inout self, lit Text) Int {
+        self.const_i64(parse_f64_lit_bits(lit))
+    }
+
     pub fn sym_addr_i64(inout self, sym Text) Int {
         let p = self.fresh_val()
         self.push_line(f"    %v{p} = sym_addr.ptr<as0> @{sym}\n")
@@ -1225,6 +1229,70 @@ pure fn kir_hex_digit(n Int) Text {
         4 => "4", 5 => "5", 6 => "6", 7 => "7"
         8 => "8", 9 => "9", 10 => "a", 11 => "b"
         12 => "c", 13 => "d", 14 => "e", _ => "f"
+    }
+}
+
+/// Parse a decimal, scientific, or C99/Go hexadecimal floating-point literal into its exact IEEE-754 64-bit bit pattern.
+pub pure fn parse_f64_lit_bits(s Text) Int {
+    let neg = s.starts_with("-")
+    let body = if neg { s[1..s.len()] } else if s.starts_with("+") { s[1..s.len()] } else { s }
+    if body.starts_with("0x") || body.starts_with("0X") {
+        let n = body.len()
+        var i = 2
+        var mant Float = 0.0
+        var frac_bits = 0
+        var in_frac = false
+        while i < n {
+            let b = body.byte_at(i) as Int
+            if b == 112 || b == 80 {
+                i += 1
+                break
+            }
+            if b == 46 {
+                in_frac = true
+                i += 1
+                continue
+            }
+            let d = if b >= 48 && b <= 57 { b - 48 }
+            else if b >= 97 && b <= 102 { b - 87 }
+            else if b >= 65 && b <= 70 { b - 55 }
+            else { -1 }
+            if d >= 0 {
+                mant = mant * 16.0 + (d as Float)
+                if in_frac { frac_bits += 4 }
+            }
+            i += 1
+        }
+        var exp_neg = false
+        if i < n && (body.byte_at(i) as Int) == 45 {
+            exp_neg = true
+            i += 1
+        } else if i < n && (body.byte_at(i) as Int) == 43 {
+            i += 1
+        }
+        var exp_val = 0
+        while i < n {
+            let b = body.byte_at(i) as Int
+            if b >= 48 && b <= 57 {
+                exp_val = exp_val * 10 + (b - 48)
+            }
+            i += 1
+        }
+        var p2 = (if exp_neg { 0 - exp_val } else { exp_val }) - frac_bits
+        while p2 > 0 {
+            mant = mant * 2.0
+            p2 -= 1
+        }
+        while p2 < 0 {
+            mant = mant * 0.5
+            p2 += 1
+        }
+        let f = if neg { 0.0 - mant } else { mant }
+        return f.to_bits() as Int
+    }
+    match s.parse_float() {
+        Ok(f) => f.to_bits() as Int
+        Err(_) => 0
     }
 }
 

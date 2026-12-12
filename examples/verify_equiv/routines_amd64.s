@@ -151,3 +151,114 @@ TEXT ·Compare8(SB),NOSPLIT,$0-24
 	CMOVQB	R8, DX
 	MOVQ	DX, ret+16(FP)
 	RET
+
+
+// =========================================================================
+// M2.2 AMD64 AVX-512, AVX2, BMI1/BMI2 & Bit-Test Routines
+// =========================================================================
+
+// Go 1.26 AVX-512 VPTERNLOGQ $0x96: a ^ b ^ c (proved == ARM64 SHA3 VEOR3!)
+TEXT ·Xor3_64(SB),NOSPLIT,$0-32
+	MOVQ	a+0(FP), X0
+	MOVQ	b+8(FP), X1
+	MOVQ	c+16(FP), X2
+	VPTERNLOGQ	$0x96, X2, X1, X0
+	MOVQ	X0, AX
+	MOVQ	AX, ret+24(FP)
+	RET
+
+// Go 1.26 AVX-512 VPTERNLOGQ $0xB4: a ^ (b & ~c) (proved == ARM64 SHA3 VBCAX!)
+TEXT ·Bcax64(SB),NOSPLIT,$0-32
+	MOVQ	a+0(FP), X0
+	MOVQ	b+8(FP), X1
+	MOVQ	c+16(FP), X2
+	VPTERNLOGQ	$0xB4, X2, X1, X0
+	MOVQ	X0, AX
+	MOVQ	AX, ret+24(FP)
+	RET
+
+// Go 1.26 AVX-512 VPTERNLOGQ $0xE8: SHA-256 Majority (a&b)|(a&c)|(b&c)
+TEXT ·TernlogMaj64(SB),NOSPLIT,$0-32
+	MOVQ	a+0(FP), X0
+	MOVQ	b+8(FP), X1
+	MOVQ	c+16(FP), X2
+	VPTERNLOGQ	$0xE8, X2, X1, X0
+	MOVQ	X0, AX
+	MOVQ	AX, ret+24(FP)
+	RET
+
+// Go 1.26 AVX-512 VPTERNLOGQ $0xCA: SHA-256 Choose (a&b)^(~a&c)
+TEXT ·TernlogCh64(SB),NOSPLIT,$0-32
+	MOVQ	a+0(FP), X0
+	MOVQ	b+8(FP), X1
+	MOVQ	c+16(FP), X2
+	VPTERNLOGQ	$0xCA, X2, X1, X0
+	MOVQ	X0, AX
+	MOVQ	AX, ret+24(FP)
+	RET
+
+// BMI1 ANDNQ: (~a) & b (proved == ARM64 BIC == RV64 Zbb ANDN == Wasm!)
+TEXT ·Andn64(SB),NOSPLIT,$0-24
+	MOVQ	a+0(FP), AX
+	MOVQ	b+8(FP), CX
+	ANDNQ	AX, CX, AX
+	MOVQ	AX, ret+16(FP)
+	RET
+
+// BMI2 RORXQ $19: ROR64(x, 19) (proved == RV64 Zbb RORI!)
+TEXT ·Rorx19_64(SB),NOSPLIT,$0-16
+	MOVQ	x+0(FP), AX
+	RORXQ	$19, AX, AX
+	MOVQ	AX, ret+8(FP)
+	RET
+
+// BTQ + SETCS: (x >> (k & 63)) & 1
+TEXT ·BitTest64(SB),NOSPLIT,$0-24
+	MOVQ	x+0(FP), AX
+	MOVQ	k+8(FP), CX
+	XORQ	DX, DX
+	BTQ	CX, AX
+	SETCS	DL
+	MOVQ	DX, ret+16(FP)
+	RET
+
+// BTSQ: x | (1 << (k & 63))
+TEXT ·BitSet64(SB),NOSPLIT,$0-24
+	MOVQ	x+0(FP), AX
+	MOVQ	k+8(FP), CX
+	BTSQ	CX, AX
+	MOVQ	AX, ret+16(FP)
+	RET
+
+// BTRQ: x & ~(1 << (k & 63))
+TEXT ·BitReset64(SB),NOSPLIT,$0-24
+	MOVQ	x+0(FP), AX
+	MOVQ	k+8(FP), CX
+	BTRQ	CX, AX
+	MOVQ	AX, ret+16(FP)
+	RET
+
+// IMUL3Q $42: x * 42
+TEXT ·Imul3Const64(SB),NOSPLIT,$0-16
+	MOVQ	x+0(FP), AX
+	IMUL3Q	$42, AX, AX
+	MOVQ	AX, ret+8(FP)
+	RET
+
+// AVX2 VPADDD: packed 2x32-bit lane add
+TEXT ·Paddd2_64(SB),NOSPLIT,$0-24
+	MOVQ	a+0(FP), X0
+	MOVQ	b+8(FP), X1
+	VPADDD	X1, X0, X2
+	MOVQ	X2, AX
+	MOVQ	AX, ret+16(FP)
+	RET
+
+// Go 1.26 AVX-512 VPCMPUQ + KMOVQ: 64-bit lane equality into opmask K1
+TEXT ·VpcmpuqEq(SB),NOSPLIT,$0-24
+	MOVQ	a+0(FP), X0
+	MOVQ	b+8(FP), X1
+	VPCMPUQ	$0, X1, X0, K1
+	KMOVQ	K1, AX
+	MOVQ	AX, ret+16(FP)
+	RET

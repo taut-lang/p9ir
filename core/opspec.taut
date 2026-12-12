@@ -229,8 +229,8 @@ pure fn lookup_arm64_spec(mn Text) OpSpec {
         }
         "WORD" => OpSpec.make(OpFamily.System, KirSemOp.AsmWord, 4, FL_NONE, FL_NONE, FEAT_BASE, false)
         "SVC" => OpSpec.make(OpFamily.System, KirSemOp.Syscall, 8, FL_NONE, FL_NONE, FEAT_BASE, false)
-        "DMB" | "DSB" | "ISB" => OpSpec.make(OpFamily.Atomic, KirSemOp.Barrier, 0, FL_NONE, FL_NONE, FEAT_ATOMICS, false)
-        "MRS" => OpSpec.make(OpFamily.System, KirSemOp.Copy, 8, FL_NONE, FL_NONE, FEAT_BASE, false)
+        "DMB" | "DSB" | "ISB" | "DC" | "SB" => OpSpec.make(OpFamily.Atomic, KirSemOp.Barrier, 0, FL_NONE, FL_NONE, FEAT_ATOMICS, false)
+        "MRS" | "MSR" | "MRS_TPIDR_R0" => OpSpec.make(OpFamily.System, KirSemOp.Copy, 8, FL_NONE, FL_NONE, FEAT_BASE, false)
 
         // Moves / Loads / Stores / Pairs / Extends
         "MOVD" | "MOVK" | "MOVKW" | "LDP" | "STP" | "ADR" | "ADRP" => {
@@ -332,8 +332,9 @@ pure fn lookup_arm64_spec(mn Text) OpSpec {
         }
 
         // Scalar FP & Core NEON
-        "FMOVD" | "FMOVS" => OpSpec.make(OpFamily.Fp, KirSemOp.Copy, 8, FL_NONE, FL_NONE, FEAT_FP, false)
-        "FADDD" | "FSUBD" | "FMULD" | "FDIVD" | "FADDS" | "FSUBS" | "FMULS" | "FDIVS" => {
+        "FMOVD" | "FMOVS" | "FLDPD" | "FSTPD" => OpSpec.make(OpFamily.Fp, KirSemOp.Copy, 8, FL_NONE, FL_NONE, FEAT_FP, false)
+        "FADDD" | "FSUBD" | "FMULD" | "FDIVD" | "FADDS" | "FSUBS" | "FMULS" | "FDIVS"
+            | "FMADDD" | "FMSUBD" | "FNMSUBD" | "FNMULD" | "FMAXD" | "FMIND" | "FCSELD" => {
             OpSpec.make(OpFamily.Fp, KirSemOp.FpBin, 8, FL_NONE, FL_NONE, FEAT_FP, false)
         }
         "FSQRTD" | "FABSD" | "FNEGD" | "FRINTMD" | "FRINTPD" | "FRINTZD" | "FRINTND" => {
@@ -343,18 +344,23 @@ pure fn lookup_arm64_spec(mn Text) OpSpec {
         "SCVTFD" | "UCVTFD" | "FCVTZSD" | "FCVTZUD" | "FCVTSD" | "FCVTDS" => {
             OpSpec.make(OpFamily.Fp, KirSemOp.FpConv, 8, FL_NONE, FL_NONE, FEAT_FP, false)
         }
-        "VLD1" | "VST1" | "VMOV" | "VDUP" | "VCMEQ" | "VAND" | "VORR" | "VEOR" | "VADD" | "VSUB"
-            | "VADDP" | "VUADDLV" | "VREV32" | "VREV64" | "VCNT" | "VSHL" | "VUSHR" | "VEXT" | "VTBL" => {
+        "VLD1" | "VST1" | "VLD1R" | "VLD4R" | "VMOV" | "VMOVS" | "VMOVD" | "VMOVQ" | "VDUP"
+            | "VCMEQ" | "VAND" | "VORR" | "VEOR" | "VADD" | "VSUB"
+            | "VADDP" | "VUADDLV" | "VREV32" | "VREV64" | "VCNT" | "VSHL" | "VUSHR" | "VSRI"
+            | "VZIP1" | "VZIP2" | "VEXT" | "VTBL" => {
             OpSpec.make(OpFamily.VecBin, KirSemOp.VecOp, 16, FL_NONE, FL_NONE, FEAT_SIMD128, false)
         }
 
-        // Explicitly classified unsupported hardware crypto / SVE ops (fail-closed)
-        "AESE" | "AESD" | "AESMC" | "AESIMC" | "SHA256H" | "SHA256H2" | "SHA256SU0" | "SHA256SU1"
+        // Go 1.24–1.27 ARM64 SHA3, AES, SHA1/256/512, PMULL & CRC32 Crypto
+        "VEOR3" | "VBCAX" | "VRAX1" | "VXAR"
+            | "AESE" | "AESD" | "AESMC" | "AESIMC" | "SHA256H" | "SHA256H2" | "SHA256SU0" | "SHA256SU1"
             | "SHA1C" | "SHA1P" | "SHA1M" | "SHA1H" | "SHA1SU0" | "SHA1SU1" | "SHA512H" | "SHA512H2"
             | "SHA512SU0" | "SHA512SU1" | "VPMULL" | "VPMULL2" | "CRC32B" | "CRC32H" | "CRC32W" | "CRC32X"
             | "CRC32CB" | "CRC32CH" | "CRC32CW" | "CRC32CX" => {
-            OpSpec.unsupported(OpFamily.Crypto, FEAT_CRYPTO)
+            OpSpec.make(OpFamily.Crypto, KirSemOp.VecOp, 16, FL_NONE, FL_NONE, FEAT_CRYPTO, false)
         }
+        // Unimplemented future/SVE2/SM4 ops stay fail-closed
+        "SM4E" | "SM4EKEY" | "SM3SS1" | "SVADD" => OpSpec.unsupported(OpFamily.Crypto, FEAT_CRYPTO)
         _ => OpSpec.unsupported(OpFamily.Unknown, FEAT_BASE)
     }
 }
@@ -362,25 +368,30 @@ pure fn lookup_arm64_spec(mn Text) OpSpec {
 pure fn lookup_amd64_spec(mn Text) OpSpec {
     match mn {
         "NOP" | "NOOP" | "PCALIGN" | "FUNCDATA" | "PCDATA" | "PAUSE" | "PREFETCHT0" | "PREFETCHT1"
-            | "PREFETCHT2" | "PREFETCHNTA" | "LFENCE" | "SFENCE" | "MFENCE" | "CLD" | "VZEROUPPER" => {
+            | "PREFETCHT2" | "PREFETCHNTA" | "LFENCE" | "SFENCE" | "MFENCE" | "CLD" | "STD"
+            | "VZEROUPPER" | "VZEROALL" | "EMMS" | "STMXCSR" | "LDMXCSR" | "LOCK" | "REP" | "REPE" | "REPN" | "REPNE" => {
             OpSpec.make(OpFamily.Nop, KirSemOp.Nop, 0, FL_NONE, FL_NONE, FEAT_BASE, false)
         }
         "BYTE" | "WORD" | "LONG" | "QUAD" => {
             OpSpec.make(OpFamily.System, KirSemOp.AsmWord, 4, FL_NONE, FL_NONE, FEAT_BASE, false)
         }
         "SYSCALL" | "INT" => OpSpec.make(OpFamily.System, KirSemOp.Syscall, 8, FL_NONE, FL_ALL, FEAT_BASE, false)
-        "RDTSC" => OpSpec.make(OpFamily.System, KirSemOp.Copy, 8, FL_NONE, FL_NONE, FEAT_BASE, false)
-        "UD2" => OpSpec.make(OpFamily.Branch, KirSemOp.Trap, 0, FL_NONE, FL_NONE, FEAT_BASE, true)
+        "RDTSC" | "RDTSCP" | "CPUID" | "XGETBV" => {
+            OpSpec.make(OpFamily.System, KirSemOp.Copy, 8, FL_NONE, FL_NONE, FEAT_BASE, false)
+        }
+        "UD2" | "UNDEF" => OpSpec.make(OpFamily.Branch, KirSemOp.Trap, 0, FL_NONE, FL_NONE, FEAT_BASE, true)
 
-        // Moves / Loads / Stores / LEA / Stack
-        "MOVQ" | "LEAQ" | "PUSHQ" | "POPQ" | "CQO" => {
+        // Moves / Loads / Stores / LEA / Stack / String Ops
+        "MOVQ" | "LEAQ" | "PUSHQ" | "POPQ" | "PUSHFQ" | "POPFQ" | "CQO" | "ADJSP"
+            | "MOVSQ" | "STOSQ" => {
             OpSpec.make(OpFamily.Move, KirSemOp.Copy, 8, FL_NONE, FL_NONE, FEAT_BASE, false)
         }
-        "MOVL" | "LEAL" | "PUSHL" | "POPL" | "CDQ" => {
+        "MOVL" | "MOVD" | "LEAL" | "PUSHL" | "POPL" | "PUSHFL" | "POPFL" | "PUSHAL" | "POPAL" | "CDQ"
+            | "MOVSL" | "STOSL" => {
             OpSpec.make(OpFamily.Move, KirSemOp.Copy, 4, FL_NONE, FL_NONE, FEAT_BASE, false)
         }
-        "MOVW" => OpSpec.make(OpFamily.Move, KirSemOp.Copy, 2, FL_NONE, FL_NONE, FEAT_BASE, false)
-        "MOVB" => OpSpec.make(OpFamily.Move, KirSemOp.Copy, 1, FL_NONE, FL_NONE, FEAT_BASE, false)
+        "MOVW" | "MOVSW" | "STOSW" => OpSpec.make(OpFamily.Move, KirSemOp.Copy, 2, FL_NONE, FL_NONE, FEAT_BASE, false)
+        "MOVB" | "MOVSB" | "STOSB" | "SCASB" => OpSpec.make(OpFamily.Move, KirSemOp.Copy, 1, FL_NONE, FL_NONE, FEAT_BASE, false)
         "MOVBQZX" | "MOVBQSX" | "MOVBLZX" | "MOVBLSX" => {
             OpSpec.make(OpFamily.Move, KirSemOp.Copy, 1, FL_NONE, FL_NONE, FEAT_BASE, false)
         }
@@ -403,6 +414,7 @@ pure fn lookup_amd64_spec(mn Text) OpSpec {
         "NEGQ" | "NEGL" => OpSpec.make(OpFamily.Alu, KirSemOp.Neg, 8, FL_NONE, FL_ALL, FEAT_BASE, false)
         "NOTQ" | "NOTL" => OpSpec.make(OpFamily.Alu, KirSemOp.Not, 8, FL_NONE, FL_NONE, FEAT_BASE, false)
         "ANDQ" | "ANDL" | "ANDW" | "ANDB" => OpSpec.make(OpFamily.Alu, KirSemOp.And, 8, FL_NONE, FL_ALL, FEAT_BASE, false)
+        "ANDNQ" | "ANDNL" => OpSpec.make(OpFamily.Alu, KirSemOp.Bic, 8, FL_NONE, FL_ALL, FEAT_BMI, false)
         "ORQ" | "ORL" | "ORW" | "ORB" => OpSpec.make(OpFamily.Alu, KirSemOp.Or, 8, FL_NONE, FL_ALL, FEAT_BASE, false)
         "XORQ" | "XORL" | "XORW" | "XORB" => OpSpec.make(OpFamily.Alu, KirSemOp.Xor, 8, FL_NONE, FL_ALL, FEAT_BASE, false)
         "BTCQ" | "BTRQ" | "BTSQ" | "BTQ" | "BTL" | "BTCL" | "BTRL" | "BTSL" => {
@@ -410,7 +422,7 @@ pure fn lookup_amd64_spec(mn Text) OpSpec {
         }
 
         // Shifts & Bit Manipulation
-        "SHLQ" | "SHLL" | "SALQ" | "SALL" | "SHLW" | "SHLB" => {
+        "SHLQ" | "SHLL" | "SALQ" | "SALL" | "SALW" | "SALB" | "SHLW" | "SHLB" => {
             OpSpec.make(OpFamily.Shift, KirSemOp.Shl, 8, FL_NONE, FL_ALL, FEAT_BASE, false)
         }
         "SHRQ" | "SHRL" | "SHRW" | "SHRB" => {
@@ -422,7 +434,7 @@ pure fn lookup_amd64_spec(mn Text) OpSpec {
         "ROLQ" | "ROLL" | "ROLW" | "ROLB" => {
             OpSpec.make(OpFamily.Shift, KirSemOp.Rotl, 8, FL_NONE, FL_C, FEAT_BASE, false)
         }
-        "RORQ" | "RORL" | "RORW" | "RORB" | "RORXQ" | "RORXL" => {
+        "RORQ" | "RORL" | "RORW" | "RORB" | "RORXQ" | "RORXL" | "RCRQ" | "RCRL" => {
             OpSpec.make(OpFamily.Shift, KirSemOp.Rotr, 8, FL_NONE, FL_C, FEAT_BASE, false)
         }
         "BSWAPQ" | "BSWAPL" => OpSpec.make(OpFamily.Bit, KirSemOp.Bswap, 8, FL_NONE, FL_NONE, FEAT_BASE, false)
@@ -435,7 +447,7 @@ pure fn lookup_amd64_spec(mn Text) OpSpec {
         "POPCNTQ" | "POPCNTL" => OpSpec.make(OpFamily.Bit, KirSemOp.Popcnt, 8, FL_NONE, FL_Z, FEAT_BMI, false)
 
         // Multiply / Divide
-        "IMULQ" | "IMULL" | "MULQ" | "MULL" | "MULXQ" => {
+        "IMULQ" | "IMULL" | "IMUL3Q" | "IMUL3L" | "MULQ" | "MULL" | "MULXQ" => {
             OpSpec.make(OpFamily.MulDiv, KirSemOp.Mul, 8, FL_NONE, FL_ALL, FEAT_BASE, false)
         }
         "DIVQ" | "DIVL" => OpSpec.make(OpFamily.MulDiv, KirSemOp.UDiv, 8, FL_NONE, FL_ALL, FEAT_BASE, false)
@@ -447,22 +459,23 @@ pure fn lookup_amd64_spec(mn Text) OpSpec {
         }
         "SETEQ" | "SETNE" | "SETZ" | "SETNZ" | "SETLT" | "SETL" | "SETLE" | "SETGT" | "SETG" | "SETGE"
             | "SETCS" | "SETB" | "SETCC" | "SETAE" | "SETLS" | "SETBE" | "SETHI" | "SETA"
-            | "SETMI" | "SETPL" | "SETOS" | "SETOC" => {
+            | "SETMI" | "SETPL" | "SETOS" | "SETOC" | "SETE" => {
             OpSpec.make(OpFamily.Alu, KirSemOp.Select, 1, FL_ALL, FL_NONE, FEAT_BASE, false)
         }
         "CMOVQEQ" | "CMOVQNE" | "CMOVQZ" | "CMOVQNZ" | "CMOVQLT" | "CMOVQL" | "CMOVQLE"
             | "CMOVQGT" | "CMOVQG" | "CMOVQGE" | "CMOVQCS" | "CMOVQB" | "CMOVQCC" | "CMOVQAE"
-            | "CMOVQLS" | "CMOVQBE" | "CMOVQHI" | "CMOVQA"
+            | "CMOVQLS" | "CMOVQBE" | "CMOVQHI" | "CMOVQA" | "CMOVQE"
             | "CMOVLEQ" | "CMOVLNE" | "CMOVLZ" | "CMOVLNZ" | "CMOVLLT" | "CMOVLL" | "CMOVLLE"
             | "CMOVLGT" | "CMOVLG" | "CMOVLGE" | "CMOVLCS" | "CMOVLB" | "CMOVLCC" | "CMOVLAE"
-            | "CMOVLLS" | "CMOVLBE" | "CMOVLHI" | "CMOVLA" => {
+            | "CMOVLLS" | "CMOVLBE" | "CMOVLHI" | "CMOVLA" | "CMOVLE" => {
             OpSpec.make(OpFamily.Alu, KirSemOp.Select, 8, FL_ALL, FL_NONE, FEAT_BASE, false)
         }
 
         // Control Flow
         "JMP" => OpSpec.make(OpFamily.Branch, KirSemOp.Jmp, 0, FL_NONE, FL_NONE, FEAT_BASE, true)
-        "JEQ" | "JNE" | "JZ" | "JNZ" | "JL" | "JLT" | "JLE" | "JG" | "JGT" | "JGE"
-            | "JB" | "JCS" | "JBE" | "JLS" | "JA" | "JHI" | "JAE" | "JCC" | "JS" | "JMI" | "JNS" | "JPL" | "JOS" | "JOC" => {
+        "JE" | "JEQ" | "JNE" | "JZ" | "JNZ" | "JL" | "JLT" | "JLE" | "JG" | "JGT" | "JGE"
+            | "JB" | "JC" | "JCS" | "JBE" | "JLS" | "JA" | "JHI" | "JAE" | "JNC" | "JCC" | "JS" | "JMI" | "JNS" | "JPL"
+            | "JOS" | "JOC" => {
             OpSpec.make(OpFamily.Branch, KirSemOp.Br, 0, FL_ALL, FL_NONE, FEAT_BASE, true)
         }
         "CALL" => OpSpec.make(OpFamily.Call, KirSemOp.Call, 0, FL_NONE, FL_ALL, FEAT_BASE, false)
@@ -472,28 +485,68 @@ pure fn lookup_amd64_spec(mn Text) OpSpec {
         "XADDQ" | "XADDL" | "XCHGQ" | "XCHGL" | "XCHGB" => {
             OpSpec.make(OpFamily.Atomic, KirSemOp.AtomicRmw, 8, FL_NONE, FL_ALL, FEAT_ATOMICS, false)
         }
-        "CMPXCHGQ" | "CMPXCHGL" | "CMPXCHGB" => {
+        "CMPXCHGQ" | "CMPXCHGL" | "CMPXCHGB" | "CMPXCHG8B" => {
             OpSpec.make(OpFamily.Atomic, KirSemOp.AtomicCas, 8, FL_NONE, FL_ALL, FEAT_ATOMICS, false)
         }
 
-        // Scalar SSE2 & 128-bit SSE2
-        "MOVSD" | "MOVSS" => OpSpec.make(OpFamily.Fp, KirSemOp.Copy, 8, FL_NONE, FL_NONE, FEAT_FP, false)
-        "ADDSD" | "SUBSD" | "MULSD" | "DIVSD" | "ADDSS" | "SUBSS" | "MULSS" | "DIVSS" | "MINSD" | "MAXSD" => {
+        // Scalar SSE2 / AVX FMA & 386 x87 Software FP Stack
+        "MOVSD" | "MOVSS" | "FMOVD" | "FMOVDP" | "FMOVF" | "FMOVFP" | "FMOVV" | "FMOVVP"
+            | "FLD1" | "FLDZ" | "FXCHD" | "FLDCW" | "FSTCW" | "FSTSW" => {
+            OpSpec.make(OpFamily.Fp, KirSemOp.Copy, 8, FL_NONE, FL_NONE, FEAT_FP, false)
+        }
+        "ADDSD" | "SUBSD" | "MULSD" | "DIVSD" | "ADDSS" | "SUBSS" | "MULSS" | "DIVSS" | "MINSD" | "MAXSD"
+            | "VADDSD" | "VSUBSD" | "VMULSD" | "VDIVSD" | "VFMADD213SD" | "VFNMADD231SD"
+            | "FADDD" | "FADDDP" | "FSUBD" | "FSUBDP" | "FMULD" | "FMULDP" | "FDIVD" | "FDIVDP" => {
             OpSpec.make(OpFamily.Fp, KirSemOp.FpBin, 8, FL_NONE, FL_NONE, FEAT_FP, false)
         }
-        "SQRTSD" | "ROUNDSD" => OpSpec.make(OpFamily.Fp, KirSemOp.FpUnary, 8, FL_NONE, FL_NONE, FEAT_FP, false)
-        "UCOMISD" | "COMISD" => OpSpec.make(OpFamily.Fp, KirSemOp.FpCmp, 8, FL_NONE, FL_ALL, FEAT_FP, false)
-        "MOVOU" | "MOVO" | "MOVDQU" | "MOVOA" | "MOVDQA" | "PCMPEQB" | "PCMPEQL" | "PMOVMSKB"
-            | "PXOR" | "PAND" | "POR" | "PUNPCKLBW" | "PSHUFL" | "PSHUFD" | "PSHUFB"
-            | "PADDD" | "PADDL" | "PADDQ" | "PSUBL" | "PSUBQ" | "PSLLQ" | "PSRLQ" | "PSLLL" | "PSRLL" => {
+        "SQRTSD" | "ROUNDSD" | "FABS" | "FCHS" | "FSQRT" | "FRNDINT" => {
+            OpSpec.make(OpFamily.Fp, KirSemOp.FpUnary, 8, FL_NONE, FL_NONE, FEAT_FP, false)
+        }
+        "UCOMISD" | "COMISD" | "CMPSD" | "FTST" | "FUCOMI" | "FUCOMIP" | "FCOMI" | "FCOMIP" => {
+            OpSpec.make(OpFamily.Fp, KirSemOp.FpCmp, 8, FL_NONE, FL_ALL, FEAT_FP, false)
+        }
+        "CVTTSD2SQ" | "CVTSD2SL" | "CVTSQ2SD" | "CVTSL2SD" => {
+            OpSpec.make(OpFamily.Fp, KirSemOp.FpConv, 8, FL_NONE, FL_NONE, FEAT_FP, false)
+        }
+
+        // SSE2–4.2 (128-bit)
+        "MOVOU" | "MOVO" | "MOVDQU" | "MOVOA" | "MOVDQA" | "MOVUPS" | "MOVAPS" | "MOVAPD" | "MOVNTDQ"
+            | "PCMPEQB" | "PCMPEQL" | "PMOVMSKB" | "PXOR" | "PAND" | "PANDN" | "POR"
+            | "XORPS" | "ORPD" | "ANDPD" | "ANDNPD"
+            | "PUNPCKLBW" | "PSHUFL" | "PSHUFD" | "PSHUFHW" | "PSHUFB" | "SHUFPS" | "PBLENDW"
+            | "PADDD" | "PADDL" | "PADDQ" | "PSUBL" | "PSUBQ"
+            | "PSLLQ" | "PSRLQ" | "PSLLL" | "PSRLL" | "PSRAL" | "PSRLDQ" | "PSLLDQ" | "PALIGNR"
+            | "PINSRB" | "PINSRW" | "PINSRD" | "PINSRQ" | "PEXTRB" | "PEXTRD" => {
             OpSpec.make(OpFamily.VecBin, KirSemOp.VecOp, 16, FL_NONE, FL_NONE, FEAT_SIMD128, false)
         }
 
-        // Explicitly classified unsupported AVX/AVX-512/Crypto ops (fail-closed)
-        "AESENC" | "AESENCLAST" | "AESDEC" | "AESDECLAST" | "AESIMC" | "AESKEYGENASSIST"
-            | "SHA256RNDS2" | "SHA256MSG1" | "SHA256MSG2" | "PCLMULQDQ" | "CRC32Q" | "CRC32L" | "CRC32B" => {
-            OpSpec.unsupported(OpFamily.Crypto, FEAT_CRYPTO)
+        // AVX / AVX2 (256-bit)
+        "VMOVDQA" | "VMOVDQU" | "VMOVDQA64" | "VMOVDQU64" | "VMOVUPD" | "VMOVAPD" | "VMOVAPS" | "VMOVNTDQ"
+            | "VPXOR" | "VPXORQ" | "VPOR" | "VPORQ" | "VPAND" | "VPANDQ"
+            | "VPADDD" | "VPADDQ" | "VPCMPEQB" | "VPMOVMSKB" | "VPTEST"
+            | "VPSRLD" | "VPSLLD" | "VPSRLQ" | "VPSLLQ" | "VPSRLDQ" | "VPSLLDQ" | "VPALIGNR"
+            | "VPSHUFB" | "VPSHUFD" | "VPBLENDD" | "VPERM2I128" | "VPERM2F128"
+            | "VINSERTI128" | "VEXTRACTI128" | "VEXTRACTF32X4" | "VBROADCASTI128" | "VPBROADCASTB" => {
+            OpSpec.make(OpFamily.VecBin, KirSemOp.VecOp, 16, FL_NONE, FL_NONE, FEAT_AVX2, false)
         }
+
+        // Go 1.26 AVX-512 / Opmask / GFNI
+        "KMOVB" | "KMOVW" | "KMOVD" | "KMOVQ" | "KXORQ" | "KANDQ" | "KORQ"
+            | "VPTERNLOGD" | "VPTERNLOGQ" | "VPCMPUQ" | "VPCOMPRESSQ" | "VPOPCNTB"
+            | "VPERMB" | "VPERMB.Z" | "VPERMI2B" | "VPERMI2B.Z" | "VGF2P8AFFINEQB" => {
+            OpSpec.make(OpFamily.VecBin, KirSemOp.VecOp, 16, FL_NONE, FL_NONE, FEAT_AVX512, false)
+        }
+
+        // Hardware Crypto / PCLMUL / PCMPESTRI / CRC32
+        "PCMPESTRI" | "AESENC" | "AESENCLAST" | "AESDEC" | "AESDECLAST" | "AESIMC" | "AESKEYGENASSIST"
+            | "SHA1MSG1" | "SHA1MSG2" | "SHA1NEXTE" | "SHA1RNDS4"
+            | "SHA256RNDS2" | "SHA256MSG1" | "SHA256MSG2"
+            | "PCLMULQDQ" | "VPCLMULQDQ" | "CRC32Q" | "CRC32L" | "CRC32W" | "CRC32B" => {
+            OpSpec.make(OpFamily.Crypto, KirSemOp.VecOp, 16, FL_NONE, FL_NONE, FEAT_CRYPTO, false)
+        }
+
+        // Explicitly classified unsupported future AMX / VNNI / unknown AVX-512 ops (fail-closed!)
+        "TDPBF16PS" | "VPDPBUSD" | "VPMADD52LUQ" => OpSpec.unsupported(OpFamily.VecBin, FEAT_AVX512)
         _ => {
             if mn.starts_with("V") {
                 OpSpec.unsupported(OpFamily.VecBin, FEAT_AVX2)
@@ -600,8 +653,9 @@ pure fn lookup_riscv64_spec(mn Text) OpSpec {
             OpSpec.make(OpFamily.Fp, KirSemOp.FpConv, 8, FL_NONE, FL_NONE, FEAT_FP, false)
         }
 
-        // RVV 1.0 VLA subset used by GOROOT `internal/bytealg` & `math/big`
+        // RVV 1.0 VLA subset used by GOROOT `internal/bytealg`, `math/big`, & `internal/chacha8rand`
         "VSETVLI" | "VSETIVLI" | "VLE8V" | "VLE32V" | "VLE64V" | "VSE8V" | "VSE32V" | "VSE64V"
+            | "VLSSEG4E32V" | "VLSSEG8E32V" | "VIDV" | "VMV1RV" | "VMV2RV" | "VMV4RV" | "VMV8RV"
             | "VMSEQVX" | "VMSEQVV" | "VMSNEVX" | "VMSNEVV" | "VFIRSTM" | "VCPOPM"
             | "VADDVV" | "VADDVX" | "VSUBVV" | "VXORVV" | "VANDVV" | "VORVV"
             | "VSLLVI" | "VSRLVI" | "VMVVX" | "VMVVI" => {
@@ -630,6 +684,7 @@ pure fn lookup_arm32_spec(mn Text) OpSpec {
         "DMB" | "DSB" | "ISB" => OpSpec.make(OpFamily.Atomic, KirSemOp.Barrier, 0, FL_NONE, FL_NONE, FEAT_ATOMICS, false)
         "WORD" => OpSpec.make(OpFamily.System, KirSemOp.AsmWord, 4, FL_NONE, FL_NONE, FEAT_BASE, false)
         "SWI" | "SVC" => OpSpec.make(OpFamily.System, KirSemOp.Syscall, 4, rfl, FL_NONE, FEAT_BASE, false)
+        "MRC" => OpSpec.make(OpFamily.System, KirSemOp.Copy, 4, rfl, FL_NONE, FEAT_BASE, false)
         "UNDEF" | "BKPT" => OpSpec.make(OpFamily.Branch, KirSemOp.Trap, 0, rfl, FL_NONE, FEAT_BASE, true)
 
         // Moves / Loads / Stores / Multi-register
@@ -655,10 +710,10 @@ pure fn lookup_arm32_spec(mn Text) OpSpec {
         "CLZ" => OpSpec.make(OpFamily.Bit, KirSemOp.Clz, 4, rfl, FL_NONE, FEAT_BASE, false)
         "RBIT" => OpSpec.make(OpFamily.Bit, KirSemOp.Bitrev, 4, rfl, FL_NONE, FEAT_BASE, false)
         "REV" | "REV16" => OpSpec.make(OpFamily.Bit, KirSemOp.Bswap, 4, rfl, FL_NONE, FEAT_BASE, false)
-        "MUL" | "MULU" | "MULA" | "MULL" | "MULLU" | "MULALU" | "MULAL" => {
+        "MUL" | "MULU" | "MULA" | "MULAWT" | "MULL" | "MULLU" | "MULALU" | "MULAL" => {
             OpSpec.make(OpFamily.MulDiv, KirSemOp.Mul, 4, rfl, wfl, FEAT_BASE, false)
         }
-        "DIV" | "DIVU" | "MOD" | "MODU" => OpSpec.make(OpFamily.MulDiv, KirSemOp.SDiv, 4, rfl, FL_NONE, FEAT_BASE, false)
+        "DIV" | "DIVU" | "DIVUHW" | "MOD" | "MODU" => OpSpec.make(OpFamily.MulDiv, KirSemOp.SDiv, 4, rfl, FL_NONE, FEAT_BASE, false)
 
         // Compare
         "CMP" | "CMN" | "TST" | "TEQ" => {
@@ -710,8 +765,8 @@ pure fn lookup_wasm_spec(mn Text) OpSpec {
         "NOP" | "Nop" | "NOOP" | "PCALIGN" | "FUNCDATA" | "PCDATA" => {
             OpSpec.make(OpFamily.Nop, KirSemOp.Nop, 0, FL_NONE, FL_NONE, FEAT_BASE, false)
         }
-        "Unreachable" => OpSpec.make(OpFamily.Branch, KirSemOp.Trap, 0, FL_NONE, FL_NONE, FEAT_BASE, true)
-        "Get" | "Set" | "Tee" | "Drop" | "MOVD" | "MOVW" => {
+        "Unreachable" | "UNDEF" => OpSpec.make(OpFamily.Branch, KirSemOp.Trap, 0, FL_NONE, FL_NONE, FEAT_BASE, true)
+        "Get" | "Set" | "Tee" | "Drop" | "MOVD" | "MOVW" | "MOVB" => {
             OpSpec.make(OpFamily.Stack, KirSemOp.Copy, 8, FL_NONE, FL_NONE, FEAT_BASE, false)
         }
         "I32Const" | "I64Const" | "F32Const" | "F64Const" => {
@@ -736,7 +791,7 @@ pure fn lookup_wasm_spec(mn Text) OpSpec {
             | "I64And" | "I64Or" | "I64Xor" | "I64Shl" | "I64ShrS" | "I64ShrU" | "I64Rotl" | "I64Rotr"
             | "I64Clz" | "I64Ctz" | "I64Popcnt"
             | "I32WrapI64" | "I64ExtendI32S" | "I64ExtendI32U" | "I64Extend8S" | "I64Extend16S" | "I64Extend32S"
-            | "Select" => {
+            | "Select" | "Not" => {
             OpSpec.make(OpFamily.Alu, KirSemOp.Add, 8, FL_NONE, FL_NONE, FEAT_BASE, false)
         }
         "I32Eqz" | "I32Eq" | "I32Ne" | "I32LtS" | "I32LtU" | "I32GtS" | "I32GtU" | "I32LeS" | "I32LeU" | "I32GeS" | "I32GeU"
@@ -752,10 +807,10 @@ pure fn lookup_wasm_spec(mn Text) OpSpec {
             | "I64ReinterpretF64" | "F64ReinterpretI64" => {
             OpSpec.make(OpFamily.Fp, KirSemOp.FpBin, 8, FL_NONE, FL_NONE, FEAT_FP, false)
         }
-        "Block" | "Loop" | "If" | "Else" | "End" | "Br" | "BrIf" | "Return" | "RET" | "JMP" => {
+        "Block" | "Loop" | "If" | "Else" | "End" | "Br" | "BrIf" | "Return" | "RET" | "RETUNWIND" | "RetUnwind" | "JMP" => {
             OpSpec.make(OpFamily.Branch, KirSemOp.Br, 0, FL_NONE, FL_NONE, FEAT_BASE, false)
         }
-        "Call" | "CALL" | "CallImport" | "CallIndirect" => {
+        "Call" | "CALL" | "CallImport" | "CallIndirect" | "CALLNORESUME" | "CallNoResume" => {
             OpSpec.make(OpFamily.Call, KirSemOp.Call, 0, FL_NONE, FL_NONE, FEAT_BASE, false)
         }
         "V128Load" | "V128Store" | "V128Const" | "V128Not" | "V128And" | "V128AndNot" | "V128Or" | "V128Xor"

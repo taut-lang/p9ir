@@ -115,3 +115,33 @@ TEXT ·Compare4(SB),NOSPLIT,$0-12
 	MVN.LO	$0, R0
 	MOVW	R0, ret+8(FP)
 	RET
+
+
+// =========================================================================
+// M2.2 ARMv7 DIVUHW, MULAWT & Scaled-Register-Offset Memory Load
+// =========================================================================
+
+// ARMv7 hardware UDIV (`DIVUHW divisor, numerator, dst`, returns 0 on div-by-0)
+TEXT ·Divuhw32(SB),NOSPLIT,$0-12
+	MOVW	num+0(FP), R0
+	MOVW	div+4(FP), R1
+	DIVUHW	R1, R0, R0
+	MOVW	R0, ret+8(FP)
+	RET
+
+// Go ARM `MULAWT` (`SMMLA`: `((int64(int32(a)) * int64(int32(b))) >> 32) + acc`)
+TEXT ·Mulawt32(SB),NOSPLIT,$0-16
+	MOVW	a+0(FP), R0
+	MOVW	b+4(FP), R1
+	MOVW	acc+8(FP), R2
+	MULAWT	R0, R1, R2, R0
+	MOVW	R0, ret+12(FP)
+	RET
+
+// Go 1.24/1.25 `sys_windows_arm.s` scaled-register-offset load `MOVW R1<<2(R0), R0`
+TEXT ·ScaledMemLoad32(SB),NOSPLIT,$0-12
+	MOVW	base+0(FP), R0
+	MOVW	idx+4(FP), R1
+	MOVW	R1<<2(R0), R0
+	MOVW	R0, ret+8(FP)
+	RET
