@@ -1,0 +1,76 @@
+name: Setup Taut & Kova Toolchain
+description: Install cached Taut compiler (bin/taut + share/taut/std) and Kova native backend (bin/kova) across macOS and Linux (x86_64/arm64).
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve latest taut-lang/taut & taut-lang/kova main SHAs
+      id: shas
+      shell: bash
+      run: |
+        TAUT_SHA=$(git ls-remote https://github.com/taut-lang/taut.git refs/heads/main | awk '{print $1}')
+        KOVA_SHA=$(git ls-remote https://github.com/taut-lang/kova.git refs/heads/main | awk '{print $1}')
+        echo "taut_sha=${TAUT_SHA}" >> "$GITHUB_OUTPUT"
+        echo "kova_sha=${KOVA_SHA}" >> "$GITHUB_OUTPUT"
+        echo "Resolved taut@main=${TAUT_SHA}, kova@main=${KOVA_SHA}"
+
+    - name: Restore cached Taut + Kova toolchain
+      id: tk_cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/taut-kova-prefix
+        key: taut-kova-p9ir-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.shas.outputs.taut_sha }}-${{ steps.shas.outputs.kova_sha }}
+
+    - name: Install Rust stable (on cache miss)
+      if: steps.tk_cache.outputs.cache-hit != 'true'
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Install Linux build dependencies (on cache miss)
+      if: steps.tk_cache.outputs.cache-hit != 'true' && runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq libsqlite3-dev libssl-dev libcurl4-openssl-dev pkg-config z3 clang lld
+
+    - name: Install macOS Z3 (on cache miss)
+      if: steps.tk_cache.outputs.cache-hit != 'true' && runner.os == 'macOS'
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      shell: bash
+      run: brew install z3 || true
+
+    - name: Build Taut + Kova from source (Unix, on cache miss)
+      if: steps.tk_cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        PREFIX="${{ runner.temp }}/taut-kova-prefix"
+        TAUT_SRC="${{ runner.temp }}/taut-src"
+        KOVA_SRC="${{ runner.temp }}/kova-src"
+        rm -rf "$TAUT_SRC" "$KOVA_SRC" "$PREFIX"
+        mkdir -p "$PREFIX/bin" "$PREFIX/share/taut"
+
+        git clone --depth 1 https://github.com/taut-lang/taut.git "$TAUT_SRC"
+        (cd "$TAUT_SRC" && cargo build --release --bin taut --locked)
+        cp "$TAUT_SRC/target/release/taut" "$PREFIX/bin/taut"
+        chmod +x "$PREFIX/bin/taut"
+        cp -R "$TAUT_SRC/std" "$PREFIX/share/taut/std"
+        rm -rf "$TAUT_SRC"
+
+        export PATH="$PREFIX/bin:$PATH"
+        export TAUT_STD_DIR="$PREFIX/share/taut/std"
+
+        git clone --depth 1 https://github.com/taut-lang/kova.git "$KOVA_SRC"
+        (cd "$KOVA_SRC" && taut build main.taut --opt O3 -o "$PREFIX/bin/kova")
+        chmod +x "$PREFIX/bin/kova"
+        rm -rf "$KOVA_SRC"
+
+    - name: Export Taut & Kova PATH/ENV
+      shell: bash
+      run: |
+        PREFIX="${{ runner.temp }}/taut-kova-prefix"
+        echo "${PREFIX}/bin" >> "$GITHUB_PATH"
+        echo "TAUT_STD_DIR=${PREFIX}/share/taut/std" >> "$GITHUB_ENV"
+        "${PREFIX}/bin/taut" --version
+        "${PREFIX}/bin/kova" --version
