@@ -135,3 +135,131 @@ TEXT ·Andn64(SB),NOSPLIT,$0-24
 	I64And
 	I64Store	ret+16(FP)
 	RET
+
+// =========================================================================
+// M2.3 WebAssembly 14-Shape SIMD128 & Extended Scalar Routines
+// =========================================================================
+
+// Wasm SIMD128 `V128Bitselect` -> `(a & c) | (b & ~c)`
+TEXT ·WasmV128Bitselect(SB),NOSPLIT,$0-32
+	Get	SP
+	I64Load	a+0(FP)
+	I64x2Splat
+	I64Load	b+8(FP)
+	I64x2Splat
+	I64Load	c+16(FP)
+	I64x2Splat
+	V128Bitselect
+	I64x2ExtractLane	$0
+	I64Store	ret+24(FP)
+	RET
+
+// Wasm SIMD128 `I64x2Add` -> `a + b`
+TEXT ·WasmI64x2Add(SB),NOSPLIT,$0-24
+	Get	SP
+	I64Load	a+0(FP)
+	I64x2Splat
+	I64Load	b+8(FP)
+	I64x2Splat
+	I64x2Add
+	I64x2ExtractLane	$0
+	I64Store	ret+16(FP)
+	RET
+
+// Wasm SIMD128 `I32x4Mul` -> `(a * b) & 0xFFFFFFFF`
+TEXT ·WasmI32x4Mul(SB),NOSPLIT,$0-24
+	Get	SP
+	I64Load	a+0(FP)
+	I32WrapI64
+	I32x4Splat
+	I64Load	b+8(FP)
+	I32WrapI64
+	I32x4Splat
+	I32x4Mul
+	I32x4ExtractLane	$0
+	I64ExtendI32U
+	I64Store	ret+16(FP)
+	RET
+
+// Wasm SIMD128 `I32x4Shl` -> `(a << (k & 31)) & 0xFFFFFFFF`
+TEXT ·WasmI32x4Shl(SB),NOSPLIT,$0-24
+	Get	SP
+	I64Load	a+0(FP)
+	I32WrapI64
+	I32x4Splat
+	I64Load	k+8(FP)
+	I32WrapI64
+	I32x4Shl
+	I32x4ExtractLane	$0
+	I64ExtendI32U
+	I64Store	ret+16(FP)
+	RET
+
+// Wasm SIMD128 `I16x8AddSatU` -> `min(u16(a) + u16(b), 65535)`
+TEXT ·WasmI16x8AddSatU(SB),NOSPLIT,$0-24
+	Get	SP
+	I64Load	a+0(FP)
+	I32WrapI64
+	I16x8Splat
+	I64Load	b+8(FP)
+	I32WrapI64
+	I16x8Splat
+	I16x8AddSatU
+	I16x8ExtractLaneU	$0
+	I64ExtendI32U
+	I64Store	ret+16(FP)
+	RET
+
+// Wasm SIMD128 `I32x4DotI16x8S` -> `s16(a0)*s16(b0) + s16(a1)*s16(b1)`
+TEXT ·WasmI32x4DotI16x8S(SB),NOSPLIT,$0-40
+	Get	SP
+	I32Const	$0
+	I16x8Splat
+	I64Load	a0+0(FP)
+	I32WrapI64
+	I16x8ReplaceLane	$0
+	I64Load	a1+8(FP)
+	I32WrapI64
+	I16x8ReplaceLane	$1
+	I32Const	$0
+	I16x8Splat
+	I64Load	b0+16(FP)
+	I32WrapI64
+	I16x8ReplaceLane	$0
+	I64Load	b1+24(FP)
+	I32WrapI64
+	I16x8ReplaceLane	$1
+	I32x4DotI16x8S
+	I32x4ExtractLane	$0
+	I64ExtendI32U
+	I64Store	ret+32(FP)
+	RET
+
+// Wasm SIMD128 `I64x2ExtendLowI32x4S` -> `sext32(x)`
+TEXT ·WasmI64x2ExtendLowI32x4S(SB),NOSPLIT,$0-16
+	Get	SP
+	I64Load	x+0(FP)
+	I32WrapI64
+	I32x4Splat
+	I64x2ExtendLowI32x4S
+	I64x2ExtractLane	$0
+	I64Store	ret+8(FP)
+	RET
+
+// Wasm `I32Extend8S` -> `sext8(x) & 0xFFFFFFFF`
+TEXT ·WasmI32Extend8S(SB),NOSPLIT,$0-16
+	Get	SP
+	I64Load	x+0(FP)
+	I32WrapI64
+	I32Extend8S
+	I64ExtendI32U
+	I64Store	ret+8(FP)
+	RET
+
+// Cross-arch `I64Popcnt` proved == AMD64 AVX-512 `VPOPCNTQ`!
+TEXT ·Avx512Vpopcntq(SB),NOSPLIT,$0-16
+	Get	SP
+	I64Load	x+0(FP)
+	I64Popcnt
+	I64Store	ret+8(FP)
+	RET

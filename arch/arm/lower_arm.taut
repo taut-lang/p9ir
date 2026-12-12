@@ -459,8 +459,7 @@ impl Arm32Lower {
         }
         if base == "WORD" {
             if nops == 1 && ops[0].kind == OperandKind.Imm {
-                self.fb.emit_asm_word(ops[0].imm)
-                return Ok(true)
+                return self.lower_arm_raw_word(ops[0].imm, line, raw_mn)
             }
             return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "WORD requires $imm32"))
         }
@@ -482,13 +481,15 @@ impl Arm32Lower {
             return Ok(true)
         }
 
-        // ---- 1. Data Movement (`MOVW`/`MOVH`/`MOVHU`/`MOVB`/`MOVBU` + `.P`/`.W`, `MOVM`) ----
-        if base == "MOVW" || base == "MOVH" || base == "MOVHU" || base == "MOVB" || base == "MOVBU" {
+        // ---- 1. Data Movement (`MOVW`/`MOVH`/`MOVHS`/`MOVHU`/`MOVB`/`MOVBS`/`MOVBU` + `.P`/`.W`, `MOVM`) ----
+        if base == "MOVW" || base == "MOVH" || base == "MOVHS" || base == "MOVHU"
+            || base == "MOVB" || base == "MOVBS" || base == "MOVBU"
+        {
             if nops != 2 {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "MOV requires 2 operands"))
             }
-            let width = match base { "MOVB" | "MOVBU" => 1, "MOVH" | "MOVHU" => 2, _ => 4 }
-            let is_signed = base == "MOVB" || base == "MOVH"
+            let width = match base { "MOVB" | "MOVBS" | "MOVBU" => 1, "MOVH" | "MOVHS" | "MOVHU" => 2, _ => 4 }
+            let is_signed = base == "MOVB" || base == "MOVBS" || base == "MOVH" || base == "MOVHS"
             let src = ops[0]
             let dst = ops[1]
             let src_mem = self.is_mem_op(src)
@@ -687,20 +688,6 @@ impl Arm32Lower {
             let acc = self.eval_scalar32(ops[2], line, raw_mn)?
             let r = self.fb.zext32_i64(self.fb.add_i64(self.fb.mul_i64(s1, s2), acc))
             if mods.sets_flags { self.set_flags_logic32(r) }
-            discard self.write_gpr(ops[3].reg, r, line, raw_mn)?
-            return Ok(true)
-        }
-        if base == "MULAWT" {
-            // Go Plan 9 ARM `MULAWT a, b, acc, dst` (`SMMLA`): `dst = ((int64(int32(a)) * int64(int32(b))) >> 32) + acc`
-            if nops != 4 || ops[3].kind != OperandKind.Reg {
-                return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "MULAWT requires 4 operands"))
-            }
-            let a = self.fb.sext32_i64(self.eval_scalar32(ops[0], line, raw_mn)?)
-            let b = self.fb.sext32_i64(self.eval_scalar32(ops[1], line, raw_mn)?)
-            let acc = self.eval_scalar32(ops[2], line, raw_mn)?
-            let prod = self.fb.mul_i64(a, b)
-            let hi = self.fb.ashr_i64_imm(prod, 32)
-            let r = self.fb.zext32_i64(self.fb.add_i64(hi, acc))
             discard self.write_gpr(ops[3].reg, r, line, raw_mn)?
             return Ok(true)
         }
@@ -949,10 +936,12 @@ impl Arm32Lower {
             return Ok(true)
         }
         if base == "CMPD" || base == "CMPF" {
-            if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "CMPD requires 2 operands")) }
-            let s1 = self.read_fp(ops[0].reg, line, raw_mn)?
-            let s2 = self.read_fp(ops[1].reg, line, raw_mn)?
+            if nops != 1 && nops != 2 {
+                return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "CMPD/CMPF requires 1 or 2 operands"))
+            }
             let is_f32 = base == "CMPF"
+            let s1 = if nops == 1 { self.fb.const_i64(0) } else { self.arm32_load_fp_op(ops[0], is_f32, line, raw_mn)? }
+            let s2 = if nops == 1 { self.arm32_load_fp_op(ops[0], is_f32, line, raw_mn)? } else { self.arm32_load_fp_op(ops[1], is_f32, line, raw_mn)? }
             let eq = if is_f32 { self.fb.fp_cmp_f32("oeq", s2, s1) } else { self.fb.fp_cmp_f64("oeq", s2, s1) }
             let lt = if is_f32 { self.fb.fp_cmp_f32("olt", s2, s1) } else { self.fb.fp_cmp_f64("olt", s2, s1) }
             let ge = if is_f32 { self.fb.fp_cmp_f32("oge", s2, s1) } else { self.fb.fp_cmp_f64("oge", s2, s1) }
@@ -960,6 +949,11 @@ impl Arm32Lower {
             self.fb.store_slot_i64(self.flag_n, self.fb.i1_to_i64(lt))
             self.fb.store_slot_i64(self.flag_c, self.fb.i1_to_i64(ge))
             self.fb.store_slot_i64(self.flag_v, self.fb.const_i64(0))
+            return Ok(true)
+        }
+
+        // ---- 8. Ecosystem ARM32 Extensions (`raw_arm.taut`) ----
+        if self.lower_arm_ext(ins, mods, mb)? {
             return Ok(true)
         }
 

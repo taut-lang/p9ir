@@ -10,7 +10,8 @@ pure fn is_vec_reg_name(arch Arch, name Text) Bool {
     if name.len() < 2 { return false }
     let c0 = name.byte_at(0) as Int
     match arch {
-        Arch.Arm64 | Arch.Riscv64 => c0 == 86 // V0..V31
+        Arch.Arm64 => c0 == 86 || c0 == 90 // V0..V31, Z0..Z31 (SVE)
+        Arch.Riscv64 => c0 == 86 // V0..V31
         Arch.Amd64 | Arch.X86_32 => c0 == 88 || c0 == 89 || c0 == 90 // X/Y/Z
         _ => false
     }
@@ -27,6 +28,9 @@ pure fn is_fp_reg_name(arch Arch, name Text) Bool {
 }
 
 pure fn is_mask_reg_name(arch Arch, name Text) Bool {
+    if arch == Arch.Arm64 {
+        return name.len() >= 2 && name.len() <= 3 && (name.byte_at(0) as Int) == 80
+    }
     (arch == Arch.Amd64 || arch == Arch.X86_32) && name.len() == 2 && (name.byte_at(0) as Int) == 75
 }
 

@@ -827,17 +827,18 @@ bb0(i64 %num_raw, i64 %div_raw):
     ret %r
 }
 
-// ARM32 `MULAWT a, b, acc, dst` (`SMMLA`: `((int64(int32(a)) * int64(int32(b))) >> 32) + acc`)
+// ARM32 `MULAWT a, b, acc, dst` (`SMLAWT`: `((int64(int32(b)) * int64(int16(a >> 16))) >> 16) + acc`)
 fn @Mulawt32(i64, i64, i64) -> (i64) cc(c) {
 bb0(i64 %a_raw, i64 %b_raw, i64 %acc_raw):
     %m32 = const.i64 4294967295
-    %c32 = const.i64 32
-    %a_t = trunc.i32 %a_raw
-    %a_s = sext.i64 %a_t
+    %c16 = const.i64 16
+    %a_hi = lshr.i64 %a_raw, %c16
+    %a_h16 = trunc.i16 %a_hi
+    %a_s = sext.i64 %a_h16
     %b_t = trunc.i32 %b_raw
     %b_s = sext.i64 %b_t
-    %prod = mul.wrap.i64 %a_s, %b_s
-    %hi = ashr.i64 %prod, %c32
+    %prod = mul.wrap.i64 %b_s, %a_s
+    %hi = ashr.i64 %prod, %c16
     %acc = and.i64 %acc_raw, %m32
     %sum = add.wrap.i64 %hi, %acc
     %r = and.i64 %sum, %m32
@@ -872,4 +873,461 @@ bb0(i64 %x):
 fn @WasmRet0Move(i64) -> (i64) cc(c) {
 bb0(i64 %x):
     ret %x
+}
+
+// =========================================================================
+// M2.3 Ecosystem Full-ISA Parity Reference Routines (SVE, Raw WORD/BYTE, BMI, ARM32, Wasm SIMD128)
+// =========================================================================
+
+// Raw WORD / BYTE decoded `ReverseBytes64`
+fn @RawWordRev64(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %r = intrin.bswap.i64 %x
+    ret %r
+}
+
+// Raw WORD decoded `ADD R1, R0, R0` -> `a + b`
+fn @RawWordAdd64(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %r = add.wrap.i64 %a, %b
+    ret %r
+}
+
+// Raw WORD ARM64 `VEOR3` == Raw BYTE AMD64 EVEX `VPTERNLOGQ $0x96` -> `a ^ b ^ c`
+fn @RawWordXor3_64(i64, i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b, i64 %c):
+    %ab = xor.i64 %a, %b
+    %r = xor.i64 %ab, %c
+    ret %r
+}
+
+// Raw BYTE AMD64 VEX3 `ANDNQ` -> `(~a) & b`
+fn @RawByteAndn64(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %m1 = const.i64 -1
+    %na = xor.i64 %a, %m1
+    %r = and.i64 %na, %b
+    ret %r
+}
+
+// Raw BYTE AMD64 VEX3 `RORXQ $19` -> `ROTR64(x, 19)`
+fn @RawByteRorx19(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %c19 = const.i64 19
+    %r = intrin.rotr.i64 %x, %c19
+    ret %r
+}
+
+// ARM64 SVE `RDVL $2, R1; ADDVL $3, R1, R0` -> 80 (at baseline VL=16 bytes)
+fn @SveRdvlAddvl() -> (i64) cc(c) {
+bb0():
+    %c80 = const.i64 80
+    ret %c80
+}
+
+// ARM64 SVE predicated `PPTRUE P0.D; ZADD P0/M, Z1.D, Z0.D` -> lane0 `a + b`
+fn @SvePredAddD(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %r = add.wrap.i64 %a, %b
+    ret %r
+}
+
+// ARM64 SVE `PWHILELO a, b, P0.D; ZSEL P0, Z0.D, Z1.D, Z2.D` -> if a <u b then x else y
+fn @SveWhileloSel(i64, i64, i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b, i64 %x, i64 %y):
+    %lt = icmp.ult.i1 %a, %b
+    %r = select.i64 %lt, %x, %y
+    ret %r
+}
+
+// ARM64 SVE `ZDUP R0, Z0.D; ZLSR $7, Z0.D, Z0.D` -> `x >>u 7`
+fn @SveDupLsr(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %c7 = const.i64 7
+    %r = lshr.i64 %x, %c7
+    ret %r
+}
+
+// ARM64 SVE `PPTRUE P0.D; PCNTP P0, P0.D, R0` -> 2 active 64-bit lanes
+fn @SveCntpAll() -> (i64) cc(c) {
+bb0():
+    %c2 = const.i64 2
+    ret %c2
+}
+
+// ARM64 `BFI $8, src, $16, dst` -> `(dst & ~(0xFFFF << 8)) | ((src & 0xFFFF) << 8)`
+fn @Arm64Bfi(i64, i64) -> (i64) cc(c) {
+bb0(i64 %dst, i64 %src):
+    %clr = const.i64 -16776961
+    %m16 = const.i64 65535
+    %c8 = const.i64 8
+    %d0 = and.i64 %dst, %clr
+    %s0 = and.i64 %src, %m16
+    %s1 = shl.i64 %s0, %c8
+    %r = or.i64 %d0, %s1
+    ret %r
+}
+
+// ARM64 `BFXIL $12, src, $20, dst` -> `(dst & ~0xFFFFF) | ((src >> 12) & 0xFFFFF)`
+fn @Arm64Bfxil(i64, i64) -> (i64) cc(c) {
+bb0(i64 %dst, i64 %src):
+    %clr = const.i64 -1048576
+    %m20 = const.i64 1048575
+    %c12 = const.i64 12
+    %d0 = and.i64 %dst, %clr
+    %s0 = lshr.i64 %src, %c12
+    %s1 = and.i64 %s0, %m20
+    %r = or.i64 %d0, %s1
+    ret %r
+}
+
+// ARM64 `SBFIZ $8, x, $16, dst` -> `sext16(x) << 8`
+fn @Arm64Sbfiz(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %c8 = const.i64 8
+    %t16 = trunc.i16 %x
+    %s = sext.i64 %t16
+    %r = shl.i64 %s, %c8
+    ret %r
+}
+
+// ARM64 `UBFXW $4, x, $12, dst` -> `(x >>u 4) & 0xFFF`
+fn @Arm64Ubfxw(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %c4 = const.i64 4
+    %m12 = const.i64 4095
+    %s = lshr.i64 %x, %c4
+    %r = and.i64 %s, %m12
+    ret %r
+}
+
+// ARM64 `CMP b, a; CINV EQ, c, r` -> `a == b ? ~c : c`
+fn @Arm64CinvEq(i64, i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b, i64 %c):
+    %m1 = const.i64 -1
+    %eq = icmp.eq.i1 %a, %b
+    %nc = xor.i64 %c, %m1
+    %r = select.i64 %eq, %nc, %c
+    ret %r
+}
+
+// AMD64 BMI1 `BLSIQ` -> `x & -x`
+fn @BmiBlsi64(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %z0 = const.i64 0
+    %nx = sub.wrap.i64 %z0, %x
+    %r = and.i64 %x, %nx
+    ret %r
+}
+
+// AMD64 BMI1 `BLSRQ` -> `x & (x - 1)`
+fn @BmiBlsr64(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %c1 = const.i64 1
+    %xm1 = sub.wrap.i64 %x, %c1
+    %r = and.i64 %x, %xm1
+    ret %r
+}
+
+// AMD64 BMI1 `BLSMSKQ` -> `x ^ (x - 1)`
+fn @BmiBlsmsk64(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %c1 = const.i64 1
+    %xm1 = sub.wrap.i64 %x, %c1
+    %r = xor.i64 %x, %xm1
+    ret %r
+}
+
+// AMD64 BMI2 `BZHIQ` -> zero high bits starting at `idx = k & 255`
+fn @BmiBzhi64(i64, i64) -> (i64) cc(c) {
+bb0(i64 %x, i64 %k):
+    %m8 = const.i64 255
+    %c64 = const.i64 64
+    %c1 = const.i64 1
+    %idx = and.i64 %k, %m8
+    %ge = icmp.uge.i1 %idx, %c64
+    %sh = shl.i64 %c1, %idx
+    %mask = sub.wrap.i64 %sh, %c1
+    %lo = and.i64 %x, %mask
+    %r = select.i64 %ge, %x, %lo
+    ret %r
+}
+
+// AMD64 BMI1 `BEXTRQ` -> extract bitfield `(x >> start) & ((1 << len) - 1)`
+fn @BmiBextr64(i64, i64) -> (i64) cc(c) {
+bb0(i64 %x, i64 %ctrl):
+    %m8 = const.i64 255
+    %c8 = const.i64 8
+    %c64 = const.i64 64
+    %c1 = const.i64 1
+    %z0 = const.i64 0
+    %st = and.i64 %ctrl, %m8
+    %c_hi = lshr.i64 %ctrl, %c8
+    %ln = and.i64 %c_hi, %m8
+    %st_ge = icmp.uge.i1 %st, %c64
+    %shifted_raw = lshr.i64 %x, %st
+    %shifted = select.i64 %st_ge, %z0, %shifted_raw
+    %ln_ge = icmp.uge.i1 %ln, %c64
+    %sh = shl.i64 %c1, %ln
+    %mask = sub.wrap.i64 %sh, %c1
+    %masked = and.i64 %shifted, %mask
+    %r = select.i64 %ln_ge, %shifted, %masked
+    ret %r
+}
+
+// AMD64 `BTCQ` -> `x ^ (1 << (k & 63))`
+fn @BitComp64(i64, i64) -> (i64) cc(c) {
+bb0(i64 %x, i64 %k):
+    %m63 = const.i64 63
+    %c1 = const.i64 1
+    %sh = and.i64 %k, %m63
+    %bit = shl.i64 %c1, %sh
+    %r = xor.i64 %x, %bit
+    ret %r
+}
+
+// AMD64 legacy colon pair `SHLL CX, R11:AX` -> 32-bit double shift left
+fn @ShllPair32(i64, i64, i64) -> (i64) cc(c) {
+bb0(i64 %src_raw, i64 %dst_raw, i64 %cnt_raw):
+    %m32 = const.i64 4294967295
+    %m31 = const.i64 31
+    %c32 = const.i64 32
+    %z0 = const.i64 0
+    %src = and.i64 %src_raw, %m32
+    %dst = and.i64 %dst_raw, %m32
+    %sh = and.i64 %cnt_raw, %m31
+    %isz = icmp.eq.i1 %sh, %z0
+    %inv_raw = sub.wrap.i64 %c32, %sh
+    %inv = and.i64 %inv_raw, %m31
+    %hi = shl.i64 %dst, %sh
+    %lo = lshr.i64 %src, %inv
+    %orv = or.i64 %hi, %lo
+    %sh32 = and.i64 %orv, %m32
+    %r = select.i64 %isz, %dst, %sh32
+    ret %r
+}
+
+// AMD64 AVX-512 `KANDNQ` -> `(~a) & b`
+fn @Avx512Kandnot(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %m1 = const.i64 -1
+    %na = xor.i64 %a, %m1
+    %r = and.i64 %na, %b
+    ret %r
+}
+
+// AMD64 AVX-512 `VPROLQ $11` -> `ROTL64(x, 11)`
+fn @Avx512Vprolq(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %c11 = const.i64 11
+    %r = intrin.rotl.i64 %x, %c11
+    ret %r
+}
+
+// ARM32 `BFC $8, $4, R0` -> `x & ~(0xFF << 4)` (32-bit)
+fn @Arm32Bfc(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %mask = const.i64 4294963215
+    %r = and.i64 %x, %mask
+    ret %r
+}
+
+// ARM32 `BFI $8, $4, R1, R0` -> `(a & ~(0xFF << 4)) | ((b & 0xFF) << 4)`
+fn @Arm32Bfi(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %clr = const.i64 4294963215
+    %m8 = const.i64 255
+    %c4 = const.i64 4
+    %a0 = and.i64 %a, %clr
+    %b0 = and.i64 %b, %m8
+    %b1 = shl.i64 %b0, %c4
+    %r = or.i64 %a0, %b1
+    ret %r
+}
+
+// ARM32 `BFX $8, $4, R0, R0` -> signed 8-bit field at bit 4, masked to u32
+fn @Arm32Bfx(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %c4 = const.i64 4
+    %m32 = const.i64 4294967295
+    %s = lshr.i64 %x, %c4
+    %t8 = trunc.i8 %s
+    %se = sext.i64 %t8
+    %r = and.i64 %se, %m32
+    ret %r
+}
+
+// ARM32 `BFXU $8, $4, R0, R0` -> `(x >>u 4) & 0xFF`
+fn @Arm32Bfxu(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %c4 = const.i64 4
+    %m8 = const.i64 255
+    %s = lshr.i64 %x, %c4
+    %r = and.i64 %s, %m8
+    ret %r
+}
+
+// ARM32 `REVSH R0, R0` -> swap low 2 bytes + sext16 to 32-bit
+fn @Arm32Revsh(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %m8 = const.i64 255
+    %c8 = const.i64 8
+    %m32 = const.i64 4294967295
+    %b0 = and.i64 %x, %m8
+    %s1 = lshr.i64 %x, %c8
+    %b1 = and.i64 %s1, %m8
+    %b0s = shl.i64 %b0, %c8
+    %sw = or.i64 %b0s, %b1
+    %t16 = trunc.i16 %sw
+    %se = sext.i64 %t16
+    %r = and.i64 %se, %m32
+    ret %r
+}
+
+// ARM32 `XTAB R1, R0, R0` -> `(a + sext8(b)) & 0xFFFFFFFF`
+fn @Arm32Xtab(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %m32 = const.i64 4294967295
+    %t8 = trunc.i8 %b
+    %se = sext.i64 %t8
+    %s = add.wrap.i64 %a, %se
+    %r = and.i64 %s, %m32
+    ret %r
+}
+
+// ARM32 `XTABU R1, R0, R0` -> `(a + zext8(b)) & 0xFFFFFFFF`
+fn @Arm32Xtabu(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %m8 = const.i64 255
+    %m32 = const.i64 4294967295
+    %ze = and.i64 %b, %m8
+    %s = add.wrap.i64 %a, %ze
+    %r = and.i64 %s, %m32
+    ret %r
+}
+
+// ARM32 `MMUL R0, R1, R0` -> `((sext32(a) * sext32(b)) >>s 32) & 0xFFFFFFFF`
+fn @Arm32Mmul(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %c32 = const.i64 32
+    %m32 = const.i64 4294967295
+    %a32 = trunc.i32 %a
+    %as = sext.i64 %a32
+    %b32 = trunc.i32 %b
+    %bs = sext.i64 %b32
+    %p = mul.wrap.i64 %as, %bs
+    %hi = ashr.i64 %p, %c32
+    %r = and.i64 %hi, %m32
+    ret %r
+}
+
+// ARM32 raw `WORD $0xe6bf0f30` (`REV R0, R0`) -> bswap32
+fn @Arm32RawRev(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %c32 = const.i64 32
+    %sw = intrin.bswap.i64 %x
+    %r = lshr.i64 %sw, %c32
+    ret %r
+}
+
+// ARM32 raw `WORD $0xe6bf0fb0` (`REV16 R0, R0`) -> byte-swap within each 16-bit halfword
+fn @Arm32RawRev16(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %m32 = const.i64 4294967295
+    %k = const.i64 16711935
+    %c8 = const.i64 8
+    %x32 = and.i64 %x, %m32
+    %lo0 = and.i64 %x32, %k
+    %lo = shl.i64 %lo0, %c8
+    %hi0 = lshr.i64 %x32, %c8
+    %hi = and.i64 %hi0, %k
+    %r = or.i64 %lo, %hi
+    ret %r
+}
+
+// Wasm SIMD128 `V128Bitselect` -> `(a & c) | (b & ~c)`
+fn @WasmV128Bitselect(i64, i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b, i64 %c):
+    %m1 = const.i64 -1
+    %nc = xor.i64 %c, %m1
+    %p1 = and.i64 %a, %c
+    %p2 = and.i64 %b, %nc
+    %r = or.i64 %p1, %p2
+    ret %r
+}
+
+// Wasm SIMD128 `I64x2Add` -> `a + b`
+fn @WasmI64x2Add(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %r = add.wrap.i64 %a, %b
+    ret %r
+}
+
+// Wasm SIMD128 `I32x4Mul` -> `(a * b) & 0xFFFFFFFF`
+fn @WasmI32x4Mul(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %m32 = const.i64 4294967295
+    %p = mul.wrap.i64 %a, %b
+    %r = and.i64 %p, %m32
+    ret %r
+}
+
+// Wasm SIMD128 `I32x4Shl` -> `(a << (k & 31)) & 0xFFFFFFFF`
+fn @WasmI32x4Shl(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %k):
+    %m31 = const.i64 31
+    %m32 = const.i64 4294967295
+    %sh = and.i64 %k, %m31
+    %s = shl.i64 %a, %sh
+    %r = and.i64 %s, %m32
+    ret %r
+}
+
+// Wasm SIMD128 `I16x8AddSatU` -> `min(u16(a) + u16(b), 65535)`
+fn @WasmI16x8AddSatU(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %m16 = const.i64 65535
+    %a16 = and.i64 %a, %m16
+    %b16 = and.i64 %b, %m16
+    %s = add.wrap.i64 %a16, %b16
+    %gt = icmp.sgt.i1 %s, %m16
+    %r = select.i64 %gt, %m16, %s
+    ret %r
+}
+
+// Wasm SIMD128 `I32x4DotI16x8S` -> `(s16(a0)*s16(b0) + s16(a1)*s16(b1)) & 0xFFFFFFFF`
+fn @WasmI32x4DotI16x8S(i64, i64, i64, i64) -> (i64) cc(c) {
+bb0(i64 %a0, i64 %a1, i64 %b0, i64 %b1):
+    %m32 = const.i64 4294967295
+    %t0 = trunc.i16 %a0
+    %s0 = sext.i64 %t0
+    %t1 = trunc.i16 %b0
+    %s1 = sext.i64 %t1
+    %t2 = trunc.i16 %a1
+    %s2 = sext.i64 %t2
+    %t3 = trunc.i16 %b1
+    %s3 = sext.i64 %t3
+    %p0 = mul.wrap.i64 %s0, %s1
+    %p1 = mul.wrap.i64 %s2, %s3
+    %sum = add.wrap.i64 %p0, %p1
+    %r = and.i64 %sum, %m32
+    ret %r
+}
+
+// Wasm SIMD128 `I64x2ExtendLowI32x4S` -> `sext32(x)`
+fn @WasmI64x2ExtendLowI32x4S(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %t32 = trunc.i32 %x
+    %r = sext.i64 %t32
+    ret %r
+}
+
+// Wasm `I32Extend8S` -> `sext8(x) & 0xFFFFFFFF`
+fn @WasmI32Extend8S(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %m32 = const.i64 4294967295
+    %t8 = trunc.i8 %x
+    %se = sext.i64 %t8
+    %r = and.i64 %se, %m32
+    ret %r
 }

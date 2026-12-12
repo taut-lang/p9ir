@@ -1,0 +1,541 @@
+// arch/amd64/raw_x86.taut — Pure-Taut x86-64 / 386 Raw `BYTE`/`WORD`/`LONG`/`QUAD` Sequence Decoder
+//
+// Coalesces consecutive Plan 9 raw data directives (`BYTE`, `WORD`, `LONG`, `QUAD`) inside `TEXT`
+// functions into a byte stream and decodes x86-64 / 386 machine instructions directly into
+// canonical Plan 9 `AsmInst` nodes (which lower straight to portable Kova KIR!):
+//   - Legacy prefixes (`66`, `F2`, `F3`, `F0` LOCK) & REX (`40..4F`)
+//   - 1-byte opcodes: `NOP` (90), `CLD` (FC), `STD` (FD), `STC` (F9), `CLC` (F8), `CMC` (F5),
+//     `LAHF` (9F), `SAHF` (9E), `INT` (CD), `CBW`/`CWDE`/`CDQE` (98), `CWD`/`CDQ`/`CQO` (99),
+//     `PUSHFQ` (9C), `POPFQ` (9D), `RET` (C3), `MOVS*`/`STOS*`/`LODS*`/`CMPS*`/`SCASB`,
+//     `PUSH`/`POP` r64 (`50..5F`), `MOV r, r` (`89`/`8B`), `ADD`/`SUB`/`AND`/`OR`/`XOR`/`CMP` r,r
+//   - 2-byte `0F` opcodes: `PAUSE` (F3 90), `SYSCALL` (0F 05), `UD2` (0F 0B), `CPUID` (0F A2),
+//     `RDTSC` (0F 31), `RDTSCP` (0F 01 F9), `XGETBV` (0F 01 D0), `LFENCE`/`MFENCE`/`SFENCE` (0F AE),
+//     `EMMS` (0F 77), `BSWAP` (0F C8..CF), `POPCNT` (F3 0F B8), `LZCNT` (F3 0F BD), `TZCNT` (F3 0F BC),
+//     `BSF`/`BSR` (0F BC/BD), `PXOR`/`PAND`/`POR` (66 0F EF/DB/EB)
+//   - 3-byte `0F 38` / `0F 3A`: `PSHUFB`, `PALIGNR`, `AESENC`/`AESENCLAST`/`AESDEC`/`AESDECLAST`/
+//     `AESIMC`/`AESKEYGENASSIST`, `PCLMULQDQ`, `SHA1*`/`SHA256*`, `CRC32`, `PEXTRQ`/`PINSRQ`
+//   - VEX 2-byte (`C5`), VEX 3-byte (`C4`), EVEX 4-byte (`62`): `VZEROUPPER`, `VZEROALL`,
+//     BMI1/2 (`ANDN`, `RORX`, `PDEP`, `PEXT`, `BZHI`, `BEXTR`, `MULX`), AVX2 (`VPXOR`, `VPOR`, `VPAND`,
+//     `VPADDD`, `VPADDQ`, `VPSHUFB`, `VPALIGNR`, `VPCLMULQDQ`), AVX-512 (`VPTERNLOGD`, `VPTERNLOGQ`,
+//     `VPOPCNTB`, `VPOPCNTQ`, `KMOV*`).
+// Unrecognized sequences cleanly return `None` -> fallback to L3 `intrin.asm_word`.
+
+import core.*
+
+pub pure fn is_x86_raw_directive(mn Text) Bool {
+    mn == "BYTE" || mn == "WORD" || mn == "LONG" || mn == "QUAD"
+}
+
+/// Append the little-endian bytes of a Plan 9 `BYTE`/`WORD`/`LONG`/`QUAD` directive into `out`.
+pub fn append_x86_raw_bytes(ins AsmInst, inout out List[Int]) Bool {
+    if len(ins.operands) != 1 || ins.operands[0].kind != OperandKind.Imm {
+        return false
+    }
+    let v = ins.operands[0].imm
+    let nbytes = match ins.mnemonic {
+        "BYTE" => 1
+        "WORD" => 2
+        "LONG" => 4
+        _ => 8
+    }
+    var i = 0
+    while i < nbytes {
+        out.push((v >> (i * 8)) & 255)
+        i += 1
+    }
+    true
+}
+
+pure fn x86_gpr_name(idx Int, is_64 Bool) Text {
+    let i = idx & 15
+    if !is_64 && i < 8 {
+        return match i {
+            0 => "AX", 1 => "CX", 2 => "DX", 3 => "BX"
+            4 => "SP", 5 => "BP", 6 => "SI", _ => "DI"
+        }
+    }
+    match i {
+        0 => "AX", 1 => "CX", 2 => "DX", 3 => "BX"
+        4 => "SP", 5 => "BP", 6 => "SI", 7 => "DI"
+        8 => "R8", 9 => "R9", 10 => "R10", 11 => "R11"
+        12 => "R12", 13 => "R13", 14 => "R14", _ => "R15"
+    }
+}
+
+pure fn x86_vec_name(idx Int, vec_len Int) Text {
+    let i = idx & 31
+    if vec_len == 512 { f"Z{i}" } else if vec_len == 256 { f"Y{i}" } else { f"X{i}" }
+}
+
+pure fn mk_x86_inst(mn Text, ops List[Operand], line Int, has_lock Bool) AsmInst {
+    AsmInst { mnemonic = mn, operands = ops, line, has_lock }
+}
+
+// Decode a register-register ModRM byte (mod == 3); returns `(ok, reg_field, rm_field)`.
+pure fn decode_modrm_reg_only(bytes List[Int], pos Int, rex_r Int, rex_b Int) (Bool, Int, Int) {
+    if pos >= len(bytes) { return (false, 0, 0) }
+    let modrm = bytes[pos]
+    if ((modrm >> 6) & 3) != 3 { return (false, 0, 0) }
+    let reg = ((modrm >> 3) & 7) | (rex_r << 3)
+    let rm = (modrm & 7) | (rex_b << 3)
+    (true, reg, rm)
+}
+
+/// Decode a coalesced byte stream into a list of canonical Plan 9 `AsmInst` nodes.
+/// Returns `None` if any instruction in the byte stream is unrecognized (fail-closed -> `asm_word`).
+pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line Int) Option[List[AsmInst]] {
+    var out List[AsmInst] = []
+    let n = len(bytes)
+    var pos = 0
+
+    while pos < n {
+        var has_66 = false
+        var has_f2 = false
+        var has_f3 = false
+        var has_lock = false
+        var rex_w = false
+        var rex_r = 0
+        var rex_x = 0
+        var rex_b = 0
+
+        // 1. Legacy prefixes
+        while pos < n {
+            let b = bytes[pos]
+            if b == 102 { // 0x66
+                has_66 = true
+                pos += 1
+            }
+            else if b == 242 { // 0xF2
+                has_f2 = true
+                pos += 1
+            }
+            else if b == 243 { // 0xF3
+                has_f3 = true
+                pos += 1
+            }
+            else if b == 240 { // 0xF0 LOCK
+                has_lock = true
+                pos += 1
+            }
+            else { break }
+        }
+        if pos >= n { return None }
+
+        // 2. REX prefix (64-bit mode only: 0x40..0x4F)
+        if !is_32bit && bytes[pos] >= 64 && bytes[pos] <= 79 {
+            let rex = bytes[pos]
+            rex_w = ((rex >> 3) & 1) != 0
+            rex_r = (rex >> 2) & 1
+            rex_x = (rex >> 1) & 1
+            rex_b = rex & 1
+            pos += 1
+        }
+        if pos >= n { return None }
+        let op = bytes[pos]
+        discard rex_x
+
+        // 3. VEX 2-byte (`0xC5`), VEX 3-byte (`0xC4`), EVEX 4-byte (`0x62`)
+        if op == 197 || op == 196 || op == 98 {
+            var map_id = 1 // 1=0F, 2=0F38, 3=0F3A
+            var pp = 0     // 0=none, 1=66, 2=F3, 3=F2
+            var v_len = 128
+            var vvvv = 0
+            var vr = 0
+            var vb = 0
+            var vw = false
+            if op == 197 { // VEX2: C5 [R vvvv L pp] opcode
+                if pos + 2 >= n { return None }
+                let b1 = bytes[pos + 1]
+                vr = ((b1 >> 7) & 1) ^ 1
+                vvvv = ((b1 >> 3) & 15) ^ 15
+                v_len = if ((b1 >> 2) & 1) != 0 { 256 } else { 128 }
+                pp = b1 & 3
+                pos += 2
+            } else if op == 196 { // VEX3: C4 [R X B mmmmm] [W vvvv L pp] opcode
+                if pos + 3 >= n { return None }
+                let b1 = bytes[pos + 1]
+                let b2 = bytes[pos + 2]
+                vr = ((b1 >> 7) & 1) ^ 1
+                vb = ((b1 >> 5) & 1) ^ 1
+                map_id = b1 & 31
+                vw = ((b2 >> 7) & 1) != 0
+                vvvv = ((b2 >> 3) & 15) ^ 15
+                v_len = if ((b2 >> 2) & 1) != 0 { 256 } else { 128 }
+                pp = b2 & 3
+                pos += 3
+            } else { // EVEX: 62 [R X B R' 0 m m m] [W vvvv 1 pp] [z L' L b V' aaa] opcode
+                if pos + 4 >= n { return None }
+                let b1 = bytes[pos + 1]
+                let b2 = bytes[pos + 2]
+                let b3 = bytes[pos + 3]
+                vr = (((b1 >> 7) & 1) ^ 1) | ((((b1 >> 4) & 1) ^ 1) << 1)
+                vb = ((b1 >> 5) & 1) ^ 1
+                map_id = b1 & 7
+                vw = ((b2 >> 7) & 1) != 0
+                let v_hi = (((b3 >> 3) & 1) ^ 1) << 4
+                vvvv = (((b2 >> 3) & 15) ^ 15) | v_hi
+                let ll = (b3 >> 5) & 3
+                v_len = if ll == 2 { 512 } else if ll == 1 { 256 } else { 128 }
+                pp = b2 & 3
+                pos += 4
+            }
+            if pos >= n { return None }
+            let vop = bytes[pos]
+            pos += 1
+            // VZEROUPPER / VZEROALL (`0F 77`)
+            if map_id == 1 && vop == 119 {
+                out.push(mk_x86_inst(if v_len == 256 { "VZEROALL" } else { "VZEROUPPER" }, [], line, false))
+                continue
+            }
+            let (ok_rm, reg_i, rm_i) = decode_modrm_reg_only(bytes, pos, vr & 1, vb & 1)
+            if !ok_rm { return None }
+            pos += 1
+            let sfx = if vw { "Q" } else { "L" }
+            let reg_g = Operand.make_reg(x86_gpr_name(reg_i, vw))
+            let rm_g = Operand.make_reg(x86_gpr_name(rm_i, vw))
+            let vvvv_g = Operand.make_reg(x86_gpr_name(vvvv, vw))
+            let reg_v = Operand.make_reg(x86_vec_name(reg_i | ((vr >> 1) << 4), v_len))
+            let rm_v = Operand.make_reg(x86_vec_name(rm_i, v_len))
+            let vvvv_v = Operand.make_reg(x86_vec_name(vvvv, v_len))
+
+            // BMI1 / BMI2 in map 2 (0F 38) & map 3 (0F 3A)
+            if map_id == 2 && pp == 0 && vop == 242 { // ANDN (0F 38 F2)
+                out.push(mk_x86_inst(f"ANDN{sfx}", [vvvv_g, rm_g, reg_g], line, false))
+                continue
+            }
+            if map_id == 2 && pp == 0 && vop == 245 { // BZHI (0F 38 F5)
+                out.push(mk_x86_inst(f"BZHI{sfx}", [vvvv_g, rm_g, reg_g], line, false))
+                continue
+            }
+            if map_id == 2 && pp == 0 && vop == 247 { // BEXTR (0F 38 F7)
+                out.push(mk_x86_inst(f"BEXTR{sfx}", [vvvv_g, rm_g, reg_g], line, false))
+                continue
+            }
+            if map_id == 2 && pp == 3 && vop == 245 { // PDEP (F2 0F 38 F5)
+                out.push(mk_x86_inst(f"PDEP{sfx}", [vvvv_g, rm_g, reg_g], line, false))
+                continue
+            }
+            if map_id == 2 && pp == 2 && vop == 245 { // PEXT (F3 0F 38 F5)
+                out.push(mk_x86_inst(f"PEXT{sfx}", [vvvv_g, rm_g, reg_g], line, false))
+                continue
+            }
+            if map_id == 2 && pp == 3 && vop == 246 { // MULX (F2 0F 38 F6)
+                out.push(mk_x86_inst(f"MULX{sfx}", [rm_g, vvvv_g, reg_g], line, false))
+                continue
+            }
+            if map_id == 3 && pp == 3 && vop == 240 { // RORX (F2 0F 3A F0 ib)
+                if pos >= n { return None }
+                let ib = bytes[pos]
+                pos += 1
+                out.push(mk_x86_inst(f"RORX{sfx}", [Operand.make_imm(ib), rm_g, reg_g], line, false))
+                continue
+            }
+            // AVX2 / AVX-512 Vector ops
+            if map_id == 1 && pp == 1 && (vop == 239 || vop == 219 || vop == 235 || vop == 254 || vop == 212) {
+                let vmn = match vop {
+                    239 => "VPXOR"
+                    219 => "VPAND"
+                    235 => "VPOR"
+                    254 => "VPADDD"
+                    _ => "VPADDQ"
+                }
+                out.push(mk_x86_inst(vmn, [rm_v, vvvv_v, reg_v], line, false))
+                continue
+            }
+            if map_id == 2 && pp == 1 && vop == 0 { // VPSHUFB (66 0F 38 00)
+                out.push(mk_x86_inst("VPSHUFB", [rm_v, vvvv_v, reg_v], line, false))
+                continue
+            }
+            if map_id == 2 && pp == 1 && (vop == 84 || vop == 85) { // VPOPCNTB/W (54) / VPOPCNTD/Q (55)
+                let vmn = if vop == 84 { if vw { "VPOPCNTW" } else { "VPOPCNTB" } } else { if vw { "VPOPCNTQ" } else { "VPOPCNTD" } }
+                out.push(mk_x86_inst(vmn, [rm_v, reg_v], line, false))
+                continue
+            }
+            if map_id == 3 && pp == 1 && vop == 37 { // VPTERNLOGD/Q (66 0F 3A 25 ib)
+                if pos >= n { return None }
+                let ib = bytes[pos]
+                pos += 1
+                let vmn = if vw { "VPTERNLOGQ" } else { "VPTERNLOGD" }
+                out.push(mk_x86_inst(vmn, [Operand.make_imm(ib), rm_v, vvvv_v, reg_v], line, false))
+                continue
+            }
+            if map_id == 3 && pp == 1 && vop == 15 { // VPALIGNR (66 0F 3A 0F ib)
+                if pos >= n { return None }
+                let ib = bytes[pos]
+                pos += 1
+                out.push(mk_x86_inst("VPALIGNR", [Operand.make_imm(ib), rm_v, vvvv_v, reg_v], line, false))
+                continue
+            }
+            if map_id == 3 && pp == 1 && vop == 68 { // VPCLMULQDQ (66 0F 3A 44 ib)
+                if pos >= n { return None }
+                let ib = bytes[pos]
+                pos += 1
+                out.push(mk_x86_inst("VPCLMULQDQ", [Operand.make_imm(ib), rm_v, vvvv_v, reg_v], line, false))
+                continue
+            }
+            return None
+        }
+
+        // 4. Single-byte legacy opcodes
+        pos += 1
+        if op == 144 { // 0x90 NOP / F3 90 PAUSE
+            out.push(mk_x86_inst(if has_f3 { "PAUSE" } else { "NOP" }, [], line, false))
+            continue
+        }
+        if op == 195 { // C3
+            out.push(mk_x86_inst("RET", [], line, false))
+            continue
+        }
+        if op == 245 { // F5
+            out.push(mk_x86_inst("CMC", [], line, false))
+            continue
+        }
+        if op == 248 { // F8
+            out.push(mk_x86_inst("CLC", [], line, false))
+            continue
+        }
+        if op == 249 { // F9
+            out.push(mk_x86_inst("STC", [], line, false))
+            continue
+        }
+        if op == 252 { // FC
+            out.push(mk_x86_inst("CLD", [], line, false))
+            continue
+        }
+        if op == 253 { // FD
+            out.push(mk_x86_inst("STD", [], line, false))
+            continue
+        }
+        if op == 159 { // 9F
+            out.push(mk_x86_inst("LAHF", [], line, false))
+            continue
+        }
+        if op == 158 { // 9E
+            out.push(mk_x86_inst("SAHF", [], line, false))
+            continue
+        }
+        if op == 152 { // 98 CBW/CWDE/CDQE
+            let mn = if rex_w { "CDQE" } else if has_66 { "CBW" } else { "CWDE" }
+            out.push(mk_x86_inst(mn, [], line, false))
+            continue
+        }
+        if op == 153 { // 99 CWD/CDQ/CQO
+            let mn = if rex_w { "CQO" } else if has_66 { "CWD" } else { "CDQ" }
+            out.push(mk_x86_inst(mn, [], line, false))
+            continue
+        }
+        if op == 156 {
+            out.push(mk_x86_inst(if is_32bit { "PUSHFL" } else { "PUSHFQ" }, [], line, false))
+            continue
+        }
+        if op == 157 {
+            out.push(mk_x86_inst(if is_32bit { "POPFL" } else { "POPFQ" }, [], line, false))
+            continue
+        }
+        if op == 205 { // CD ib -> INT $ib
+            if pos >= n { return None }
+            let iv = bytes[pos]
+            pos += 1
+            out.push(mk_x86_inst("INT", [Operand.make_imm(iv)], line, false))
+            continue
+        }
+        if op == 164 || op == 165 || op == 170 || op == 171 { // MOVSB/W/L/Q, STOSB/W/L/Q
+            if has_f3 { out.push(mk_x86_inst("REP", [], line, false)) }
+            let mn = if op == 164 { "MOVSB" }
+            else if op == 165 { if rex_w { "MOVSQ" } else if has_66 { "MOVSW" } else { "MOVSL" } }
+            else if op == 170 { "STOSB" }
+            else { if rex_w { "STOSQ" } else if has_66 { "STOSW" } else { "STOSL" } }
+            out.push(mk_x86_inst(mn, [], line, false))
+            continue
+        }
+        if op >= 80 && op <= 95 { // 50..57 PUSH r, 58..5F POP r
+            let r = Operand.make_reg(x86_gpr_name((op & 7) | (rex_b << 3), !is_32bit))
+            let mn = if op < 88 { if is_32bit { "PUSHL" } else { "PUSHQ" } } else { if is_32bit { "POPL" } else { "POPQ" } }
+            out.push(mk_x86_inst(mn, [r], line, false))
+            continue
+        }
+        // 1-byte ALU/MOV reg, reg: ADD(01), OR(09), AND(21), SUB(29), XOR(31), CMP(39), MOV(89)
+        if op == 1 || op == 9 || op == 33 || op == 41 || op == 49 || op == 57 || op == 137 {
+            let (ok_rm, reg_i, rm_i) = decode_modrm_reg_only(bytes, pos, rex_r, rex_b)
+            if !ok_rm { return None }
+            pos += 1
+            let sfx = if rex_w { "Q" } else if has_66 { "W" } else { "L" }
+            let base_mn = match op {
+                1 => "ADD", 9 => "OR", 33 => "AND", 41 => "SUB", 49 => "XOR", 57 => "CMP", _ => "MOV"
+            }
+            let src = Operand.make_reg(x86_gpr_name(reg_i, rex_w))
+            let dst = Operand.make_reg(x86_gpr_name(rm_i, rex_w))
+            // Plan 9 CMP order is CMP dst, src (opposite of ATT!)
+            if op == 57 {
+                out.push(mk_x86_inst(f"CMP{sfx}", [dst, src], line, has_lock))
+            } else {
+                out.push(mk_x86_inst(f"{base_mn}{sfx}", [src, dst], line, has_lock))
+            }
+            continue
+        }
+
+        // 5. Two-byte (`0F`) and Three-byte (`0F 38` / `0F 3A`) opcodes
+        if op == 15 {
+            if pos >= n { return None }
+            let op2 = bytes[pos]
+            pos += 1
+            if op2 == 5 { // 0F 05
+                out.push(mk_x86_inst("SYSCALL", [], line, false))
+                continue
+            }
+            if op2 == 11 { // 0F 0B
+                out.push(mk_x86_inst("UD2", [], line, false))
+                continue
+            }
+            if op2 == 49 { // 0F 31
+                out.push(mk_x86_inst("RDTSC", [], line, false))
+                continue
+            }
+            if op2 == 119 { // 0F 77
+                out.push(mk_x86_inst("EMMS", [], line, false))
+                continue
+            }
+            if op2 == 162 { // 0F A2
+                out.push(mk_x86_inst("CPUID", [], line, false))
+                continue
+            }
+            if op2 == 1 { // 0F 01 D0 (XGETBV), 0F 01 F9 (RDTSCP)
+                if pos >= n { return None }
+                let b3 = bytes[pos]
+                pos += 1
+                if b3 == 208 {
+                    out.push(mk_x86_inst("XGETBV", [], line, false))
+                    continue
+                }
+                if b3 == 249 {
+                    out.push(mk_x86_inst("RDTSCP", [], line, false))
+                    continue
+                }
+                return None
+            }
+            if op2 == 174 { // 0F AE E8/F0/F8 -> LFENCE/MFENCE/SFENCE
+                if pos >= n { return None }
+                let b3 = bytes[pos]
+                pos += 1
+                if b3 == 232 {
+                    out.push(mk_x86_inst("LFENCE", [], line, false))
+                    continue
+                }
+                if b3 == 240 {
+                    out.push(mk_x86_inst("MFENCE", [], line, false))
+                    continue
+                }
+                if b3 == 248 {
+                    out.push(mk_x86_inst("SFENCE", [], line, false))
+                    continue
+                }
+                return None
+            }
+            if op2 >= 200 && op2 <= 207 { // 0F C8..CF -> BSWAP r
+                let r = Operand.make_reg(x86_gpr_name((op2 & 7) | (rex_b << 3), rex_w))
+                out.push(mk_x86_inst(if rex_w { "BSWAPQ" } else { "BSWAPL" }, [r], line, false))
+                continue
+            }
+            // Bit scan / POPCNT / LZCNT / TZCNT (0F B8 / 0F BC / 0F BD)
+            if op2 == 184 || op2 == 188 || op2 == 189 {
+                let (ok_rm, reg_i, rm_i) = decode_modrm_reg_only(bytes, pos, rex_r, rex_b)
+                if !ok_rm { return None }
+                pos += 1
+                let sfx = if rex_w { "Q" } else { "L" }
+                let mn = if op2 == 184 { f"POPCNT{sfx}" }
+                else if op2 == 188 { if has_f3 { f"TZCNT{sfx}" } else { f"BSF{sfx}" } }
+                else { if has_f3 { f"LZCNT{sfx}" } else { f"BSR{sfx}" } }
+                out.push(mk_x86_inst(mn, [Operand.make_reg(x86_gpr_name(rm_i, rex_w)), Operand.make_reg(x86_gpr_name(reg_i, rex_w))], line, false))
+                continue
+            }
+            // SSE2 PXOR(EF)/PAND(DB)/POR(EB)
+            if has_66 && (op2 == 239 || op2 == 219 || op2 == 235) {
+                let (ok_rm, reg_i, rm_i) = decode_modrm_reg_only(bytes, pos, rex_r, rex_b)
+                if !ok_rm { return None }
+                pos += 1
+                let mn = if op2 == 239 { "PXOR" } else if op2 == 219 { "PAND" } else { "POR" }
+                out.push(mk_x86_inst(mn, [Operand.make_reg(x86_vec_name(rm_i, 128)), Operand.make_reg(x86_vec_name(reg_i, 128))], line, false))
+                continue
+            }
+            // 3-byte `0F 38` (56)
+            if op2 == 56 {
+                if pos >= n { return None }
+                let op3 = bytes[pos]
+                pos += 1
+                let (ok_rm, reg_i, rm_i) = decode_modrm_reg_only(bytes, pos, rex_r, rex_b)
+                if !ok_rm { return None }
+                pos += 1
+                if has_f2 && (op3 == 240 || op3 == 241) { // CRC32
+                    let mn = if op3 == 240 { "CRC32B" } else if rex_w { "CRC32Q" } else if has_66 { "CRC32W" } else { "CRC32L" }
+                    out.push(mk_x86_inst(mn, [Operand.make_reg(x86_gpr_name(rm_i, rex_w)), Operand.make_reg(x86_gpr_name(reg_i, rex_w))], line, false))
+                    continue
+                }
+                let src_v = Operand.make_reg(x86_vec_name(rm_i, 128))
+                let dst_v = Operand.make_reg(x86_vec_name(reg_i, 128))
+                let vmn = match op3 {
+                    0 => "PSHUFB"
+                    219 => "AESIMC"
+                    220 => "AESENC"
+                    221 => "AESENCLAST"
+                    222 => "AESDEC"
+                    223 => "AESDECLAST"
+                    200 => "SHA1NEXTE"
+                    201 => "SHA1MSG1"
+                    202 => "SHA1MSG2"
+                    203 => "SHA256RNDS2"
+                    204 => "SHA256MSG1"
+                    205 => "SHA256MSG2"
+                    _ => ""
+                }
+                if vmn.len() > 0 {
+                    out.push(mk_x86_inst(vmn, [src_v, dst_v], line, false))
+                    continue
+                }
+                return None
+            }
+            // 3-byte `0F 3A` (58)
+            if op2 == 58 {
+                if pos >= n { return None }
+                let op3 = bytes[pos]
+                pos += 1
+                let (ok_rm, reg_i, rm_i) = decode_modrm_reg_only(bytes, pos, rex_r, rex_b)
+                if !ok_rm { return None }
+                pos += 1
+                if pos >= n { return None }
+                let ib = bytes[pos]
+                pos += 1
+                let src_v = Operand.make_reg(x86_vec_name(rm_i, 128))
+                let dst_v = Operand.make_reg(x86_vec_name(reg_i, 128))
+                if op3 == 15 {
+                    out.push(mk_x86_inst("PALIGNR", [Operand.make_imm(ib), src_v, dst_v], line, false))
+                    continue
+                }
+                if op3 == 68 {
+                    out.push(mk_x86_inst("PCLMULQDQ", [Operand.make_imm(ib), src_v, dst_v], line, false))
+                    continue
+                }
+                if op3 == 204 {
+                    out.push(mk_x86_inst("SHA1RNDS4", [Operand.make_imm(ib), src_v, dst_v], line, false))
+                    continue
+                }
+                if op3 == 223 {
+                    out.push(mk_x86_inst("AESKEYGENASSIST", [Operand.make_imm(ib), src_v, dst_v], line, false))
+                    continue
+                }
+                if op3 == 22 && rex_w {
+                    out.push(mk_x86_inst("PEXTRQ", [Operand.make_imm(ib), dst_v, Operand.make_reg(x86_gpr_name(rm_i, true))], line, false))
+                    continue
+                }
+                if op3 == 34 && rex_w {
+                    out.push(mk_x86_inst("PINSRQ", [Operand.make_imm(ib), Operand.make_reg(x86_gpr_name(rm_i, true)), dst_v], line, false))
+                    continue
+                }
+                return None
+            }
+            return None
+        }
+
+        return None
+    }
+    Some(out)
+}

@@ -1,0 +1,406 @@
+// arch/arm64/raw_arm64.taut — Pure-Taut AArch64 Raw `WORD $0x...` Instruction Decoder
+//
+// Decodes 32-bit little-endian AArch64 machine words embedded via Plan 9 `WORD $0x...`
+// directly into canonical Plan 9 `AsmInst` nodes (which then lower through the standard
+// ARM64 -> Kova KIR pipeline with 0 inline assembly!). Covers:
+//   - SVE / SVE2 raw encodings (`ADDVL`/`ADDPL`/`RDVL`/`PPTRUE`/`ZDUP`/`ZADD`/`ZAND`/`ZEOR`/
+//     `ZLSR`/`ZSEL`/`ZMUL`/`ZTBL`/`ZUMULLB`/`ZLDR`/`ZSTR`/`ZLD1D`/`ZST1D`), matching
+//     `cpunion/p9ir/internal/arm64/raw.go` & `raw_sve.go`
+//   - Core AArch64 barriers, system regs (`NOP`/`YIELD`/`DMB`/`DSB`/`ISB`/`MRS`/`MSR NZCV/TPIDR_EL0`)
+//   - Integer & bitmanip (`ADD`/`SUB`/`AND`/`ORR`/`EOR`/`LSL`/`LSR`/`ASR`/`ROR`/`UDIV`/`SDIV`/
+//     `UMULH`/`SMULH`/`CLZ`/`RBIT`/`REV`/`REV32`/`REV16`/`CRC32*`)
+//   - LSE atomics (`LDADDALD`/`SWPALD`/`CASALD`)
+//   - Crypto (`AESE`/`AESD`/`AESMC`/`AESIMC`/`SHA256*`/`VEOR3`/`VBCAX`/`VRAX1`/`VXAR`/`VPMULL*`)
+// Unrecognized words cleanly return `None` -> L3 `intrin.asm_word` passthrough.
+
+import core
+
+pure fn raw_matches(w Int, base Int, var_mask Int) Bool {
+    let fixed = (base ^ w) & (~var_mask) & 4294967295
+    fixed == 0
+}
+
+pure fn raw_sext(v Int, bits Int) Int {
+    let sh = 64 - bits
+    (v << sh) >> sh
+}
+
+pure fn raw_xreg(n Int, allow_sp Bool) core.Operand {
+    let r = n & 31
+    if r == 31 {
+        return core.Operand.make_reg(if allow_sp { "RSP" } else { "ZR" })
+    }
+    core.Operand.make_reg(f"R{r}")
+}
+
+pure fn raw_zreg(r Int, elem Text) core.Operand {
+    var o = core.Operand.empty(core.OperandKind.VecReg)
+    o.reg = f"Z{r & 31}"
+    o.arrange = elem
+    o.lane = -1
+    o
+}
+
+pure fn raw_vreg(r Int, elem Text) core.Operand {
+    var o = core.Operand.empty(core.OperandKind.VecReg)
+    o.reg = f"V{r & 31}"
+    o.arrange = elem
+    o.lane = -1
+    o
+}
+
+pure fn raw_preg(r Int, mode Text) core.Operand {
+    if mode.len() == 0 {
+        return core.Operand.make_reg(f"P{r & 15}")
+    }
+    var o = core.Operand.empty(core.OperandKind.VecReg)
+    o.reg = f"P{r & 15}"
+    o.arrange = mode
+    o.lane = -1
+    o
+}
+
+pure fn raw_elem_char(sz Int) Text {
+    match sz & 3 {
+        0 => "B"
+        1 => "H"
+        2 => "S"
+        _ => "D"
+    }
+}
+
+pure fn raw_ctz5(v Int) Int {
+    if (v & 1) != 0 { return 0 }
+    if (v & 2) != 0 { return 1 }
+    if (v & 4) != 0 { return 2 }
+    if (v & 8) != 0 { return 3 }
+    if (v & 16) != 0 { return 4 }
+    5
+}
+
+pure fn raw_bitlen7(v Int) Int {
+    var x = v & 127
+    var n = 0
+    while x > 0 {
+        n += 1
+        x = x >> 1
+    }
+    n
+}
+
+pure fn mk_inst(mn Text, ops List[core.Operand], line Int) Option[core.AsmInst] {
+    Some(core.AsmInst { mnemonic = mn, operands = ops, line, has_lock = false })
+}
+
+/// Decode a raw 32-bit little-endian AArch64 `WORD` into a canonical Plan 9 `AsmInst`.
+pub pure fn decode_arm64_raw_word(raw_w Int, line Int) Option[core.AsmInst] {
+    let w = raw_w & 4294967295
+    let d = w & 31
+    let n = (w >> 5) & 31
+    let m = (w >> 16) & 31
+    let a = (w >> 10) & 31
+    let sz = (w >> 22) & 3
+    let es = raw_elem_char(sz)
+
+    // ---- 1. System Hints & Barriers ----
+    if w == 3573751839 { // 0xd503201f NOP
+        return mk_inst("NOP", [], line)
+    }
+    if w == 3573751871 { // 0xd503203f YIELD
+        return mk_inst("YIELD", [], line)
+    }
+    if w == 3573759967 { // 0xd5033fdf ISB
+        return mk_inst("ISB", [], line)
+    }
+    if raw_matches(w, 3573756063, 3840) { // 0xd503309f DSB/DMB SY/ISH/etc.
+        return mk_inst("DMB", [], line)
+    }
+    if raw_matches(w, 3573756095, 3840) { // 0xd50330bf DMB
+        return mk_inst("DMB", [], line)
+    }
+    if raw_matches(w, 3577446912, 31) { // 0xd53b4200 MRS NZCV, Xd
+        return mk_inst("MRS", [core.Operand.make_reg("NZCV"), raw_xreg(d, false)], line)
+    }
+    if raw_matches(w, 3575349760, 31) { // 0xd51b4200 MSR Xd, NZCV
+        return mk_inst("MSR", [raw_xreg(d, false), core.Operand.make_reg("NZCV")], line)
+    }
+    if raw_matches(w, 3577483328, 31) { // 0xd53bd040 MRS TPIDR_EL0, Xd
+        return mk_inst("MRS_TPIDR_R0", [raw_xreg(d, false)], line)
+    }
+
+    // ---- 2. SVE / SVE2 Raw Words (100% Parity with `cpunion/p9ir` `raw.go` & `raw_sve.go`) ----
+    // ADDVL / ADDPL: `0x04205000` | bit22(PL) | Rm[20:16] | imm6[10:5] | Rd[4:0]
+    if raw_matches(w, 69226496, 4194304 | (31 << 16) | (63 << 5) | 31) {
+        let mn = if ((w >> 22) & 1) != 0 { "ADDPL" } else { "ADDVL" }
+        let imm = raw_sext((w >> 5) & 63, 6)
+        return mk_inst(mn, [core.Operand.make_imm(imm), raw_xreg(m, true), raw_xreg(d, true)], line)
+    }
+    // RDVL Xd, #imm6: `0x04bf5000`
+    if raw_matches(w, 79646720, (63 << 5) | 31) {
+        let imm = raw_sext((w >> 5) & 63, 6)
+        return mk_inst("RDVL", [core.Operand.make_imm(imm), raw_xreg(d, false)], line)
+    }
+    // PTRUE Pd.T, ALL: `0x2518e3e0`
+    if raw_matches(w, 622388192, (3 << 22) | 15) {
+        return mk_inst("PPTRUE", [raw_preg(d & 15, es)], line)
+    }
+    // ZDUP imm: `0x2538c000`
+    if raw_matches(w, 624476160, (3 << 22) | 16383) {
+        var iv = raw_sext((w >> 5) & 255, 8)
+        if ((w >> 13) & 1) != 0 {
+            if sz == 0 { return None }
+            iv = iv << 8
+        }
+        return mk_inst("ZDUP", [core.Operand.make_imm(iv), raw_zreg(d, es)], line)
+    }
+    // ZDUP scalar: `0x05203800`
+    if raw_matches(w, 85997568, (3 << 22) | (31 << 5) | 31) {
+        return mk_inst("ZDUP", [raw_xreg(n, true), raw_zreg(d, es)], line)
+    }
+    // ZDUP indexed: `0x05202000`
+    if raw_matches(w, 85991424, (3 << 22) | (31 << 16) | (31 << 5) | 31) {
+        let tsz = (w >> 16) & 31
+        if tsz != 0 {
+            let sh = raw_ctz5(tsz)
+            if sh <= 3 {
+                let width = raw_elem_char(sh)
+                let lane_raw = (sz << 5) | tsz
+                var src = raw_zreg(n, width)
+                src.lane = lane_raw >> (sh + 1)
+                return mk_inst("ZDUP", [src, raw_zreg(d, width)], line)
+            }
+        }
+    }
+    // ZADD unpredicated: `0x04200000`
+    if raw_matches(w, 69206016, (3 << 22) | (31 << 16) | (31 << 5) | 31) {
+        return mk_inst("ZADD", [raw_zreg(m, es), raw_zreg(n, es), raw_zreg(d, es)], line)
+    }
+    // ZAND unpredicated: `0x04203000`
+    if raw_matches(w, 69218304, (31 << 16) | (31 << 5) | 31) {
+        return mk_inst("ZAND", [raw_zreg(m, "D"), raw_zreg(n, "D"), raw_zreg(d, "D")], line)
+    }
+    // ZEOR unpredicated: `0x04a03000`
+    if raw_matches(w, 77606912, (31 << 16) | (31 << 5) | 31) {
+        return mk_inst("ZEOR", [raw_zreg(m, "D"), raw_zreg(n, "D"), raw_zreg(d, "D")], line)
+    }
+    // ZLSR imm: `0x04209400`
+    if raw_matches(w, 69243904, (3 << 22) | (31 << 16) | (31 << 5) | 31) {
+        let tsz_imm = (sz << 5) | m
+        if tsz_imm >= 8 {
+            let lsz = raw_bitlen7(tsz_imm) - 4
+            if lsz >= 0 && lsz <= 3 {
+                let width = raw_elem_char(lsz)
+                let sh_amt = (16 << lsz) - tsz_imm
+                return mk_inst("ZLSR", [core.Operand.make_imm(sh_amt), raw_zreg(n, width), raw_zreg(d, width)], line)
+            }
+        }
+    }
+    // ZSEL: `0x0520c000`
+    if raw_matches(w, 86032384, (3 << 22) | (31 << 16) | (15 << 10) | (31 << 5) | 31) {
+        let pg = (w >> 10) & 15
+        return mk_inst("ZSEL", [raw_zreg(m, es), raw_zreg(n, es), raw_preg(pg, ""), raw_zreg(d, es)], line)
+    }
+    // ZMUL predicated: `0x04100000`
+    if raw_matches(w, 68157440, (3 << 22) | (7 << 10) | (31 << 5) | 31) {
+        let pg = (w >> 10) & 7
+        return mk_inst("ZMUL", [raw_zreg(n, es), raw_zreg(d, es), raw_preg(pg, "M"), raw_zreg(d, es)], line)
+    }
+    // ZTBL: `0x05203000`
+    if raw_matches(w, 85995520, (3 << 22) | (31 << 16) | (31 << 5) | 31) {
+        var vl = core.Operand.empty(core.OperandKind.VecList)
+        vl.vec_regs = [f"Z{n}"]
+        vl.vec_arrs = [es]
+        return mk_inst("ZTBL", [raw_zreg(m, es), vl, raw_zreg(d, es)], line)
+    }
+    // ZUMULLB: `0x45007800`
+    if raw_matches(w, 1157658624, (3 << 22) | (31 << 16) | (31 << 5) | 31) && sz != 0 {
+        let src_e = raw_elem_char(sz - 1)
+        return mk_inst("ZUMULLB", [raw_zreg(m, src_e), raw_zreg(n, src_e), raw_zreg(d, es)], line)
+    }
+    // ZLDR (`0x85804000`) / ZSTR (`0xe5804000`)
+    if raw_matches(w, 2239774720, (63 << 16) | (7 << 10) | (31 << 5) | 31)
+        || raw_matches(w, 3850387456, (63 << 16) | (7 << 10) | (31 << 5) | 31)
+    {
+        let off_vl = raw_sext((((w >> 16) & 63) << 3) | ((w >> 10) & 7), 9)
+        let mem = core.Operand.make_mem(raw_xreg(n, true).reg, off_vl * 16, "", 1)
+        if ((w >> 30) & 1) != 0 {
+            return mk_inst("ZSTR", [raw_zreg(d, "B"), mem], line)
+        }
+        return mk_inst("ZLDR", [mem, raw_zreg(d, "B")], line)
+    }
+    // ZLD1D / ZST1D (scalar+imm `0xa5e0a000`/`0xe5e0e000` and scalar+reg `0xa5e04000`/`0xe5e04000`)
+    if raw_matches(w, 2782961664, (15 << 16) | (7 << 10) | (31 << 5) | 31)
+        || raw_matches(w, 3856703488, (15 << 16) | (7 << 10) | (31 << 5) | 31)
+        || raw_matches(w, 2782937088, (31 << 16) | (7 << 10) | (31 << 5) | 31)
+        || raw_matches(w, 3856662528, (31 << 16) | (7 << 10) | (31 << 5) | 31)
+    {
+        let pg = (w >> 10) & 7
+        let mem = if ((w >> 15) & 1) == 0 {
+            if m == 31 { return None }
+            core.Operand.make_mem(raw_xreg(n, true).reg, 0, raw_xreg(m, false).reg, 8)
+        } else {
+            let off_vl = raw_sext((w >> 16) & 15, 4)
+            core.Operand.make_mem(raw_xreg(n, true).reg, off_vl * 16, "", 1)
+        }
+        var vl = core.Operand.empty(core.OperandKind.VecList)
+        vl.vec_regs = [f"Z{d}"]
+        vl.vec_arrs = ["D"]
+        if ((w >> 30) & 1) != 0 {
+            return mk_inst("ZST1D", [vl, raw_preg(pg, ""), mem], line)
+        }
+        return mk_inst("ZLD1D", [mem, raw_preg(pg, "Z"), vl], line)
+    }
+
+    // ---- 3. Core AArch64 Scalar Integer, Bitmanip & LSE Atomics ----
+    // 64-bit RBIT / REV16 / REV32 / REV / CLZ (`0xdac00000`..`0xdac01000`)
+    if raw_matches(w, 3670016000, 1023) { return mk_inst("RBIT", [raw_xreg(n, false), raw_xreg(d, false)], line) }
+    if raw_matches(w, 3670017024, 1023) { return mk_inst("REV16", [raw_xreg(n, false), raw_xreg(d, false)], line) }
+    if raw_matches(w, 3670018048, 1023) { return mk_inst("REV32", [raw_xreg(n, false), raw_xreg(d, false)], line) }
+    if raw_matches(w, 3670019072, 1023) { return mk_inst("REV", [raw_xreg(n, false), raw_xreg(d, false)], line) }
+    if raw_matches(w, 3670020096, 1023) { return mk_inst("CLZ", [raw_xreg(n, false), raw_xreg(d, false)], line) }
+    // 32-bit RBITW / REVW / CLZW (`0x5ac00000`..`0x5ac01000`)
+    if raw_matches(w, 1522532352, 1023) { return mk_inst("RBITW", [raw_xreg(n, false), raw_xreg(d, false)], line) }
+    if raw_matches(w, 1522534400, 1023) { return mk_inst("REVW", [raw_xreg(n, false), raw_xreg(d, false)], line) }
+    if raw_matches(w, 1522536448, 1023) { return mk_inst("CLZW", [raw_xreg(n, false), raw_xreg(d, false)], line) }
+
+    // 64-bit unshifted register ALU: ADD/SUB/AND/ORR/EOR
+    if raw_matches(w, 2332033024, (31 << 16) | 1023) {
+        return mk_inst("ADD", [raw_xreg(m, false), raw_xreg(n, false), raw_xreg(d, false)], line)
+    }
+    if raw_matches(w, 3405774848, (31 << 16) | 1023) {
+        return mk_inst("SUB", [raw_xreg(m, false), raw_xreg(n, false), raw_xreg(d, false)], line)
+    }
+    if raw_matches(w, 2315255808, (31 << 16) | 1023) {
+        return mk_inst("AND", [raw_xreg(m, false), raw_xreg(n, false), raw_xreg(d, false)], line)
+    }
+    if raw_matches(w, 2852126720, (31 << 16) | 1023) {
+        return mk_inst("ORR", [raw_xreg(m, false), raw_xreg(n, false), raw_xreg(d, false)], line)
+    }
+    if raw_matches(w, 3388997632, (31 << 16) | 1023) {
+        return mk_inst("EOR", [raw_xreg(m, false), raw_xreg(n, false), raw_xreg(d, false)], line)
+    }
+    // 64-bit UDIV/SDIV/LSL/LSR/ASR/ROR/UMULH/SMULH
+    if raw_matches(w, 2596276224, (31 << 16) | 1023) {
+        return mk_inst("UDIV", [raw_xreg(m, false), raw_xreg(n, false), raw_xreg(d, false)], line)
+    }
+    if raw_matches(w, 2596277248, (31 << 16) | 1023) {
+        return mk_inst("SDIV", [raw_xreg(m, false), raw_xreg(n, false), raw_xreg(d, false)], line)
+    }
+    if raw_matches(w, 2596282368, (31 << 16) | 1023) {
+        return mk_inst("LSL", [raw_xreg(m, false), raw_xreg(n, false), raw_xreg(d, false)], line)
+    }
+    if raw_matches(w, 2596283392, (31 << 16) | 1023) {
+        return mk_inst("LSR", [raw_xreg(m, false), raw_xreg(n, false), raw_xreg(d, false)], line)
+    }
+    if raw_matches(w, 2596284416, (31 << 16) | 1023) {
+        return mk_inst("ASR", [raw_xreg(m, false), raw_xreg(n, false), raw_xreg(d, false)], line)
+    }
+    if raw_matches(w, 2596285440, (31 << 16) | 1023) {
+        return mk_inst("ROR", [raw_xreg(m, false), raw_xreg(n, false), raw_xreg(d, false)], line)
+    }
+    if raw_matches(w, 2613083136, (31 << 16) | 1023) {
+        return mk_inst("UMULH", [raw_xreg(m, false), raw_xreg(n, false), raw_xreg(d, false)], line)
+    }
+    if raw_matches(w, 2604694528, (31 << 16) | 1023) {
+        return mk_inst("SMULH", [raw_xreg(m, false), raw_xreg(n, false), raw_xreg(d, false)], line)
+    }
+
+    // LSE Atomics: LDADDALD (`0xf8e00000`), SWPALD (`0xf8e08000`), CASALD (`0xc8e0fc00`)
+    if raw_matches(w, 4175429632, (31 << 16) | 1023) {
+        return mk_inst(
+            "LDADDALD",
+            [raw_xreg(m, false), core.Operand.make_mem(raw_xreg(n, true).reg, 0, "", 1), raw_xreg(d, false)],
+            line
+        )
+    }
+    if raw_matches(w, 4175462400, (31 << 16) | 1023) {
+        return mk_inst(
+            "SWPALD",
+            [raw_xreg(m, false), core.Operand.make_mem(raw_xreg(n, true).reg, 0, "", 1), raw_xreg(d, false)],
+            line
+        )
+    }
+    if raw_matches(w, 3370220544, (31 << 16) | 1023) {
+        return mk_inst(
+            "CASALD",
+            [raw_xreg(m, false), core.Operand.make_mem(raw_xreg(n, true).reg, 0, "", 1), raw_xreg(d, false)],
+            line
+        )
+    }
+
+    // ---- 4. Hardware Crypto & CRC32 Raw Words ----
+    // CRC32[C]{B,H,W,X}
+    if raw_matches(w, 448806912, (31 << 16) | 1023) {
+        return mk_inst("CRC32B", [raw_xreg(m, false), raw_xreg(n, false), raw_xreg(d, false)], line)
+    }
+    if raw_matches(w, 448807936, (31 << 16) | 1023) {
+        return mk_inst("CRC32H", [raw_xreg(m, false), raw_xreg(n, false), raw_xreg(d, false)], line)
+    }
+    if raw_matches(w, 448808960, (31 << 16) | 1023) {
+        return mk_inst("CRC32W", [raw_xreg(m, false), raw_xreg(n, false), raw_xreg(d, false)], line)
+    }
+    if raw_matches(w, 2596293632, (31 << 16) | 1023) {
+        return mk_inst("CRC32X", [raw_xreg(m, false), raw_xreg(n, false), raw_xreg(d, false)], line)
+    }
+    if raw_matches(w, 448811008, (31 << 16) | 1023) {
+        return mk_inst("CRC32CB", [raw_xreg(m, false), raw_xreg(n, false), raw_xreg(d, false)], line)
+    }
+    if raw_matches(w, 448812032, (31 << 16) | 1023) {
+        return mk_inst("CRC32CH", [raw_xreg(m, false), raw_xreg(n, false), raw_xreg(d, false)], line)
+    }
+    if raw_matches(w, 448813056, (31 << 16) | 1023) {
+        return mk_inst("CRC32CW", [raw_xreg(m, false), raw_xreg(n, false), raw_xreg(d, false)], line)
+    }
+    if raw_matches(w, 2596297728, (31 << 16) | 1023) {
+        return mk_inst("CRC32CX", [raw_xreg(m, false), raw_xreg(n, false), raw_xreg(d, false)], line)
+    }
+
+    // AES: AESE (`0x4e284800`), AESD (`0x4e285800`), AESMC (`0x4e286800`), AESIMC (`0x4e287800`)
+    if raw_matches(w, 1311262720, 1023) { return mk_inst("AESE", [raw_vreg(n, "B16"), raw_vreg(d, "B16")], line) }
+    if raw_matches(w, 1311266816, 1023) { return mk_inst("AESD", [raw_vreg(n, "B16"), raw_vreg(d, "B16")], line) }
+    if raw_matches(w, 1311270912, 1023) { return mk_inst("AESMC", [raw_vreg(n, "B16"), raw_vreg(d, "B16")], line) }
+    if raw_matches(w, 1311275008, 1023) { return mk_inst("AESIMC", [raw_vreg(n, "B16"), raw_vreg(d, "B16")], line) }
+
+    // SHA-3 (ARMv8.2-SHA3): VEOR3 (`0xce000000`), VBCAX (`0xce200000`), VRAX1 (`0xce608c00`), VXAR (`0xce800000`)
+    if raw_matches(w, 3456106496, (31 << 16) | (31 << 10) | 1023) {
+        return mk_inst("VEOR3", [raw_vreg(m, "B16"), raw_vreg(n, "B16"), raw_vreg(a, "B16"), raw_vreg(d, "B16")], line)
+    }
+    if raw_matches(w, 3458203648, (31 << 16) | (31 << 10) | 1023) {
+        return mk_inst("VBCAX", [raw_vreg(m, "B16"), raw_vreg(n, "B16"), raw_vreg(a, "B16"), raw_vreg(d, "B16")], line)
+    }
+    if raw_matches(w, 3462433792, (31 << 16) | 1023) {
+        return mk_inst("VRAX1", [raw_vreg(m, "D2"), raw_vreg(n, "D2"), raw_vreg(d, "D2")], line)
+    }
+    if raw_matches(w, 3464495104, (31 << 16) | (63 << 10) | 1023) {
+        let imm6 = (w >> 10) & 63
+        return mk_inst(
+            "VXAR",
+            [core.Operand.make_imm(imm6), raw_vreg(m, "D2"), raw_vreg(n, "D2"), raw_vreg(d, "D2")],
+            line
+        )
+    }
+
+    // SHA256: SHA256H (`0x5e004000`), SHA256H2 (`0x5e005000`), SHA256SU0 (`0x5e282800`), SHA256SU1 (`0x5e006000`)
+    if raw_matches(w, 1577074688, (31 << 16) | 1023) {
+        return mk_inst("SHA256H", [raw_vreg(m, "S4"), raw_vreg(n, "S4"), raw_vreg(d, "S4")], line)
+    }
+    if raw_matches(w, 1577078784, (31 << 16) | 1023) {
+        return mk_inst("SHA256H2", [raw_vreg(m, "S4"), raw_vreg(n, "S4"), raw_vreg(d, "S4")], line)
+    }
+    if raw_matches(w, 1579689984, 1023) {
+        return mk_inst("SHA256SU0", [raw_vreg(n, "S4"), raw_vreg(d, "S4")], line)
+    }
+    if raw_matches(w, 1577082880, (31 << 16) | 1023) {
+        return mk_inst("SHA256SU1", [raw_vreg(m, "S4"), raw_vreg(n, "S4"), raw_vreg(d, "S4")], line)
+    }
+
+    // PMULL / PMULL2 (64x64->128): `0x0ee0e000` / `0x4ee0e000`
+    if raw_matches(w, 249618432, (31 << 16) | 1023) {
+        return mk_inst("VPMULL", [raw_vreg(m, "D1"), raw_vreg(n, "D1"), raw_vreg(d, "B16")], line)
+    }
+    if raw_matches(w, 1323360256, (31 << 16) | 1023) {
+        return mk_inst("VPMULL2", [raw_vreg(m, "D2"), raw_vreg(n, "D2"), raw_vreg(d, "B16")], line)
+    }
+
+    None
+}

@@ -679,16 +679,20 @@ impl WasmLower {
             if handled { return Ok(true) }
         }
 
-        // ---- 5. Scalar Floating-Point (`F64*` / `F32*`) ----
+        // ---- 5. Scalar Floating-Point & Extended Scalar Ops (`F64*` / `F32*` / `I32Extend*` / `Memory*`) ----
         if mn.starts_with("F64") || mn.starts_with("F32") || mn == "I64TruncF64S" || mn == "I64TruncF64U"
-            || mn == "I64ReinterpretF64" {
-            let handled = self.lower_fp_op(mn)
-            if handled { return Ok(true) }
+            || mn == "I64ReinterpretF64"
+        {
+            if self.lower_fp_op(mn) { return Ok(true) }
+        }
+        if self.lower_wasm_scalar_ext(mn) {
+            return Ok(true)
         }
 
-        // ---- 6. WebAssembly SIMD128 (`V128*`, `I8x16*`, `I32x4*`, `I64x2*`, `F64x2*`) ----
-        if mn.starts_with("V128") || mn.starts_with("I8x16") || mn.starts_with("I32x4")
-            || mn.starts_with("I64x2") || mn.starts_with("F64x2")
+        // ---- 6. Full 14-Shape WebAssembly SIMD128 & Relaxed-SIMD (`lower_wasm_simd.taut`) ----
+        if mn.starts_with("V128") || mn.starts_with("I8x16") || mn.starts_with("I16x8")
+            || mn.starts_with("I32x4") || mn.starts_with("I64x2")
+            || mn.starts_with("F32x4") || mn.starts_with("F64x2")
         {
             if self.lower_simd128(ins)? { return Ok(true) }
         }
@@ -850,210 +854,6 @@ impl WasmLower {
             }
             "I64ReinterpretF64" | "F64ReinterpretI64" => true // already bit-represented as i64!
             _ => false
-        }
-    }
-
-    fn lower_simd128(inout self, ins AsmInst) Result[Bool, P9Error] {
-        let mn = ins.mnemonic
-        let ops = ins.operands
-        let nops = len(ops)
-        match mn {
-            "V128Load" => {
-                let base = self.pop_scalar()
-                let off = if nops >= 1 { ops[0].imm } else { 0 }
-                let addr = if off != 0 { self.fb.add_i64(base, self.fb.const_i64(off)) } else { base }
-                let lo = self.fb.load_mem_i64(addr, 8, false)
-                let hi = self.fb.load_mem_i64(self.fb.add_i64(addr, self.fb.const_i64(8)), 8, false)
-                self.push_v128(lo, hi)
-                Ok(true)
-            }
-            "V128Store" => {
-                let (lo, hi) = self.pop_v128()
-                let base = self.pop_scalar()
-                let off = if nops >= 1 { ops[0].imm } else { 0 }
-                let addr = if off != 0 { self.fb.add_i64(base, self.fb.const_i64(off)) } else { base }
-                self.fb.store_mem_i64(addr, lo, 8)
-                self.fb.store_mem_i64(self.fb.add_i64(addr, self.fb.const_i64(8)), hi, 8)
-                Ok(true)
-            }
-            "V128Const" => {
-                let lo = self.fb.const_i64(if nops >= 1 { ops[0].imm } else { 0 })
-                let hi = self.fb.const_i64(if nops >= 2 { ops[1].imm } else { 0 })
-                self.push_v128(lo, hi)
-                Ok(true)
-            }
-            "V128Not" => {
-                let (lo, hi) = self.pop_v128()
-                self.push_v128(self.fb.not_i64(lo), self.fb.not_i64(hi))
-                Ok(true)
-            }
-            "V128And" | "V128AndNot" | "V128Or" | "V128Xor" => {
-                let (b_lo, b_hi) = self.pop_v128()
-                let (a_lo, a_hi) = self.pop_v128()
-                let (r_lo, r_hi) = match mn {
-                    "V128And" => (self.fb.and_i64(a_lo, b_lo), self.fb.and_i64(a_hi, b_hi))
-                    "V128AndNot" => (self.fb.and_i64(a_lo, self.fb.not_i64(b_lo)), self.fb.and_i64(a_hi, self.fb.not_i64(b_hi)))
-                    "V128Or" => (self.fb.or_i64(a_lo, b_lo), self.fb.or_i64(a_hi, b_hi))
-                    _ => (self.fb.xor_i64(a_lo, b_lo), self.fb.xor_i64(a_hi, b_hi))
-                }
-                self.push_v128(r_lo, r_hi)
-                Ok(true)
-            }
-            "V128Bitselect" => {
-                let (c_lo, c_hi) = self.pop_v128()
-                let (b_lo, b_hi) = self.pop_v128()
-                let (a_lo, a_hi) = self.pop_v128()
-                let r_lo = self.fb.or_i64(self.fb.and_i64(a_lo, c_lo), self.fb.and_i64(b_lo, self.fb.not_i64(c_lo)))
-                let r_hi = self.fb.or_i64(self.fb.and_i64(a_hi, c_hi), self.fb.and_i64(b_hi, self.fb.not_i64(c_hi)))
-                self.push_v128(r_lo, r_hi)
-                Ok(true)
-            }
-            "V128AnyTrue" => {
-                let (lo, hi) = self.pop_v128()
-                let any = self.fb.icmp("ne", self.fb.or_i64(lo, hi), self.fb.const_i64(0))
-                self.push_scalar(self.fb.i1_to_i64(any))
-                Ok(true)
-            }
-            "I8x16Splat" => {
-                let b = self.fb.zext8_i64(self.pop_scalar())
-                let lane = self.fb.mul_i64(b, self.fb.const_i64(72340172838076673))
-                self.push_v128(lane, lane)
-                Ok(true)
-            }
-            "I8x16Eq" | "I8x16Ne" => {
-                let (b_lo, b_hi) = self.pop_v128()
-                let (a_lo, a_hi) = self.pop_v128()
-                var r_lo = self.v128_cmpeq_i8x8(a_lo, b_lo)
-                var r_hi = self.v128_cmpeq_i8x8(a_hi, b_hi)
-                if mn == "I8x16Ne" {
-                    r_lo = self.fb.not_i64(r_lo)
-                    r_hi = self.fb.not_i64(r_hi)
-                }
-                self.push_v128(r_lo, r_hi)
-                Ok(true)
-            }
-            "I8x16Add" | "I8x16Sub" => {
-                let (b_lo, b_hi) = self.pop_v128()
-                let (a_lo, a_hi) = self.pop_v128()
-                let sub = mn == "I8x16Sub"
-                self.push_v128(self.v128_addsub_i8x8(a_lo, b_lo, sub), self.v128_addsub_i8x8(a_hi, b_hi, sub))
-                Ok(true)
-            }
-            "I8x16Bitmask" => {
-                let (lo, hi) = self.pop_v128()
-                self.push_scalar(self.v128_bitmask_i8x16(lo, hi))
-                Ok(true)
-            }
-            "I8x16AllTrue" => {
-                let (lo, hi) = self.pop_v128()
-                let z = self.fb.const_i64(0)
-                let eq_z = self.fb.or_i64(self.v128_cmpeq_i8x8(lo, z), self.v128_cmpeq_i8x8(hi, z))
-                self.push_scalar(self.fb.i1_to_i64(self.fb.icmp("eq", eq_z, z)))
-                Ok(true)
-            }
-            "I8x16ExtractLaneU" => {
-                let (lo, hi) = self.pop_v128()
-                let lane = if nops >= 1 { ops[0].imm & 15 } else { 0 }
-                let word = if lane < 8 { lo } else { hi }
-                let sh = (lane & 7) * 8
-                self.push_scalar(self.fb.zext8_i64(self.fb.lshr_i64_imm(word, sh)))
-                Ok(true)
-            }
-            "I8x16ReplaceLane" => {
-                let v = self.fb.zext8_i64(self.pop_scalar())
-                let (lo, hi) = self.pop_v128()
-                let lane = if nops >= 1 { ops[0].imm & 15 } else { 0 }
-                let sh = (lane & 7) * 8
-                let clr = self.fb.not_i64(self.fb.shl_i64_imm(self.fb.const_i64(255), sh))
-                let ins_v = self.fb.shl_i64_imm(v, sh)
-                if lane < 8 {
-                    self.push_v128(self.fb.or_i64(self.fb.and_i64(lo, clr), ins_v), hi)
-                } else {
-                    self.push_v128(lo, self.fb.or_i64(self.fb.and_i64(hi, clr), ins_v))
-                }
-                Ok(true)
-            }
-            "I32x4Splat" => {
-                let w = self.fb.zext32_i64(self.pop_scalar())
-                let pair = self.fb.or_i64(w, self.fb.shl_i64_imm(w, 32))
-                self.push_v128(pair, pair)
-                Ok(true)
-            }
-            "I32x4Add" | "I32x4Sub" | "I32x4Mul" | "I32x4Eq" | "I32x4Ne" => {
-                let (b_lo, b_hi) = self.pop_v128()
-                let (a_lo, a_hi) = self.pop_v128()
-                let op = match mn { "I32x4Add" => 0, "I32x4Sub" => 1, "I32x4Mul" => 2, "I32x4Eq" => 3, _ => 4 }
-                self.push_v128(self.v128_binop_i32x2(a_lo, b_lo, op), self.v128_binop_i32x2(a_hi, b_hi, op))
-                Ok(true)
-            }
-            "I32x4ExtractLane" => {
-                let (lo, hi) = self.pop_v128()
-                let lane = if nops >= 1 { ops[0].imm & 3 } else { 0 }
-                let word = if lane < 2 { lo } else { hi }
-                let v = if (lane & 1) == 0 { self.fb.zext32_i64(word) } else { self.fb.lshr_i64_imm(word, 32) }
-                self.push_scalar(v)
-                Ok(true)
-            }
-            "I32x4ReplaceLane" => {
-                let v = self.fb.zext32_i64(self.pop_scalar())
-                let (lo, hi) = self.pop_v128()
-                let lane = if nops >= 1 { ops[0].imm & 3 } else { 0 }
-                let m32 = self.fb.const_i64(4294967295)
-                let new_lo = if lane == 0 {
-                    self.fb.or_i64(self.fb.and_i64(lo, self.fb.not_i64(m32)), v)
-                } else if lane == 1 {
-                    self.fb.or_i64(self.fb.and_i64(lo, m32), self.fb.shl_i64_imm(v, 32))
-                } else { lo }
-                let new_hi = if lane == 2 {
-                    self.fb.or_i64(self.fb.and_i64(hi, self.fb.not_i64(m32)), v)
-                } else if lane == 3 {
-                    self.fb.or_i64(self.fb.and_i64(hi, m32), self.fb.shl_i64_imm(v, 32))
-                } else { hi }
-                self.push_v128(new_lo, new_hi)
-                Ok(true)
-            }
-            "I64x2Splat" | "F64x2Splat" => {
-                let v = self.pop_scalar()
-                self.push_v128(v, v)
-                Ok(true)
-            }
-            "I64x2Add" | "I64x2Sub" | "I64x2Eq" => {
-                let (b_lo, b_hi) = self.pop_v128()
-                let (a_lo, a_hi) = self.pop_v128()
-                let m1 = self.fb.const_i64(-1)
-                let z0 = self.fb.const_i64(0)
-                let (r_lo, r_hi) = match mn {
-                    "I64x2Add" => (self.fb.add_i64(a_lo, b_lo), self.fb.add_i64(a_hi, b_hi))
-                    "I64x2Sub" => (self.fb.sub_i64(a_lo, b_lo), self.fb.sub_i64(a_hi, b_hi))
-                    _ => (
-                        self.fb.select_i64(self.fb.icmp("eq", a_lo, b_lo), m1, z0),
-                        self.fb.select_i64(self.fb.icmp("eq", a_hi, b_hi), m1, z0),
-                    )
-                }
-                self.push_v128(r_lo, r_hi)
-                Ok(true)
-            }
-            "F64x2Add" | "F64x2Sub" | "F64x2Mul" => {
-                let (b_lo, b_hi) = self.pop_v128()
-                let (a_lo, a_hi) = self.pop_v128()
-                let kop = match mn { "F64x2Add" => "fadd", "F64x2Sub" => "fsub", _ => "fmul" }
-                self.push_v128(self.fb.fp_binop_f64(kop, a_lo, b_lo), self.fb.fp_binop_f64(kop, a_hi, b_hi))
-                Ok(true)
-            }
-            "I64x2ExtractLane" | "F64x2ExtractLane" => {
-                let (lo, hi) = self.pop_v128()
-                let lane = if nops >= 1 { ops[0].imm & 1 } else { 0 }
-                self.push_scalar(if lane == 0 { lo } else { hi })
-                Ok(true)
-            }
-            "I64x2ReplaceLane" | "F64x2ReplaceLane" => {
-                let v = self.pop_scalar()
-                let (lo, hi) = self.pop_v128()
-                let lane = if nops >= 1 { ops[0].imm & 1 } else { 0 }
-                if lane == 0 { self.push_v128(v, hi) } else { self.push_v128(lo, v) }
-                Ok(true)
-            }
-            _ => Ok(false)
         }
     }
 

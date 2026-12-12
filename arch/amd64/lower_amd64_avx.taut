@@ -453,9 +453,9 @@ impl Amd64Lower {
             discard self.write_op(ops[2], w, res, line, mn)?
             return Ok(true)
         }
-        if mn == "RCRQ" || mn == "RCRL" {
+        if mn == "RCRQ" || mn == "RCRL" || mn == "RCRW" || mn == "RCRB" {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "RCR requires count, dst")) }
-            let w = if mn == "RCRL" { 4 } else { 8 }
+            let w = amd64_op_width(mn)
             let bits = w * 8
             let dst = self.read_op(ops[1], w, line, mn)?
             let old_cf = self.fb.load_slot_i64(self.flag_cf)
@@ -468,20 +468,26 @@ impl Amd64Lower {
             discard self.write_op(ops[1], w, res, line, mn)?
             return Ok(true)
         }
-        if mn == "BTQ" || mn == "BTL" || mn == "BTSQ" || mn == "BTSL" || mn == "BTRQ" || mn == "BTRL" {
-            if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "BT/BTS/BTR requires bit, dst")) }
-            let w = if mn.ends_with("L") { 4 } else { 8 }
-            let mask_b = if w == 4 { 31 } else { 63 }
+        if mn == "BTQ" || mn == "BTL" || mn == "BTW"
+            || mn == "BTSQ" || mn == "BTSL" || mn == "BTSW"
+            || mn == "BTRQ" || mn == "BTRL" || mn == "BTRW"
+            || mn == "BTCQ" || mn == "BTCL" || mn == "BTCW"
+        {
+            if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "BT/BTS/BTR/BTC requires bit, dst")) }
+            let w = amd64_op_width(mn)
+            let mask_b = w * 8 - 1
             let bit_idx = self.fb.and_i64(self.read_op(ops[0], w, line, mn)?, self.fb.const_i64(mask_b))
             let dst = self.read_op(ops[1], w, line, mn)?
             let tested = self.fb.and_i64(self.fb.lshr_i64(dst, bit_idx), self.fb.const_i64(1))
             self.fb.store_slot_i64(self.flag_cf, tested)
-            if mn.starts_with("BTS") || mn.starts_with("BTR") {
+            if mn.starts_with("BTS") || mn.starts_with("BTR") || mn.starts_with("BTC") {
                 let bit_m = self.fb.shl_i64(self.fb.const_i64(1), bit_idx)
                 let nv = if mn.starts_with("BTS") {
                     self.fb.or_i64(dst, bit_m)
-                } else {
+                } else if mn.starts_with("BTR") {
                     self.fb.and_i64(dst, self.fb.not_i64(bit_m))
+                } else {
+                    self.fb.xor_i64(dst, bit_m)
                 }
                 discard self.write_op(ops[1], w, self.mask_width(nv, w), line, mn)?
             }

@@ -116,17 +116,168 @@ impl Arm64Lower {
         let nops = len(ops)
         let line = ins.line
 
-        // ---- 1. System / Barrier / Cache / Hint Instructions ----
-        if mn == "DC" || mn == "DSB" || mn == "ISB" || mn == "SB" {
+        // ---- 1. System / Barrier / Cache / Hint / Privileged Instructions ----
+        if mn == "DC" || mn == "DSB" || mn == "ISB" || mn == "SB" || mn == "TLBI"
+            || mn == "DCPS1" || mn == "DCPS2" || mn == "DCPS3" || mn == "DRPS"
+            || mn == "ERET" || mn == "HLT" || mn == "HVC" || mn == "SMC" || mn == "SYS"
+        {
             self.fb.emit_barrier()
             return Ok(true)
         }
+        if mn == "SYSL" {
+            if nops >= 1 && ops[nops - 1].kind == core.OperandKind.Reg {
+                discard self.write_gpr(ops[nops - 1].reg, self.fb.const_i64(0))?
+            }
+            return Ok(true)
+        }
         if mn == "MSR" {
+            if nops == 2 && ops[1].reg == "NZCV" {
+                let v = self.eval_scalar_op(ops[0], line, mn)?
+                discard self.write_gpr("NZCV", v)?
+            }
             return Ok(true)
         }
         if mn == "MRS_TPIDR_R0" {
             let tls_v = self.fb.load_slot_i64(self.tls_slot)
-            discard self.write_gpr("R0", tls_v)?
+            let dst_reg = if nops >= 1 && ops[0].kind == core.OperandKind.Reg { ops[0].reg } else { "R0" }
+            discard self.write_gpr(dst_reg, tls_v)?
+            return Ok(true)
+        }
+
+        // ---- 1b. Bitfield (`BFI*`/`BFXIL*`/`SBFIZ*`/`UBFIZ*`), Cond (`CSETMW`/`CINCW`/`CINV*`/`CNEGW`) & 128b FP (`FMOVQ*`/`FLDPQ*`/`FSTPQ*`) ----
+        if mn == "BFI" || mn == "BFIW" || mn == "BFXIL" || mn == "BFXILW"
+            || mn == "SBFIZ" || mn == "SBFIZW" || mn == "UBFIZ" || mn == "UBFIZW"
+        {
+            if nops != 4 || ops[3].kind != core.OperandKind.Reg {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, f"{mn} requires $lsb, Rn, $width, Rd"))
+            }
+            let is32 = mn.ends_with("W")
+            let total_b = if is32 { 32 } else { 64 }
+            let lsb = ops[0].imm & (total_b - 1)
+            let w_raw = ops[2].imm
+            let width = if w_raw <= 0 { 1 } else if w_raw > total_b { total_b } else { w_raw }
+            let rn = self.eval_scalar_op(ops[1], line, mn)?
+            let mask_w = if width >= 64 { self.fb.const_i64(-1) } else { self.fb.sub_i64(self.fb.shl_i64_imm(self.fb.const_i64(1), width), self.fb.const_i64(1)) }
+            var res = self.fb.const_i64(0)
+            if mn == "BFI" || mn == "BFIW" {
+                let rd = self.read_gpr(ops[3].reg)?
+                let clr = self.fb.not_i64(self.fb.shl_i64_imm(mask_w, lsb))
+                let ins_v = self.fb.shl_i64_imm(self.fb.and_i64(rn, mask_w), lsb)
+                res = self.fb.or_i64(self.fb.and_i64(rd, clr), ins_v)
+            } else if mn == "BFXIL" || mn == "BFXILW" {
+                let rd = self.read_gpr(ops[3].reg)?
+                let clr = self.fb.not_i64(mask_w)
+                let src_bits = self.fb.and_i64(self.fb.lshr_i64_imm(rn, lsb), mask_w)
+                res = self.fb.or_i64(self.fb.and_i64(rd, clr), src_bits)
+            } else if mn == "UBFIZ" || mn == "UBFIZW" {
+                res = self.fb.shl_i64_imm(self.fb.and_i64(rn, mask_w), lsb)
+            } else {
+                // SBFIZ: sign-extend low `width` bits of Rn, then shift left by `lsb`
+                let sh_sext = 64 - width
+                let sext = if sh_sext > 0 && sh_sext < 64 {
+                    self.fb.ashr_i64_imm(self.fb.shl_i64_imm(rn, sh_sext), sh_sext)
+                } else {
+                    rn
+                }
+                res = self.fb.shl_i64_imm(sext, lsb)
+            }
+            if is32 { res = self.fb.zext32_i64(res) }
+            discard self.write_gpr(ops[3].reg, res)?
+            return Ok(true)
+        }
+        if mn == "CSETMW" || mn == "CINCW" || mn == "CINV" || mn == "CINVW" || mn == "CNEGW" {
+            let is32 = mn.ends_with("W")
+            let cond_i1 = self.eval_cond(ops[0].reg, line, mn)?
+            let dst_reg = ops[nops - 1].reg
+            var res = self.fb.const_i64(0)
+            if mn == "CSETMW" {
+                res = self.fb.select_i64(cond_i1, self.fb.const_i64(4294967295), self.fb.const_i64(0))
+            } else {
+                let rv = self.eval_scalar_op(ops[1], line, mn)?
+                let alt = if mn == "CINCW" {
+                    self.fb.add_i64(rv, self.fb.const_i64(1))
+                } else if mn == "CNEGW" {
+                    self.fb.sub_i64(self.fb.const_i64(0), rv)
+                } else {
+                    self.fb.not_i64(rv)
+                }
+                res = self.fb.select_i64(cond_i1, alt, rv)
+                if is32 { res = self.fb.zext32_i64(res) }
+            }
+            discard self.write_gpr(dst_reg, res)?
+            return Ok(true)
+        }
+        if mn == "FMOVQ" || mn == "FMOVQ.P" || mn == "FMOVQ.W" {
+            if nops != 2 { return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FMOVQ requires 2 operands")) }
+            let is_p = mn.ends_with(".P")
+            let is_w = mn.ends_with(".W")
+            let dst_f = if ops[1].kind == core.OperandKind.Reg { core.arm64_fp_index(ops[1].reg) } else { -1 }
+            let src_f = if ops[0].kind == core.OperandKind.Reg { core.arm64_fp_index(ops[0].reg) } else { -1 }
+            if dst_f >= 0 && src_f >= 0 {
+                let lo = self.fb.load_slot_i64(self.vec_lo[src_f])
+                let hi = self.fb.load_slot_i64(self.vec_hi[src_f])
+                self.fb.store_slot_i64(self.vec_lo[dst_f], lo)
+                self.fb.store_slot_i64(self.vec_hi[dst_f], hi)
+                self.fb.store_slot_i64(self.fp_slots[dst_f], lo)
+                return Ok(true)
+            }
+            if dst_f >= 0 {
+                let addr = self.eval_mem_addr(ops[0], is_p, is_w, line, mn)?
+                let lo = self.fb.load_mem_i64(addr, 8, false)
+                let hi = self.fb.load_mem_i64(self.fb.add_i64(addr, self.fb.const_i64(8)), 8, false)
+                self.fb.store_slot_i64(self.vec_lo[dst_f], lo)
+                self.fb.store_slot_i64(self.vec_hi[dst_f], hi)
+                self.fb.store_slot_i64(self.fp_slots[dst_f], lo)
+                return Ok(true)
+            }
+            if src_f >= 0 {
+                let lo = self.fb.load_slot_i64(self.vec_lo[src_f])
+                let hi = self.fb.load_slot_i64(self.vec_hi[src_f])
+                let addr = self.eval_mem_addr(ops[1], is_p, is_w, line, mn)?
+                self.fb.store_mem_i64(addr, lo, 8)
+                self.fb.store_mem_i64(self.fb.add_i64(addr, self.fb.const_i64(8)), hi, 8)
+                return Ok(true)
+            }
+        }
+        if mn == "FLDPQ" || mn == "FLDPQ.P" || mn == "FLDPQ.W" {
+            if nops != 2 || ops[1].kind != core.OperandKind.RegPair {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FLDPQ expects mem, (F1, F2)"))
+            }
+            let addr = self.eval_mem_addr(ops[0], mn.ends_with(".P"), mn.ends_with(".W"), line, mn)?
+            let f1 = core.arm64_fp_index(ops[1].reg)
+            let f2 = core.arm64_fp_index(ops[1].reg2)
+            let lo1 = self.fb.load_mem_i64(addr, 8, false)
+            let hi1 = self.fb.load_mem_i64(self.fb.add_i64(addr, self.fb.const_i64(8)), 8, false)
+            let lo2 = self.fb.load_mem_i64(self.fb.add_i64(addr, self.fb.const_i64(16)), 8, false)
+            let hi2 = self.fb.load_mem_i64(self.fb.add_i64(addr, self.fb.const_i64(24)), 8, false)
+            if f1 >= 0 {
+                self.fb.store_slot_i64(self.vec_lo[f1], lo1)
+                self.fb.store_slot_i64(self.vec_hi[f1], hi1)
+                self.fb.store_slot_i64(self.fp_slots[f1], lo1)
+            }
+            if f2 >= 0 {
+                self.fb.store_slot_i64(self.vec_lo[f2], lo2)
+                self.fb.store_slot_i64(self.vec_hi[f2], hi2)
+                self.fb.store_slot_i64(self.fp_slots[f2], lo2)
+            }
+            return Ok(true)
+        }
+        if mn == "FSTPQ" || mn == "FSTPQ.P" || mn == "FSTPQ.W" {
+            if nops != 2 || ops[0].kind != core.OperandKind.RegPair {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FSTPQ expects (F1, F2), mem"))
+            }
+            let f1 = core.arm64_fp_index(ops[0].reg)
+            let f2 = core.arm64_fp_index(ops[0].reg2)
+            let z0 = self.fb.const_i64(0)
+            let lo1 = if f1 >= 0 { self.fb.load_slot_i64(self.vec_lo[f1]) } else { z0 }
+            let hi1 = if f1 >= 0 { self.fb.load_slot_i64(self.vec_hi[f1]) } else { z0 }
+            let lo2 = if f2 >= 0 { self.fb.load_slot_i64(self.vec_lo[f2]) } else { z0 }
+            let hi2 = if f2 >= 0 { self.fb.load_slot_i64(self.vec_hi[f2]) } else { z0 }
+            let addr = self.eval_mem_addr(ops[1], mn.ends_with(".P"), mn.ends_with(".W"), line, mn)?
+            self.fb.store_mem_i64(addr, lo1, 8)
+            self.fb.store_mem_i64(self.fb.add_i64(addr, self.fb.const_i64(8)), hi1, 8)
+            self.fb.store_mem_i64(self.fb.add_i64(addr, self.fb.const_i64(16)), lo2, 8)
+            self.fb.store_mem_i64(self.fb.add_i64(addr, self.fb.const_i64(24)), hi2, 8)
             return Ok(true)
         }
 

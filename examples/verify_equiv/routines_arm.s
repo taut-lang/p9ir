@@ -145,3 +145,81 @@ TEXT ·ScaledMemLoad32(SB),NOSPLIT,$0-12
 	MOVW	R1<<2(R0), R0
 	MOVW	R0, ret+8(FP)
 	RET
+
+// =========================================================================
+// M2.3 ARMv7 Bitfield, Byte-Extract, DSP Multiply & Raw WORD Decoder Routines
+// =========================================================================
+
+// ARM32 `BFC $8, $4, R0`
+TEXT ·Arm32Bfc(SB),NOSPLIT,$0-8
+	MOVW	x+0(FP), R0
+	BFC	$8, $4, R0
+	MOVW	R0, ret+4(FP)
+	RET
+
+// ARM32 `BFI $8, $4, R1, R0`
+TEXT ·Arm32Bfi(SB),NOSPLIT,$0-12
+	MOVW	a+0(FP), R0
+	MOVW	b+4(FP), R1
+	BFI	$8, $4, R1, R0
+	MOVW	R0, ret+8(FP)
+	RET
+
+// ARM32 `BFX $8, $4, R0, R0`
+TEXT ·Arm32Bfx(SB),NOSPLIT,$0-8
+	MOVW	x+0(FP), R0
+	BFX	$8, $4, R0, R0
+	MOVW	R0, ret+4(FP)
+	RET
+
+// ARM32 `BFXU $8, $4, R0, R0`
+TEXT ·Arm32Bfxu(SB),NOSPLIT,$0-8
+	MOVW	x+0(FP), R0
+	BFXU	$8, $4, R0, R0
+	MOVW	R0, ret+4(FP)
+	RET
+
+// ARM32 `REVSH R0, R0`
+TEXT ·Arm32Revsh(SB),NOSPLIT,$0-8
+	MOVW	x+0(FP), R0
+	REVSH	R0, R0
+	MOVW	R0, ret+4(FP)
+	RET
+
+// ARM32 `XTAB R1, R0, R0`
+TEXT ·Arm32Xtab(SB),NOSPLIT,$0-12
+	MOVW	a+0(FP), R0
+	MOVW	b+4(FP), R1
+	XTAB	R1, R0, R0
+	MOVW	R0, ret+8(FP)
+	RET
+
+// ARM32 `XTABU R1, R0, R0`
+TEXT ·Arm32Xtabu(SB),NOSPLIT,$0-12
+	MOVW	a+0(FP), R0
+	MOVW	b+4(FP), R1
+	XTABU	R1, R0, R0
+	MOVW	R0, ret+8(FP)
+	RET
+
+// ARM32 `MMUL R0, R1, R0`
+TEXT ·Arm32Mmul(SB),NOSPLIT,$0-12
+	MOVW	a+0(FP), R0
+	MOVW	b+4(FP), R1
+	MMUL	R0, R1, R0
+	MOVW	R0, ret+8(FP)
+	RET
+
+// ARM32 raw A32 `WORD $0xe6bf0f30` (`REV R0, R0`) decoded directly to portable KIR!
+TEXT ·Arm32RawRev(SB),NOSPLIT,$0-8
+	MOVW	x+0(FP), R0
+	WORD	$0xe6bf0f30
+	MOVW	R0, ret+4(FP)
+	RET
+
+// ARM32 raw A32 `WORD $0xe6bf0fb0` (`REV16 R0, R0`) decoded directly to portable KIR!
+TEXT ·Arm32RawRev16(SB),NOSPLIT,$0-8
+	MOVW	x+0(FP), R0
+	WORD	$0xe6bf0fb0
+	MOVW	R0, ret+4(FP)
+	RET

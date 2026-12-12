@@ -228,3 +228,131 @@ TEXT ·Andn64(SB),NOSPLIT,$0-24
 	BIC	R0, R1, R0
 	MOVD	R0, ret+16(FP)
 	RET
+
+// =========================================================================
+// M2.3 ARM64 Raw WORD Decoder, SVE / SVE2 & Conformance Bitfield/Cond Routines
+// =========================================================================
+
+// Raw AArch64 WORD $0xdac00c00 (`REV R0, R0`) decoded directly to portable KIR!
+TEXT ·RawWordRev64(SB),NOSPLIT,$0-16
+	MOVD	x+0(FP), R0
+	WORD	$0xdac00c00
+	MOVD	R0, ret+8(FP)
+	RET
+
+// Raw AArch64 WORD $0xdac01000 (`CLZ R0, R0`) decoded directly to portable KIR!
+TEXT ·RawWordClz64(SB),NOSPLIT,$0-16
+	MOVD	x+0(FP), R0
+	WORD	$0xdac01000
+	MOVD	R0, ret+8(FP)
+	RET
+
+// Raw AArch64 WORD $0x8b010000 (`ADD R1, R0, R0`) decoded directly to portable KIR!
+TEXT ·RawWordAdd64(SB),NOSPLIT,$0-24
+	MOVD	a+0(FP), R0
+	MOVD	b+8(FP), R1
+	WORD	$0x8b010000
+	MOVD	R0, ret+16(FP)
+	RET
+
+// Raw AArch64 WORD $0xce020023 (`VEOR3 V2.B16, V1.B16, V0.B16, V3.B16`) -> proved == AMD64 raw EVEX VPTERNLOGQ!
+TEXT ·RawWordXor3_64(SB),NOSPLIT,$0-32
+	MOVD	a+0(FP), R0
+	MOVD	b+8(FP), R1
+	MOVD	c+16(FP), R2
+	VMOV	R0, V0.D[0]
+	VMOV	R1, V1.D[0]
+	VMOV	R2, V2.D[0]
+	WORD	$0xce020023
+	VMOV	V3.D[0], R0
+	MOVD	R0, ret+24(FP)
+	RET
+
+// ARM64 SVE scalar VL arithmetic: `RDVL $2, R1; ADDVL $3, R1, R0` -> 80
+TEXT ·SveRdvlAddvl(SB),NOSPLIT,$0-8
+	RDVL	$2, R1
+	ADDVL	$3, R1, R0
+	MOVD	R0, ret+0(FP)
+	RET
+
+// ARM64 SVE predicated 64-bit vector add: `PPTRUE P0.D; ZADD P0/M, Z1.D, Z0.D`
+TEXT ·SvePredAddD(SB),NOSPLIT,$0-24
+	MOVD	a+0(FP), R0
+	MOVD	b+8(FP), R1
+	ZDUP	R0, Z0.D
+	ZDUP	R1, Z1.D
+	PPTRUE	P0.D
+	ZADD	P0/M, Z1.D, Z0.D
+	VMOV	V0.D[0], R0
+	MOVD	R0, ret+16(FP)
+	RET
+
+// ARM64 SVE `PWHILELO` + `ZSEL`: lane0 = (a <u b) ? x : y
+TEXT ·SveWhileloSel(SB),NOSPLIT,$0-40
+	MOVD	a+0(FP), R0
+	MOVD	b+8(FP), R1
+	MOVD	x+16(FP), R2
+	MOVD	y+24(FP), R3
+	ZDUP	R2, Z0.D
+	ZDUP	R3, Z1.D
+	PWHILELO	R0, R1, P0.D
+	ZSEL	Z1.D, Z0.D, P0, Z2.D
+	VMOV	V2.D[0], R0
+	MOVD	R0, ret+32(FP)
+	RET
+
+// ARM64 SVE `ZDUP` + `ZLSR $7`
+TEXT ·SveDupLsr(SB),NOSPLIT,$0-16
+	MOVD	x+0(FP), R0
+	ZDUP	R0, Z0.D
+	ZLSR	$7, Z0.D, Z0.D
+	VMOV	V0.D[0], R0
+	MOVD	R0, ret+8(FP)
+	RET
+
+// ARM64 SVE `PPTRUE P0.D; PCNTP P0, P0.D, R0` -> 2
+TEXT ·SveCntpAll(SB),NOSPLIT,$0-8
+	PPTRUE	P0.D
+	PCNTP	P0, P0.D, R0
+	MOVD	R0, ret+0(FP)
+	RET
+
+// ARM64 Conformance `BFI $8, src, $16, dst`
+TEXT ·Arm64Bfi(SB),NOSPLIT,$0-24
+	MOVD	dst+0(FP), R0
+	MOVD	src+8(FP), R1
+	BFI	$8, R1, $16, R0
+	MOVD	R0, ret+16(FP)
+	RET
+
+// ARM64 Conformance `BFXIL $12, src, $20, dst`
+TEXT ·Arm64Bfxil(SB),NOSPLIT,$0-24
+	MOVD	dst+0(FP), R0
+	MOVD	src+8(FP), R1
+	BFXIL	$12, R1, $20, R0
+	MOVD	R0, ret+16(FP)
+	RET
+
+// ARM64 Conformance `SBFIZ $8, x, $16, dst`
+TEXT ·Arm64Sbfiz(SB),NOSPLIT,$0-16
+	MOVD	x+0(FP), R0
+	SBFIZ	$8, R0, $16, R0
+	MOVD	R0, ret+8(FP)
+	RET
+
+// ARM64 Conformance `UBFXW $4, x, $12, dst`
+TEXT ·Arm64Ubfxw(SB),NOSPLIT,$0-16
+	MOVD	x+0(FP), R0
+	UBFXW	$4, R0, $12, R0
+	MOVD	R0, ret+8(FP)
+	RET
+
+// ARM64 Conformance `CMP b, a; CINV EQ, c, r`
+TEXT ·Arm64CinvEq(SB),NOSPLIT,$0-32
+	MOVD	a+0(FP), R0
+	MOVD	b+8(FP), R1
+	MOVD	c+16(FP), R2
+	CMP	R1, R0
+	CINV	EQ, R2, R0
+	MOVD	R0, ret+24(FP)
+	RET

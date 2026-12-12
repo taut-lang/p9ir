@@ -262,3 +262,148 @@ TEXT ·VpcmpuqEq(SB),NOSPLIT,$0-24
 	KMOVQ	K1, AX
 	MOVQ	AX, ret+16(FP)
 	RET
+
+// =========================================================================
+// M2.3 AMD64 Raw BYTE/VEX/EVEX Decoder, BMI1/BMI2, BTCQ, SHLL Pair & AVX-512
+// =========================================================================
+
+// Raw x86 BYTE sequence (`48 0F C8` = `BSWAPQ AX`) decoded to portable KIR!
+TEXT ·RawWordRev64(SB),NOSPLIT,$0-16
+	MOVQ	x+0(FP), AX
+	BYTE	$0x48
+	BYTE	$0x0f
+	BYTE	$0xc8
+	MOVQ	AX, ret+8(FP)
+	RET
+
+// Raw x86 BYTE sequence (`F3 48 0F BD C0` = `LZCNTQ AX, AX`) -> proved == ARM64 raw WORD CLZ!
+TEXT ·RawWordClz64(SB),NOSPLIT,$0-16
+	MOVQ	x+0(FP), AX
+	BYTE	$0xf3
+	BYTE	$0x48
+	BYTE	$0x0f
+	BYTE	$0xbd
+	BYTE	$0xc0
+	MOVQ	AX, ret+8(FP)
+	RET
+
+// Raw x86 VEX3 BYTE sequence (`C4 E2 F8 F2 C1` = `ANDNQ AX, CX, AX`)
+TEXT ·RawByteAndn64(SB),NOSPLIT,$0-24
+	MOVQ	a+0(FP), AX
+	MOVQ	b+8(FP), CX
+	BYTE	$0xc4
+	BYTE	$0xe2
+	BYTE	$0xf8
+	BYTE	$0xf2
+	BYTE	$0xc1
+	MOVQ	AX, ret+16(FP)
+	RET
+
+// Raw x86 VEX3 BYTE sequence (`C4 E3 FB F0 C0 13` = `RORXQ $19, AX, AX`)
+TEXT ·RawByteRorx19(SB),NOSPLIT,$0-16
+	MOVQ	x+0(FP), AX
+	BYTE	$0xc4
+	BYTE	$0xe3
+	BYTE	$0xfb
+	BYTE	$0xf0
+	BYTE	$0xc0
+	BYTE	$0x13
+	MOVQ	AX, ret+8(FP)
+	RET
+
+// Raw x86 EVEX BYTE sequence (`62 F3 F5 08 25 C2 96` = `VPTERNLOGQ $0x96, X2, X1, X0`) -> proved == ARM64 raw WORD VEOR3!
+TEXT ·RawWordXor3_64(SB),NOSPLIT,$0-32
+	MOVQ	a+0(FP), X0
+	MOVQ	b+8(FP), X1
+	MOVQ	c+16(FP), X2
+	BYTE	$0x62
+	BYTE	$0xf3
+	BYTE	$0xf5
+	BYTE	$0x08
+	BYTE	$0x25
+	BYTE	$0xc2
+	BYTE	$0x96
+	MOVQ	X0, AX
+	MOVQ	AX, ret+24(FP)
+	RET
+
+// BMI1 `BLSIQ`: x & -x
+TEXT ·BmiBlsi64(SB),NOSPLIT,$0-16
+	MOVQ	x+0(FP), AX
+	BLSIQ	AX, AX
+	MOVQ	AX, ret+8(FP)
+	RET
+
+// BMI1 `BLSRQ`: x & (x - 1)
+TEXT ·BmiBlsr64(SB),NOSPLIT,$0-16
+	MOVQ	x+0(FP), AX
+	BLSRQ	AX, AX
+	MOVQ	AX, ret+8(FP)
+	RET
+
+// BMI1 `BLSMSKQ`: x ^ (x - 1)
+TEXT ·BmiBlsmsk64(SB),NOSPLIT,$0-16
+	MOVQ	x+0(FP), AX
+	BLSMSKQ	AX, AX
+	MOVQ	AX, ret+8(FP)
+	RET
+
+// BMI2 `BZHIQ`: zero high bits >= (k & 255)
+TEXT ·BmiBzhi64(SB),NOSPLIT,$0-24
+	MOVQ	x+0(FP), AX
+	MOVQ	k+8(FP), CX
+	BZHIQ	CX, AX, AX
+	MOVQ	AX, ret+16(FP)
+	RET
+
+// BMI1 `BEXTRQ`: extract bitfield
+TEXT ·BmiBextr64(SB),NOSPLIT,$0-24
+	MOVQ	x+0(FP), AX
+	MOVQ	ctrl+8(FP), CX
+	BEXTRQ	CX, AX, AX
+	MOVQ	AX, ret+16(FP)
+	RET
+
+// `BTCQ`: toggle bit k & 63
+TEXT ·BitComp64(SB),NOSPLIT,$0-24
+	MOVQ	x+0(FP), AX
+	MOVQ	k+8(FP), CX
+	BTCQ	CX, AX
+	MOVQ	AX, ret+16(FP)
+	RET
+
+// Plan 9 legacy colon pair `SHLL CX, R11:AX`
+TEXT ·ShllPair32(SB),NOSPLIT,$0-32
+	MOVQ	src+0(FP), AX
+	MOVQ	dst+8(FP), R11
+	MOVQ	cnt+16(FP), CX
+	SHLL	CX, R11:AX
+	MOVQ	R11, ret+24(FP)
+	RET
+
+// AVX-512 opmask `KANDNQ`: (~a) & b
+TEXT ·Avx512Kandnot(SB),NOSPLIT,$0-24
+	MOVQ	a+0(FP), AX
+	MOVQ	b+8(FP), CX
+	KMOVQ	AX, K1
+	KMOVQ	CX, K2
+	KANDNQ	K2, K1, K3
+	KMOVQ	K3, AX
+	MOVQ	AX, ret+16(FP)
+	RET
+
+// AVX-512 `VPROLQ $11`: lane-wise 64-bit rotate left by 11
+TEXT ·Avx512Vprolq(SB),NOSPLIT,$0-16
+	MOVQ	x+0(FP), X0
+	VPROLQ	$11, X0, X1
+	MOVQ	X1, AX
+	MOVQ	AX, ret+8(FP)
+	RET
+
+// AVX-512 `VPOPCNTQ` (proved == Wasm `I64Popcnt`!)
+TEXT ·Avx512Vpopcntq(SB),NOSPLIT,$0-16
+	MOVQ	x+0(FP), X0
+	VPOPCNTQ	X0, X1
+	MOVQ	X1, AX
+	MOVQ	AX, ret+8(FP)
+	RET
