@@ -4,6 +4,7 @@
 
 import std.collections
 import std.text
+import core
 
 impl Arm64Lower {
     // =========================================================================
@@ -84,7 +85,7 @@ impl Arm64Lower {
     // Scalar Floating-Point & Core NEON Lowering (returns Ok(true) if handled, Ok(false) otherwise)
     // =========================================================================
 
-    fn lower_arm64_fp_neon(inout self, ins AsmInst) Result[Bool, P9Error] {
+    fn lower_arm64_fp_neon(inout self, ins core.AsmInst) Result[Bool, core.P9Error] {
         let mn = ins.mnemonic
         let ops = ins.operands
         let nops = len(ops)
@@ -92,15 +93,17 @@ impl Arm64Lower {
 
         if mn == "FMOVD" || mn == "FMOVS" {
             if nops != 2 {
-                return Err(P9Error.lower(self.ctx.file_name, line, mn, "FMOV requires 2 operands"))
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FMOV requires 2 operands"))
             }
             let w = if mn == "FMOVS" { 4 } else { 8 }
             let src = ops[0]
             let dst = ops[1]
-            let src_fp = src.kind == OperandKind.Reg && arm64_fp_index(src.reg) >= 0
-            let dst_fp = dst.kind == OperandKind.Reg && arm64_fp_index(dst.reg) >= 0
-            let src_mem = src.kind == OperandKind.Mem || src.kind == OperandKind.FpSlot || src.kind == OperandKind.SpSlot
-            let dst_mem = dst.kind == OperandKind.Mem || dst.kind == OperandKind.FpSlot || dst.kind == OperandKind.SpSlot
+            let src_fp = src.kind == core.OperandKind.Reg && core.arm64_fp_index(src.reg) >= 0
+            let dst_fp = dst.kind == core.OperandKind.Reg && core.arm64_fp_index(dst.reg) >= 0
+            let src_mem = src.kind == core.OperandKind.Mem || src.kind == core.OperandKind.FpSlot
+                || src.kind == core.OperandKind.SpSlot
+            let dst_mem = dst.kind == core.OperandKind.Mem || dst.kind == core.OperandKind.FpSlot
+                || dst.kind == core.OperandKind.SpSlot
 
             if src_mem && dst_fp {
                 let addr = self.eval_mem_addr(src, false, false, line, mn)?
@@ -119,24 +122,24 @@ impl Arm64Lower {
                 discard self.write_fp(dst.reg, bits)?
                 return Ok(true)
             }
-            if !src_fp && dst_fp && src.kind == OperandKind.Reg {
+            if !src_fp && dst_fp && src.kind == core.OperandKind.Reg {
                 let bits = self.read_gpr(src.reg)?
                 discard self.write_fp(dst.reg, bits)?
                 return Ok(true)
             }
-            if src_fp && dst.kind == OperandKind.Reg {
+            if src_fp && dst.kind == core.OperandKind.Reg {
                 let bits = self.read_fp(src.reg)?
                 discard self.write_gpr(dst.reg, bits)?
                 return Ok(true)
             }
-            if src.kind == OperandKind.FloatImm && dst_fp && (src.reg == "0.0" || src.reg == "0") {
+            if src.kind == core.OperandKind.FloatImm && dst_fp && (src.reg == "0.0" || src.reg == "0") {
                 discard self.write_fp(dst.reg, self.fb.const_i64(0))?
                 return Ok(true)
             }
         }
         if mn == "FADDD" || mn == "FSUBD" || mn == "FMULD" || mn == "FDIVD" {
-            if nops < 2 || nops > 3 || ops[nops - 1].kind != OperandKind.Reg {
-                return Err(P9Error.lower(self.ctx.file_name, line, mn, "FP binop requires 2 or 3 operands"))
+            if nops < 2 || nops > 3 || ops[nops - 1].kind != core.OperandKind.Reg {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FP binop requires 2 or 3 operands"))
             }
             let rhs = self.read_fp(ops[0].reg)?
             let lhs = if nops == 3 { self.read_fp(ops[1].reg)? } else { self.read_fp(ops[nops - 1].reg)? }
@@ -146,8 +149,8 @@ impl Arm64Lower {
             return Ok(true)
         }
         if mn == "FSQRTD" || mn == "FNEGD" || mn == "FABSD" {
-            if nops != 2 || ops[0].kind != OperandKind.Reg || ops[1].kind != OperandKind.Reg {
-                return Err(P9Error.lower(self.ctx.file_name, line, mn, "FP unary op requires 2 FP regs"))
+            if nops != 2 || ops[0].kind != core.OperandKind.Reg || ops[1].kind != core.OperandKind.Reg {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FP unary op requires 2 FP regs"))
             }
             let s = self.read_fp(ops[0].reg)?
             let r = match mn {
@@ -160,7 +163,7 @@ impl Arm64Lower {
         }
         if mn == "FCMPD" {
             if nops != 2 {
-                return Err(P9Error.lower(self.ctx.file_name, line, mn, "FCMPD requires 2 operands"))
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FCMPD requires 2 operands"))
             }
             let s1 = self.read_fp(ops[0].reg)?
             let s2 = self.read_fp(ops[1].reg)?
@@ -175,8 +178,8 @@ impl Arm64Lower {
         }
 
         if mn == "VLD1" || mn == "VLD1.P" {
-            if nops != 2 || ops[1].kind != OperandKind.VecList {
-                return Err(P9Error.lower(self.ctx.file_name, line, mn, "VLD1 expects mem, [V...]"))
+            if nops != 2 || ops[1].kind != core.OperandKind.VecList {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VLD1 expects mem, [V...]"))
             }
             let nregs = len(ops[1].vec_regs)
             let base = self.eval_mem_addr(ops[0], false, false, line, mn)?
@@ -191,7 +194,7 @@ impl Arm64Lower {
                 discard self.write_vec(ops[1].vec_regs[vi], lo, hi)?
                 vi += 1
             }
-            if mn == "VLD1.P" && ops[0].kind == OperandKind.Mem {
+            if mn == "VLD1.P" && ops[0].kind == core.OperandKind.Mem {
                 let inc = if ops[0].imm != 0 { ops[0].imm } else { nregs * 16 }
                 let orig = self.read_gpr(ops[0].reg)?
                 let nxt = self.fb.add_i64(orig, self.fb.const_i64(inc))
@@ -200,8 +203,8 @@ impl Arm64Lower {
             return Ok(true)
         }
         if mn == "VST1" || mn == "VST1.P" {
-            if nops != 2 || ops[0].kind != OperandKind.VecList {
-                return Err(P9Error.lower(self.ctx.file_name, line, mn, "VST1 expects [V...], mem"))
+            if nops != 2 || ops[0].kind != core.OperandKind.VecList {
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VST1 expects [V...], mem"))
             }
             let nregs = len(ops[0].vec_regs)
             let base = self.eval_mem_addr(ops[1], false, false, line, mn)?
@@ -216,7 +219,7 @@ impl Arm64Lower {
                 cur = self.fb.add_i64(cur, k8)
                 vi += 1
             }
-            if mn == "VST1.P" && ops[1].kind == OperandKind.Mem {
+            if mn == "VST1.P" && ops[1].kind == core.OperandKind.Mem {
                 let inc = if ops[1].imm != 0 { ops[1].imm } else { nregs * 16 }
                 let orig = self.read_gpr(ops[1].reg)?
                 let nxt = self.fb.add_i64(orig, self.fb.const_i64(inc))
@@ -226,11 +229,11 @@ impl Arm64Lower {
         }
         if mn == "VMOV" {
             if nops != 2 {
-                return Err(P9Error.lower(self.ctx.file_name, line, mn, "VMOV requires 2 operands"))
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VMOV requires 2 operands"))
             }
             let src = ops[0]
             let dst = ops[1]
-            if src.kind == OperandKind.Reg && dst.kind == OperandKind.VecReg {
+            if src.kind == core.OperandKind.Reg && dst.kind == core.OperandKind.VecReg {
                 let sv = self.read_gpr(src.reg)?
                 if dst.arrange == "B16" || dst.arrange == "B8" {
                     let (lo, hi) = self.neon_splat_byte(sv)
@@ -255,13 +258,13 @@ impl Arm64Lower {
                     return Ok(true)
                 }
             }
-            if src.kind == OperandKind.VecReg && dst.kind == OperandKind.Reg {
+            if src.kind == core.OperandKind.VecReg && dst.kind == core.OperandKind.Reg {
                 let (lo, hi) = self.read_vec(src.reg)?
                 let v = if src.arrange == "D" && src.lane == 1 { hi } else { lo }
                 discard self.write_gpr(dst.reg, v)?
                 return Ok(true)
             }
-            if src.kind == OperandKind.VecReg && dst.kind == OperandKind.VecReg {
+            if src.kind == core.OperandKind.VecReg && dst.kind == core.OperandKind.VecReg {
                 let (lo, hi) = self.read_vec(src.reg)?
                 discard self.write_vec(dst.reg, lo, hi)?
                 return Ok(true)
@@ -269,7 +272,7 @@ impl Arm64Lower {
         }
         if mn == "VAND" || mn == "VORR" || mn == "VEOR" {
             if nops != 3 {
-                return Err(P9Error.lower(self.ctx.file_name, line, mn, "VAND/VORR/VEOR requires 3 operands"))
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VAND/VORR/VEOR requires 3 operands"))
             }
             let (a_lo, a_hi) = self.read_vec(ops[0].reg)?
             let (b_lo, b_hi) = self.read_vec(ops[1].reg)?
@@ -284,7 +287,7 @@ impl Arm64Lower {
         }
         if mn == "VCMEQ" {
             if nops != 3 {
-                return Err(P9Error.lower(self.ctx.file_name, line, mn, "VCMEQ requires 3 operands"))
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VCMEQ requires 3 operands"))
             }
             let (a_lo, a_hi) = self.read_vec(ops[0].reg)?
             let (b_lo, b_hi) = self.read_vec(ops[1].reg)?
@@ -307,7 +310,7 @@ impl Arm64Lower {
         }
         if mn == "VADDP" {
             if nops != 3 {
-                return Err(P9Error.lower(self.ctx.file_name, line, mn, "VADDP requires 3 operands"))
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VADDP requires 3 operands"))
             }
             let (m_lo, m_hi) = self.read_vec(ops[0].reg)?
             let (n_lo, n_hi) = self.read_vec(ops[1].reg)?
@@ -330,7 +333,7 @@ impl Arm64Lower {
         }
         if mn == "VUADDLV" {
             if nops != 2 {
-                return Err(P9Error.lower(self.ctx.file_name, line, mn, "VUADDLV requires 2 operands"))
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VUADDLV requires 2 operands"))
             }
             let (lo, hi) = self.read_vec(ops[0].reg)?
             let s_lo = self.neon_uaddlv_bytes64(lo)
@@ -341,12 +344,12 @@ impl Arm64Lower {
         }
         if mn == "VADD" {
             if nops < 2 || nops > 3 {
-                return Err(P9Error.lower(self.ctx.file_name, line, mn, "VADD requires 2 or 3 operands"))
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VADD requires 2 or 3 operands"))
             }
             let dst = ops[nops - 1]
             let (a_lo, a_hi) = self.read_vec(ops[0].reg)?
             let (b_lo, b_hi) = if nops == 3 { self.read_vec(ops[1].reg)? } else { self.read_vec(dst.reg)? }
-            let arr = if ops[0].kind == OperandKind.VecReg { ops[0].arrange } else { "D" }
+            let arr = if ops[0].kind == core.OperandKind.VecReg { ops[0].arrange } else { "D" }
             if arr == "S4" {
                 let m32 = self.fb.const_i64(4294967295)
                 let lo0 = self.fb.and_i64(self.fb.add_i64(a_lo, b_lo), m32)
@@ -363,7 +366,7 @@ impl Arm64Lower {
         }
         if mn == "VREV32" {
             if nops != 2 {
-                return Err(P9Error.lower(self.ctx.file_name, line, mn, "VREV32 requires 2 operands"))
+                return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VREV32 requires 2 operands"))
             }
             let (lo, hi) = self.read_vec(ops[0].reg)?
             let r_lo = self.neon_rev32_64(lo)
@@ -374,42 +377,48 @@ impl Arm64Lower {
         Ok(false)
     }
 
-    fn lower_arm64_call(inout self, target Operand, inout mb KirModuleBuilder, line Int, mn Text) Result[Bool, P9Error] {
+    fn lower_arm64_call(
+        inout self,
+        target core.Operand,
+        inout mb core.KirModuleBuilder,
+        line Int,
+        mn Text
+    ) Result[Bool, core.P9Error] {
         // Indirect call `BL (R11)`
-        if target.kind == OperandKind.Mem && target.imm == 0 && target.reg2.len() == 0 {
+        if target.kind == core.OperandKind.Mem && target.imm == 0 && target.reg2.len() == 0 {
             let fn_addr = self.read_gpr(target.reg)?
             let a0 = self.fb.load_slot_i64(self.gpr_slots[0])
             let a1 = self.fb.load_slot_i64(self.gpr_slots[1])
             let a2 = self.fb.load_slot_i64(self.gpr_slots[2])
-            let r = self.fb.emit_call_indirect(KirTy.I64, fn_addr, [a0, a1, a2])
+            let r = self.fb.emit_call_indirect(core.KirTy.I64, fn_addr, [a0, a1, a2])
             self.fb.store_slot_i64(self.gpr_slots[0], r)
             return Ok(true)
         }
-        if target.kind != OperandKind.SymRef {
-            return Err(P9Error.lower(self.ctx.file_name, line, mn, "unsupported BL target operand"))
+        if target.kind != core.OperandKind.SymRef {
+            return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "unsupported BL target operand"))
         }
         // Darwin `BL libc_<sym>(SB)`
         if self.ctx.darwin_libc && target.reg.starts_with("libc_") {
-            match resolve_darwin_libc_sym(target.reg) {
+            match core.resolve_darwin_libc_sym(target.reg) {
                 Some(dsig) => {
-                    mb.add_extern(KirExternDecl {
-                        name = dsig.c_sym,
-                        param_tys = dsig.param_tys,
-                        ret_tys = dsig.ret_tys,
-                        cc = "c",
-                        is_variadic = dsig.is_variadic,
+                    mb.add_extern(core.KirExternDecl {
+                            name = dsig.c_sym,
+                            param_tys = dsig.param_tys,
+                            ret_tys = dsig.ret_tys,
+                            cc = "c",
+                            is_variadic = dsig.is_variadic,
                     })
                     var cargs List[Int] = []
                     var ai = 0
                     while ai < len(dsig.param_tys) {
                         let raw = self.fb.load_slot_i64(self.gpr_slots[ai])
-                        cargs.push(coerce_i64_to_ty(self.fb, raw, dsig.param_tys[ai]))
+                        cargs.push(self.fb.coerce_i64_to_ty(raw, dsig.param_tys[ai]))
                         ai += 1
                     }
-                    let rty = if len(dsig.ret_tys) > 0 { dsig.ret_tys[0] } else { KirTy.Void }
+                    let rty = if len(dsig.ret_tys) > 0 { dsig.ret_tys[0] } else { core.KirTy.Void }
                     let r = self.fb.emit_call(rty, dsig.c_sym, cargs)
                     if r >= 0 {
-                        self.fb.store_slot_i64(self.gpr_slots[0], coerce_ty_to_i64(self.fb, r, rty))
+                        self.fb.store_slot_i64(self.gpr_slots[0], self.fb.coerce_ty_to_i64(r, rty))
                     }
                     return Ok(true)
                 }
@@ -417,7 +426,7 @@ impl Arm64Lower {
             }
         }
         // Direct call to another known or extern symbol
-        let callee_sym = sanitize_kir_sym(target.reg, target.is_local, self.ctx.pkg_prefix)
+        let callee_sym = core.sanitize_kir_sym(target.reg, target.is_local, self.ctx.pkg_prefix)
         match self.ctx.known_sigs.get(callee_sym) {
             Some(csig) => {
                 var cargs List[Int] = []
@@ -425,19 +434,19 @@ impl Arm64Lower {
                 while pi < len(csig.params) {
                     let ridx = if csig.params[pi].reg_idx >= 0 { csig.params[pi].reg_idx } else { pi }
                     let raw = self.fb.load_slot_i64(self.gpr_slots[ridx])
-                    cargs.push(coerce_i64_to_ty(self.fb, raw, csig.params[pi].ty))
+                    cargs.push(self.fb.coerce_i64_to_ty(raw, csig.params[pi].ty))
                     pi += 1
                 }
-                let rty = if len(csig.rets) > 0 { csig.rets[0].ty } else { KirTy.Void }
+                let rty = if len(csig.rets) > 0 { csig.rets[0].ty } else { core.KirTy.Void }
                 let r = self.fb.emit_call(rty, callee_sym, cargs)
                 if r >= 0 {
-                    self.fb.store_slot_i64(self.gpr_slots[0], coerce_ty_to_i64(self.fb, r, rty))
+                    self.fb.store_slot_i64(self.gpr_slots[0], self.fb.coerce_ty_to_i64(r, rty))
                 }
                 Ok(true)
             }
             None => {
-                mb.add_extern(KirExternDecl { name = callee_sym, param_tys = [], ret_tys = [KirTy.I64], cc = "c", is_variadic = false })
-                let r = self.fb.emit_call(KirTy.I64, callee_sym, [])
+                mb.add_extern(core.KirExternDecl { name = callee_sym, param_tys = [], ret_tys = [core.KirTy.I64], cc = "c", is_variadic = false })
+                let r = self.fb.emit_call(core.KirTy.I64, callee_sym, [])
                 self.fb.store_slot_i64(self.gpr_slots[0], r)
                 Ok(true)
             }

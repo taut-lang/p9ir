@@ -18,28 +18,56 @@ pub type ByteWidth  = Int where self == 1 || self == 2 || self == 4 || self == 8
 pub type Shift64    = Int where 0 <= self && self <= 63
 pub type Shift32    = Int where 0 <= self && self <= 31
 
-/// Bit-exact bijection for Plan 9 operand register descriptor (`pack_bits[UInt32]`).
+/// Bit-exact bijection for 6-arch Plan 9 operand register descriptor (`pack_bits[UInt32]`).
 @verify.checkfree
 pub pure fn pack_p9_reg_meta(
-    arch_id Int where 0 <= self && self <= 1,
+    arch_id Int where 0 <= self && self <= 7,
     reg_class Int where 0 <= self && self <= 3,
     reg_num Arm64RegId,
     width_bytes Int where 0 <= self && self <= 16,
     is_high8 Int where 0 <= self && self <= 1
 ) UInt32
-    ensures ((result as Int) & 1) == arch_id
-    ensures (((result as Int) >> 1) & 3) == reg_class
-    ensures (((result as Int) >> 3) & 31) == reg_num
-    ensures (((result as Int) >> 8) & 31) == width_bytes
-    ensures (((result as Int) >> 13) & 1) == is_high8
+    ensures ((result as Int) & 7) == arch_id
+    ensures (((result as Int) >> 3) & 3) == reg_class
+    ensures (((result as Int) >> 5) & 31) == reg_num
+    ensures (((result as Int) >> 10) & 31) == width_bytes
+    ensures (((result as Int) >> 15) & 1) == is_high8
 {
     pack_bits[UInt32](
-        31..14: 0,
-        13: is_high8,
-        12..8: width_bytes,
-        7..3: reg_num,
-        2..1: reg_class,
-        0: arch_id,
+        31..16: 0,
+        15: is_high8,
+        14..10: width_bytes,
+        9..5: reg_num,
+        4..3: reg_class,
+        2..0: arch_id,
+    )
+}
+
+/// Bit-exact bijection for single-source `OpSpec` metadata (`family|width|flags_r|flags_w|term|sup`).
+@verify.checkfree
+pub pure fn pack_opspec_meta(
+    family_id Int where 0 <= self && self <= 31,
+    width_bytes Int where 0 <= self && self <= 16,
+    flags_read Int where 0 <= self && self <= 15,
+    flags_written Int where 0 <= self && self <= 15,
+    is_term Int where 0 <= self && self <= 1,
+    is_supported Int where 0 <= self && self <= 1
+) UInt32
+    ensures ((result as Int) & 31) == family_id
+    ensures (((result as Int) >> 5) & 31) == width_bytes
+    ensures (((result as Int) >> 10) & 15) == flags_read
+    ensures (((result as Int) >> 14) & 15) == flags_written
+    ensures (((result as Int) >> 18) & 1) == is_term
+    ensures (((result as Int) >> 19) & 1) == is_supported
+{
+    pack_bits[UInt32](
+        31..20: 0,
+        19: is_supported,
+        18: is_term,
+        17..14: flags_written,
+        13..10: flags_read,
+        9..5: width_bytes,
+        4..0: family_id,
     )
 }
 
@@ -131,6 +159,30 @@ pub pure fn arm64_abi_reg_safe(param_idx Int where 0 <= self && self <= 15) Arm6
     ensures 0 <= result && result <= 15
 {
     param_idx
+}
+
+/// Proves Go ABIInternal RISC-V64 parameter mapping stays strictly inside `[10, 25]` (`A0..A7, S2..S9`).
+@verify.checkfree
+pub pure fn riscv64_abi_reg_safe(param_idx Int where 0 <= self && self <= 15) Arm64RegId
+    ensures 10 <= result && result <= 25
+{
+    10 + param_idx
+}
+
+/// Proves ARM32 GPR register pair (`LDREXD`/`STREXD`) index `r` and `r+1` both stay inside `[0, 15]`.
+@verify.checkfree
+pub pure fn arm32_reg_pair_hi_safe(r Int where 0 <= self && self <= 14) Amd64RegId
+    ensures 1 <= result && result <= 15
+{
+    r + 1
+}
+
+/// Proves Wasm value-stack slot clamp stays strictly within `[0, 63]`.
+@verify.checkfree
+pub pure fn wasm_stack_slot_safe(vsp Int) Int
+    ensures 0 <= result && result <= 63
+{
+    if vsp >= 0 && vsp < 64 { vsp } else { 63 }
 }
 
 /// Proves `DATA` entry byte write at `offset + byte_i` stays strictly inside `[0, blob_len)`.

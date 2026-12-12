@@ -1,0 +1,84 @@
+// core/exclusive.taut — Shared Lock-Free LL/SC Exclusive-Region Rewriter
+//
+// Unified Load-Linked / Store-Conditional lowering shared across:
+//   - ARM64:   `LDAXR`/`LDAXRW`/`LDAXRB`/`LDAXRH` + `STLXR`/`STLXRW`/`STLXRB`/`STLXRH`
+//   - ARM32:   `LDREX`/`LDREXB`/`LDREXH` + `STREX`/`STREXB`/`STREXH`, plus 64-bit `LDREXD`/`STREXD`
+//   - RISC-V64:`LRW`/`LRD` + `SCW`/`SCD`
+//
+// Translates LL/SC reservation pairs directly into Kova KIR `atomic_load` + `atomic_cas`
+// (returning `0` on CAS success and `1` on CAS failure, matching hardware STLXR/STREX/SC* semantics!).
+
+import std.text
+
+pub record ExclusiveTracker {
+    addr_slot   Int // hoisted i64 stack_slot storing reserved address
+    val_slot    Int // hoisted i64 stack_slot storing loaded reservation value (low word for pair)
+    val_hi_slot Int // hoisted i64 stack_slot storing high 32-bit word for ARM32 LDREXD/STREXD
+}
+
+impl ExclusiveTracker {
+    pub fn init(inout fb KirFuncBuilder) ExclusiveTracker {
+        ExclusiveTracker {
+            addr_slot = fb.alloc_slot(8, 8),
+            val_slot = fb.alloc_slot(8, 8),
+            val_hi_slot = fb.alloc_slot(8, 8),
+        }
+    }
+
+    /// Lower a scalar Load-Linked (`LDAXR*`, `LDREX*`, `LRW`, `LRD`):
+    /// performs an acquire `atomic_load` of `width` bytes, records `(addr, val)` in the
+    /// exclusive reservation slots, and returns the loaded i64 value.
+    pub fn emit_ll_load(inout self, inout fb KirFuncBuilder, addr_i64 Int, width Int, is_signed Bool) Int {
+        let raw = fb.atomic_load_i64(addr_i64, width, "acquire")
+        fb.store_slot_i64(self.addr_slot, addr_i64)
+        fb.store_slot_i64(self.val_slot, raw)
+        if is_signed && width == 4 {
+            fb.sext32_i64(raw)
+        } else if is_signed && width == 2 {
+            fb.sext16_i64(raw)
+        } else if is_signed && width == 1 {
+            fb.sext8_i64(raw)
+        } else {
+            raw
+        }
+    }
+
+    /// Lower a scalar Store-Conditional (`STLXR*`, `STREX*`, `SCW`, `SCD`):
+    /// executes `atomic_cas.acq_rel` comparing against the reserved value, and returns
+    /// hardware status `0` if the store succeeded (`old == expected`) or `1` if it failed!
+    pub fn emit_sc_store(inout self, inout fb KirFuncBuilder, addr_i64 Int, new_val_i64 Int, width Int) Int {
+        let exp_raw = fb.load_slot_i64(self.val_slot)
+        let old = fb.atomic_cas_i64(addr_i64, exp_raw, new_val_i64, width, "acq_rel")
+        let exp_cmp = match width {
+            1 => fb.zext8_i64(exp_raw)
+            2 => fb.zext16_i64(exp_raw)
+            4 => fb.zext32_i64(exp_raw)
+            _ => exp_raw
+        }
+        // Hardware SC returns 0 on success (old == exp), 1 on failure (old != exp)
+        let failed = fb.icmp("ne", old, exp_cmp)
+        fb.i1_to_i64(failed)
+    }
+
+    /// Lower ARM32 64-bit Load-Exclusive Doubleword (`LDREXD (addr), Rn` -> `(lo32, hi32)`):
+    /// performs an 8-byte acquire `atomic_load`, records the 64-bit reservation, and returns `(lo32, hi32)`.
+    pub fn emit_ll_load64_pair(inout self, inout fb KirFuncBuilder, addr_i64 Int) (Int, Int) {
+        let raw64 = fb.atomic_load_i64(addr_i64, 8, "acquire")
+        fb.store_slot_i64(self.addr_slot, addr_i64)
+        fb.store_slot_i64(self.val_slot, raw64)
+        let lo32 = fb.zext32_i64(raw64)
+        let hi32 = fb.lshr_i64_imm(raw64, 32)
+        fb.store_slot_i64(self.val_hi_slot, hi32)
+        (lo32, hi32)
+    }
+
+    /// Lower ARM32 64-bit Store-Exclusive Doubleword (`STREXD Rn, (addr), Rs` -> status 0/1):
+    /// packs `(lo32, hi32)` into a 64-bit word and performs an 8-byte `atomic_cas.acq_rel`!
+    pub fn emit_sc_store64_pair(inout self, inout fb KirFuncBuilder, addr_i64 Int, lo32 Int, hi32 Int) Int {
+        let exp64 = fb.load_slot_i64(self.val_slot)
+        let desired64 = fb.or_i64(fb.zext32_i64(lo32), fb.shl_i64_imm(fb.zext32_i64(hi32), 32))
+        let old64 = fb.atomic_cas_i64(addr_i64, exp64, desired64, 8, "acq_rel")
+        let failed = fb.icmp("ne", old64, exp64)
+        fb.i1_to_i64(failed)
+    }
+}

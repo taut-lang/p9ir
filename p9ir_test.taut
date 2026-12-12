@@ -10,6 +10,7 @@
 //   6. Fail-closed `Err(UnsupportedOp)` on hardware crypto (`SHA256H`, `AESE`) and AVX2/AVX-512 (`VPBROADCASTB`)
 
 import std.text
+import core.*
 
 pure fn join_lines(lines List[Text]) Text {
     let tb = text.TextBuilder.new()
@@ -25,24 +26,24 @@ pure fn join_lines(lines List[Text]) Text {
 @test
 fn test_preproc_macros_conditionals_and_build_tags() {
     let src = join_lines([
-        "//go:build arm64 && !purego",
-        "#include \"textflag.h\"",
-        "#include \"go_asm.h\"",
-        "#define ADD2(a, b) \\",
-        "    ADD a, b \\",
-        "    ADD $1, b",
-        "#ifdef USE_FAST",
-        "#define DELTA 42",
-        "#else",
-        "#define DELTA 7",
-        "#endif",
-        "/* block comment",
-        "   spanning two lines */",
-        "TEXT ·Demo(SB), NOSPLIT|NOFRAME, $0-16",
-        "    MOVD x+0(FP), R0",
-        "    ADD2($DELTA, R0)",
-        "    MOVD R0, ret+8(FP)",
-        "    RET",
+            "//go:build arm64 && !purego",
+            "#include \"textflag.h\"",
+            "#include \"go_asm.h\"",
+            "#define ADD2(a, b) \\",
+            "    ADD a, b \\",
+            "    ADD $1, b",
+            "#ifdef USE_FAST",
+            "#define DELTA 42",
+            "#else",
+            "#define DELTA 7",
+            "#endif",
+            "/* block comment",
+            "   spanning two lines */",
+            "TEXT ·Demo(SB), NOSPLIT|NOFRAME, $0-16",
+            "    MOVD x+0(FP), R0",
+            "    ADD2($DELTA, R0)",
+            "    MOVD R0, ret+8(FP)",
+            "    RET",
     ])
 
     var cfg = PreprocConfig.for_target("darwin", "arm64")
@@ -72,30 +73,36 @@ fn test_preproc_macros_conditionals_and_build_tags() {
 @test
 fn test_lexer_and_parser_real_plan9_constructs() {
     let src = join_lines([
-        "#include \"textflag.h\"",
-        "DATA ·lut<>+0(SB)/4, $0x04030201",
-        "DATA ·lut<>+4(SB)/4, $0x08070605",
-        "GLOBL ·lut<>(SB), RODATA|NOPTR, $8",
-        "TEXT ·Mixed<ABIInternal>(SB), NOSPLIT|NOFRAME, $0-32",
-        "    LDP.P 16(R0), (R4, R8)",
-        "    MOVBU.P 1(R1), R5",
-        "    CMP R2.UXTB, R5",
-        "    ADD R6>>1, R3, R0",
-        "    ADD R4<<3, R0, R0",
-        "    VLD1.P (R3), [V1.B16, V2.B16]",
-        "    VMOV V6.D[0], R6",
-        "    BEQ 2(PC)",
-        "    MOVD $-1, R0",
-        "    RET",
+            "#include \"textflag.h\"",
+            "DATA ·lut<>+0(SB)/4, $0x04030201",
+            "DATA ·lut<>+4(SB)/4, $0x08070605",
+            "GLOBL ·lut<>(SB), RODATA|NOPTR, $8",
+            "TEXT ·Mixed<ABIInternal>(SB), NOSPLIT|NOFRAME, $0-32",
+            "    LDP.P 16(R0), (R4, R8)",
+            "    MOVBU.P 1(R1), R5",
+            "    CMP R2.UXTB, R5",
+            "    ADD R6>>1, R3, R0",
+            "    ADD R4<<3, R0, R0",
+            "    VLD1.P (R3), [V1.B16, V2.B16]",
+            "    VMOV V6.D[0], R6",
+            "    BEQ 2(PC)",
+            "    MOVD $-1, R0",
+            "    RET",
     ])
 
     let pp = match preprocess("mixed.s", src, PreprocConfig.for_target("darwin", "arm64")) {
         Ok(v) => v
-        Err(_) => { assert false; return }
+        Err(_) => {
+            assert false
+            return
+        }
     }
     let asm = match parse_plan9("mixed.s", pp.source) {
         Ok(v) => v
-        Err(_) => { assert false; return }
+        Err(_) => {
+            assert false
+            return
+        }
     }
     assert len(asm.datas) == 2
     assert len(asm.globls) == 1
@@ -127,11 +134,24 @@ fn test_lexer_and_parser_real_plan9_constructs() {
 
 @test
 fn test_verified_bounds_and_symbol_sanitization() {
-    let d = pack_reg_descriptor(1, 2, 15, 8)
-    assert ((d as Int) & 1) == 1
-    assert (((d as Int) >> 1) & 3) == 2
-    assert (((d as Int) >> 3) & 31) == 15
-    assert (((d as Int) >> 8) & 31) == 8
+    let d = pack_reg_descriptor(3, 2, 15, 8)
+    assert ((d as Int) & 7) == 3
+    assert (((d as Int) >> 3) & 3) == 2
+    assert (((d as Int) >> 5) & 31) == 15
+    assert (((d as Int) >> 10) & 31) == 8
+
+    assert riscv64_gpr_index("ZERO") == 0
+    assert riscv64_gpr_index("A0") == 10
+    assert riscv64_gpr_index("g") == 27
+    assert riscv64_gpr_index("X31") == 31
+    assert riscv64_fp_index("FA0") == 10
+    assert arm32_gpr_index("R0") == 0
+    assert arm32_gpr_index("g") == 10
+    assert arm32_gpr_index("LR") == 14
+    assert arm32_gpr_index("PC") == 15
+    assert wasm_local_index("R0") == 0
+    assert wasm_local_index("SP") == 32
+    assert wasm_local_index("CTXT") == 33
 
     assert arm64_gpr_index("R0") == 0
     assert arm64_gpr_index("R30") == 30
@@ -167,15 +187,15 @@ fn test_verified_bounds_and_symbol_sanitization() {
 @test
 fn test_darwin_libc_trampoline_tailcall_and_runtime_calls() {
     let syscall_s = join_lines([
-        "#include \"textflag.h\"",
-        "TEXT ·libc_write_trampoline(SB),NOSPLIT,$0-0",
-        "    JMP libc_write(SB)",
-        "TEXT ·libc_read_trampoline(SB),NOSPLIT,$0-0",
-        "    JMP libc_read(SB)",
-        "TEXT ·libc_mmap_trampoline(SB),NOSPLIT,$0-0",
-        "    JMP libc_mmap(SB)",
-        "TEXT ·libc_sysctl_trampoline(SB),NOSPLIT,$0-0",
-        "    JMP libc_sysctl(SB)",
+            "#include \"textflag.h\"",
+            "TEXT ·libc_write_trampoline(SB),NOSPLIT,$0-0",
+            "    JMP libc_write(SB)",
+            "TEXT ·libc_read_trampoline(SB),NOSPLIT,$0-0",
+            "    JMP libc_read(SB)",
+            "TEXT ·libc_mmap_trampoline(SB),NOSPLIT,$0-0",
+            "    JMP libc_mmap(SB)",
+            "TEXT ·libc_sysctl_trampoline(SB),NOSPLIT,$0-0",
+            "    JMP libc_sysctl(SB)",
     ])
 
     match translate_arm64("darwin_syscall", syscall_s) {
@@ -192,20 +212,20 @@ fn test_darwin_libc_trampoline_tailcall_and_runtime_calls() {
     }
 
     let rt_s = join_lines([
-        "#include \"textflag.h\"",
-        "TEXT runtime·write_trampoline(SB),NOSPLIT,$0",
-        "    MOVD 8(R0), R1",
-        "    MOVW 16(R0), R2",
-        "    MOVW 0(R0), R0",
-        "    BL libc_write(SB)",
-        "    MOVD $-1, R1",
-        "    CMP R0, R1",
-        "    BNE noerr",
-        "    BL libc_error(SB)",
-        "    MOVW (R0), R0",
-        "    NEG R0, R0",
-        "noerr:",
-        "    RET",
+            "#include \"textflag.h\"",
+            "TEXT runtime·write_trampoline(SB),NOSPLIT,$0",
+            "    MOVD 8(R0), R1",
+            "    MOVW 16(R0), R2",
+            "    MOVW 0(R0), R0",
+            "    BL libc_write(SB)",
+            "    MOVD $-1, R1",
+            "    CMP R0, R1",
+            "    BNE noerr",
+            "    BL libc_error(SB)",
+            "    MOVW (R0), R0",
+            "    NEG R0, R0",
+            "noerr:",
+            "    RET",
     ])
 
     match translate_arm64("darwin_rt", rt_s) {
@@ -223,35 +243,35 @@ fn test_darwin_libc_trampoline_tailcall_and_runtime_calls() {
 @test
 fn test_arm64_and_amd64_bits_and_atomics_lowering() {
     let arm64_bits = join_lines([
-        "#include \"textflag.h\"",
-        "TEXT ·ReverseBytes64(SB),NOSPLIT,$0-16",
-        "    MOVD x+0(FP), R0",
-        "    REV R0, R0",
-        "    MOVD R0, ret+8(FP)",
-        "    RET",
-        "TEXT ·LeadingZeros64(SB),NOSPLIT,$0-16",
-        "    MOVD x+0(FP), R0",
-        "    CLZ R0, R0",
-        "    MOVD R0, ret+8(FP)",
-        "    RET",
-        "TEXT ·TrailingZeros64(SB),NOSPLIT,$0-16",
-        "    MOVD x+0(FP), R0",
-        "    RBIT R0, R0",
-        "    CLZ R0, R0",
-        "    MOVD R0, ret+8(FP)",
-        "    RET",
-        "TEXT ·RotateRight64(SB),NOSPLIT,$0-24",
-        "    MOVD x+0(FP), R0",
-        "    MOVD k+8(FP), R1",
-        "    ROR R1, R0, R0",
-        "    MOVD R0, ret+16(FP)",
-        "    RET",
-        "TEXT ·MulHi64(SB),NOSPLIT,$0-24",
-        "    MOVD a+0(FP), R0",
-        "    MOVD b+8(FP), R1",
-        "    UMULH R1, R0, R0",
-        "    MOVD R0, ret+16(FP)",
-        "    RET",
+            "#include \"textflag.h\"",
+            "TEXT ·ReverseBytes64(SB),NOSPLIT,$0-16",
+            "    MOVD x+0(FP), R0",
+            "    REV R0, R0",
+            "    MOVD R0, ret+8(FP)",
+            "    RET",
+            "TEXT ·LeadingZeros64(SB),NOSPLIT,$0-16",
+            "    MOVD x+0(FP), R0",
+            "    CLZ R0, R0",
+            "    MOVD R0, ret+8(FP)",
+            "    RET",
+            "TEXT ·TrailingZeros64(SB),NOSPLIT,$0-16",
+            "    MOVD x+0(FP), R0",
+            "    RBIT R0, R0",
+            "    CLZ R0, R0",
+            "    MOVD R0, ret+8(FP)",
+            "    RET",
+            "TEXT ·RotateRight64(SB),NOSPLIT,$0-24",
+            "    MOVD x+0(FP), R0",
+            "    MOVD k+8(FP), R1",
+            "    ROR R1, R0, R0",
+            "    MOVD R0, ret+16(FP)",
+            "    RET",
+            "TEXT ·MulHi64(SB),NOSPLIT,$0-24",
+            "    MOVD a+0(FP), R0",
+            "    MOVD b+8(FP), R1",
+            "    UMULH R1, R0, R0",
+            "    MOVD R0, ret+16(FP)",
+            "    RET",
     ])
 
     match translate_arm64("bits_arm64", arm64_bits) {
@@ -267,35 +287,35 @@ fn test_arm64_and_amd64_bits_and_atomics_lowering() {
     }
 
     let amd64_s = join_lines([
-        "#include \"textflag.h\"",
-        "TEXT ·Cas64(SB),NOSPLIT,$0-25",
-        "    MOVQ ptr+0(FP), BX",
-        "    MOVQ old+8(FP), AX",
-        "    MOVQ new+16(FP), CX",
-        "    LOCK",
-        "    CMPXCHGQ CX, 0(BX)",
-        "    SETEQ ret+24(FP)",
-        "    RET",
-        "TEXT ·Xadd64(SB),NOSPLIT,$0-24",
-        "    MOVQ ptr+0(FP), BX",
-        "    MOVQ delta+8(FP), AX",
-        "    MOVQ AX, CX",
-        "    LOCK",
-        "    XADDQ AX, 0(BX)",
-        "    ADDQ CX, AX",
-        "    MOVQ AX, ret+16(FP)",
-        "    RET",
-        "TEXT ·OnesCount64(SB),NOSPLIT,$0-16",
-        "    MOVQ x+0(FP), AX",
-        "    POPCNTQ AX, AX",
-        "    MOVQ AX, ret+8(FP)",
-        "    RET",
-        "TEXT ·RotateLeft64(SB),NOSPLIT,$0-24",
-        "    MOVQ x+0(FP), AX",
-        "    MOVQ k+8(FP), CX",
-        "    ROLQ CX, AX",
-        "    MOVQ AX, ret+16(FP)",
-        "    RET",
+            "#include \"textflag.h\"",
+            "TEXT ·Cas64(SB),NOSPLIT,$0-25",
+            "    MOVQ ptr+0(FP), BX",
+            "    MOVQ old+8(FP), AX",
+            "    MOVQ new+16(FP), CX",
+            "    LOCK",
+            "    CMPXCHGQ CX, 0(BX)",
+            "    SETEQ ret+24(FP)",
+            "    RET",
+            "TEXT ·Xadd64(SB),NOSPLIT,$0-24",
+            "    MOVQ ptr+0(FP), BX",
+            "    MOVQ delta+8(FP), AX",
+            "    MOVQ AX, CX",
+            "    LOCK",
+            "    XADDQ AX, 0(BX)",
+            "    ADDQ CX, AX",
+            "    MOVQ AX, ret+16(FP)",
+            "    RET",
+            "TEXT ·OnesCount64(SB),NOSPLIT,$0-16",
+            "    MOVQ x+0(FP), AX",
+            "    POPCNTQ AX, AX",
+            "    MOVQ AX, ret+8(FP)",
+            "    RET",
+            "TEXT ·RotateLeft64(SB),NOSPLIT,$0-24",
+            "    MOVQ x+0(FP), AX",
+            "    MOVQ k+8(FP), CX",
+            "    ROLQ CX, AX",
+            "    MOVQ AX, ret+16(FP)",
+            "    RET",
     ])
 
     match translate_amd64("amd64_ops", amd64_s) {
@@ -313,16 +333,16 @@ fn test_arm64_and_amd64_bits_and_atomics_lowering() {
 @test
 fn test_arm64_and_amd64_fp_and_data_table_lowering() {
     let fp_s = join_lines([
-        "#include \"textflag.h\"",
-        "DATA ·scale<>+0(SB)/8, $4611686018427387904",
-        "GLOBL ·scale<>(SB), RODATA|NOPTR, $8",
-        "TEXT ·SqrtAdd(SB),NOSPLIT,$0-24",
-        "    FMOVD x+0(FP), F0",
-        "    FMOVD y+8(FP), F1",
-        "    FSQRTD F0, F0",
-        "    FADDD F1, F0, F0",
-        "    FMOVD F0, ret+16(FP)",
-        "    RET",
+            "#include \"textflag.h\"",
+            "DATA ·scale<>+0(SB)/8, $4611686018427387904",
+            "GLOBL ·scale<>(SB), RODATA|NOPTR, $8",
+            "TEXT ·SqrtAdd(SB),NOSPLIT,$0-24",
+            "    FMOVD x+0(FP), F0",
+            "    FMOVD y+8(FP), F1",
+            "    FSQRTD F0, F0",
+            "    FADDD F1, F0, F0",
+            "    FMOVD F0, ret+16(FP)",
+            "    RET",
     ])
 
     match translate_arm64("fp_test", fp_s) {
@@ -339,10 +359,10 @@ fn test_arm64_and_amd64_fp_and_data_table_lowering() {
 @test
 fn test_fail_closed_unsupported_op_for_crypto_and_avx() {
     let sha_s = join_lines([
-        "#include \"textflag.h\"",
-        "TEXT ·blockSHA2(SB),NOSPLIT,$0",
-        "    SHA256H V9.S4, V3, V2",
-        "    RET",
+            "#include \"textflag.h\"",
+            "TEXT ·blockSHA2(SB),NOSPLIT,$0",
+            "    SHA256H V9.S4, V3, V2",
+            "    RET",
     ])
 
     match translate_arm64("sha256", sha_s) {
@@ -356,10 +376,10 @@ fn test_fail_closed_unsupported_op_for_crypto_and_avx() {
     }
 
     let avx_s = join_lines([
-        "#include \"textflag.h\"",
-        "TEXT ·avxKernel(SB),NOSPLIT,$0",
-        "    VPBROADCASTB X0, Y1",
-        "    RET",
+            "#include \"textflag.h\"",
+            "TEXT ·avxKernel(SB),NOSPLIT,$0",
+            "    VPBROADCASTB X0, Y1",
+            "    RET",
     ])
 
     match translate_amd64("avx", avx_s) {
@@ -369,5 +389,237 @@ fn test_fail_closed_unsupported_op_for_crypto_and_avx() {
             assert e.mnemonic == "VPBROADCASTB"
             assert e.line == 3
         }
+    }
+}
+
+@test
+fn test_opspec_single_source_5arch() {
+    let sp_a64 = lookup_op_spec(Arch.Arm64, "ADDS")
+    assert sp_a64.supported && sp_a64.family == OpFamily.Alu && sp_a64.flags_written == FL_ALL
+    let sp_sha = lookup_op_spec(Arch.Arm64, "SHA256H")
+    assert !sp_sha.supported && sp_sha.family == OpFamily.Crypto && sp_sha.feature == FEAT_CRYPTO
+
+    let sp_rv = lookup_op_spec(Arch.Riscv64, "VSETVLI")
+    assert sp_rv.supported && sp_rv.feature == FEAT_RVV
+    let sp_rv_br = lookup_op_spec(Arch.Riscv64, "BLT")
+    assert sp_rv_br.supported && sp_rv_br.is_terminator
+
+    let sp_arm = lookup_op_spec(Arch.Arm32, "MOVW.EQ.P")
+    assert sp_arm.supported && sp_arm.family == OpFamily.Move && sp_arm.flags_read == FL_ALL
+
+    let sp_wasm = lookup_op_spec(Arch.Wasm, "I8x16Bitmask")
+    assert sp_wasm.supported && sp_wasm.feature == FEAT_SIMD128
+
+    let packed = pack_op_spec_bits(3, 8, 4, 15, 0, 1)
+    assert ((packed as Int) & 31) == 3
+    assert (((packed as Int) >> 5) & 31) == 8
+    assert (((packed as Int) >> 10) & 15) == 4
+    assert (((packed as Int) >> 14) & 15) == 15
+    assert (((packed as Int) >> 19) & 1) == 1
+}
+
+@test
+fn test_riscv64_alu_atomics_fp_and_rvv_lowering() {
+    let rv_s = join_lines([
+            "#include \"textflag.h\"",
+            "#include \"asm_riscv64.h\"",
+            "TEXT ·RvOps(SB),NOSPLIT,$0-24",
+            "    MOV a+0(FP), X10",
+            "    MOV b+8(FP), X11",
+            "    SUB X11, X10, X12",
+            "    SLTU X11, X10, X13",
+            "    ADD X13, X12, X10",
+            "    CLZ X10, X10",
+            "    REV8 X10, X10",
+            "    MOV X10, ret+16(FP)",
+            "    RET",
+            "TEXT ·RvCas64(SB),NOSPLIT,$0-25",
+            "    MOV ptr+0(FP), X5",
+            "    MOV old+8(FP), X6",
+            "    MOV new+16(FP), X7",
+            "again:",
+            "    LRD (X5), X8",
+            "    BNE X8, X6, fail",
+            "    SCD X7, (X5), X9",
+            "    BNEZ X9, again",
+            "    MOV $1, X10",
+            "    MOVB X10, ret+24(FP)",
+            "    RET",
+            "fail:",
+            "    MOVB ZERO, ret+24(FP)",
+            "    RET",
+            "TEXT ·RvRvvFind(SB),NOSPLIT,$0-24",
+            "    MOV ptr+0(FP), X10",
+            "    MOV len+8(FP), X11",
+            "    VSETVLI X11, E8, M1, TA, MA, X5",
+            "    VLE8V (X10), V8",
+            "    VMSEQVX X11, V8, V0",
+            "    VFIRSTM V0, X6",
+            "    MOV X6, ret+16(FP)",
+            "    RET",
+    ])
+    match translate_riscv64("rv_test", rv_s) {
+        Ok(res) => {
+            assert len(res.funcs) == 3
+            assert res.kir.contains("intrin.clz.i64")
+            assert res.kir.contains("intrin.bswap.i64")
+            assert res.kir.contains("atomic_load.acquire.i64")
+            assert res.kir.contains("atomic_cas.acq_rel.i64")
+            assert res.kir.contains("intrin.ctz.i64")
+        }
+        Err(_) => { assert false }
+    }
+}
+
+@test
+fn test_arm32_conditional_suffixes_llsc_and_vfp_lowering() {
+    let arm_s = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·Arm32CmpAndAtomic(SB),NOSPLIT,$0-16",
+            "    MOVW a+0(FP), R0",
+            "    MOVW b+4(FP), R1",
+            "    CMP R1, R0",
+            "    MOVW.EQ $0, R2",
+            "    MOVW.LT $-1, R2",
+            "    MOVW.GT $1, R2",
+            "    ADD.S R0, R1, R3",
+            "    RSB $0, R3, R3",
+            "    MULLU R0, R1, (R5, R4)",
+            "    MOVW R2, ret+8(FP)",
+            "    RET",
+            "TEXT ·Arm32Cas64(SB),NOSPLIT,$0-24",
+            "    MOVW ptr+0(FP), R1",
+            "    MOVW old_lo+4(FP), R2",
+            "    MOVW old_hi+8(FP), R3",
+            "    MOVW new_lo+12(FP), R4",
+            "    MOVW new_hi+16(FP), R5",
+            "    DMB",
+            "loop:",
+            "    LDREXD (R1), R6",
+            "    CMP R2, R6",
+            "    B.NE fail",
+            "    CMP R3, R7",
+            "    B.NE fail",
+            "    STREXD R4, (R1), R0",
+            "    CMP $0, R0",
+            "    B.NE loop",
+            "    DMB",
+            "    MOVW $1, R0",
+            "    MOVW R0, ret+20(FP)",
+            "    RET",
+            "fail:",
+            "    MOVW $0, R0",
+            "    MOVW R0, ret+20(FP)",
+            "    RET",
+    ])
+    match translate_arm32("arm32_test", arm_s) {
+        Ok(res) => {
+            assert len(res.funcs) == 2
+            assert res.kir.contains("intrin.asm_barrier")
+            assert res.kir.contains("atomic_load.acquire.i64")
+            assert res.kir.contains("atomic_cas.acq_rel.i64")
+        }
+        Err(_) => { assert false }
+    }
+}
+
+@test
+fn test_x86_32_and_linux_syscall_tls_lowering() {
+    let i386_s = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·Add386(SB),NOSPLIT,$0-12",
+            "    MOVL a+0(FP), AX",
+            "    MOVL b+4(FP), CX",
+            "    PUSHL CX",
+            "    POPL DX",
+            "    ADDL DX, AX",
+            "    MOVL AX, ret+8(FP)",
+            "    RET",
+    ])
+    match translate_386("i386_test", i386_s) {
+        Ok(res) => {
+            assert len(res.funcs) == 1
+            assert res.kir.contains("add.wrap.i64")
+        }
+        Err(_) => { assert false }
+    }
+
+    let linux_s = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·LinuxWrite(SB),NOSPLIT,$0-32",
+            "    MOVQ 0(TLS), R14",
+            "    MOVQ $1, AX",
+            "    MOVQ fd+0(FP), DI",
+            "    MOVQ buf+8(FP), SI",
+            "    MOVQ n+16(FP), DX",
+            "    SYSCALL",
+            "    MOVQ AX, ret+24(FP)",
+            "    RET",
+    ])
+    match translate_amd64("linux_sys", linux_s) {
+        Ok(res) => {
+            assert len(res.funcs) == 1
+            assert res.kir.contains("extern fn @p9_syscall6(")
+            assert res.kir.contains("call.i64 @p9_syscall6(")
+        }
+        Err(_) => { assert false }
+    }
+}
+
+@test
+fn test_wasm_stack_control_flow_and_simd128_lowering() {
+    let wasm_s = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·WasmFloor(SB),NOSPLIT,$0-16",
+            "    Get SP",
+            "    F64Load x+0(FP)",
+            "    F64Floor",
+            "    F64Store ret+8(FP)",
+            "    RET",
+            "TEXT ·WasmSimdMask(SB),NOSPLIT,$0-24",
+            "    Get SP",
+            "    I64Load ptr+0(FP)",
+            "    V128Load $0",
+            "    I32Load8U c+8(FP)",
+            "    I8x16Splat",
+            "    I8x16Eq",
+            "    I8x16Bitmask",
+            "    I64ExtendI32U",
+            "    I64Store ret+16(FP)",
+            "    RET",
+            "TEXT ·WasmLoopSum(SB),NOSPLIT,$0-16",
+            "    I64Load n+0(FP)",
+            "    Set R0",
+            "    I64Const $0",
+            "    Set R1",
+            "loop:",
+            "    Loop",
+            "        Get R0",
+            "        I64Eqz",
+            "        If",
+            "            Get SP",
+            "            Get R1",
+            "            I64Store ret+8(FP)",
+            "            RET",
+            "        End",
+            "        Get R1",
+            "        Get R0",
+            "        I64Add",
+            "        Set R1",
+            "        Get R0",
+            "        I64Const $1",
+            "        I64Sub",
+            "        Set R0",
+            "        Br loop",
+            "    End",
+            "    RET",
+    ])
+    match translate_wasm("wasm_test", wasm_s) {
+        Ok(res) => {
+            assert len(res.funcs) == 3
+            assert res.kir.contains("intrin.ffloor.f64")
+            assert res.kir.contains("add.wrap.i64")
+        }
+        Err(_) => { assert false }
     }
 }

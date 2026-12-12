@@ -1,21 +1,29 @@
-// driver.taut — Public High-Level API for `p9ir` (Plan 9 `.s` -> Kova KIR v0.1 Translator)
+// driver.taut — Public High-Level Façade for `p9ir` (5-Architecture Plan 9 `.s` -> Kova KIR v0.1)
 //
-// Coordinates: Preprocess -> Lex -> Parse -> ABI/DATA Analysis -> Darwin `libc_*` Trampolines
-// -> ARM64 / AMD64 Direct SSA KIR Lowering (fail-closed `Err(UnsupportedOp)` for fallback).
+// Coordinates:
+//   Preprocess -> Lex -> Parse -> ABI/DATA Analysis -> Darwin `libc_*` Trampolines
+//   -> Per-Arch Direct SSA KIR Lowering (`arm64`, `amd64`, `386`, `riscv64`, `arm`, `wasm`)
+//   -> Single-Source `OpSpec` Coverage Scanner (`scan_asm_source`)
 
 import std.collections
 import std.text
+import core.*
+import arch.arm64
+import arch.amd64
+import arch.riscv64
+import arch.arm
+import arch.wasm
 
-pub const P9IR_VERSION Text = "0.1.0"
+pub const P9IR_VERSION Text = "0.2.0"
 
 pub record TranslateConfig {
-    arch           Arch
-    module_name    Text
-    pkg_prefix     Text
-    preproc        PreprocConfig
-    sigs           collections.Map[Text, FuncSig]
-    expand_non_tv  Bool // true => expand CLZ/CTZ/POPCNT/BITREV/UMULH to pure BV for `kova verify-equiv`
-    darwin_libc    Bool // true => lower `JMP/BL libc_*` directly to Kova `tailcall`/`call` against libSystem
+    arch          Arch
+    module_name   Text
+    pkg_prefix    Text
+    preproc       PreprocConfig
+    sigs          collections.Map[Text, FuncSig]
+    expand_non_tv Bool // true => expand CLZ/CTZ/POPCNT/BITREV/UMULH to pure BV for `kova verify-equiv`
+    darwin_libc   Bool // true => lower `JMP/BL libc_*` directly to Kova `tailcall`/`call` against libSystem
 }
 
 pub record TranslateResult {
@@ -27,6 +35,19 @@ pub record TranslateResult {
     darwin_trampolines Int
     build_exprs        List[Text]
     build_match        Bool
+}
+
+pub record ScanFileReport {
+    file_name        Text
+    arch             Arch
+    parsed           Bool
+    translated       Bool
+    text_count       Int
+    total_insts      Int
+    supported_insts  Int
+    unique_mnemonics List[Text]
+    unsupported_mns  List[Text]
+    error_msg        Text
 }
 
 impl TranslateConfig {
@@ -54,11 +75,62 @@ impl TranslateConfig {
         }
     }
 
+    pub pure fn x86_32(module_name Text) TranslateConfig {
+        TranslateConfig {
+            arch = Arch.X86_32,
+            module_name,
+            pkg_prefix = "",
+            preproc = PreprocConfig.for_target("linux", "386"),
+            sigs = collections.Map[Text, FuncSig].new(),
+            expand_non_tv = false,
+            darwin_libc = false,
+        }
+    }
+
+    pub pure fn riscv64(module_name Text) TranslateConfig {
+        TranslateConfig {
+            arch = Arch.Riscv64,
+            module_name,
+            pkg_prefix = "",
+            preproc = PreprocConfig.for_target("linux", "riscv64"),
+            sigs = collections.Map[Text, FuncSig].new(),
+            expand_non_tv = false,
+            darwin_libc = false,
+        }
+    }
+
+    pub pure fn arm32(module_name Text) TranslateConfig {
+        TranslateConfig {
+            arch = Arch.Arm32,
+            module_name,
+            pkg_prefix = "",
+            preproc = PreprocConfig.for_target("linux", "arm"),
+            sigs = collections.Map[Text, FuncSig].new(),
+            expand_non_tv = false,
+            darwin_libc = false,
+        }
+    }
+
+    pub pure fn wasm(module_name Text) TranslateConfig {
+        TranslateConfig {
+            arch = Arch.Wasm,
+            module_name,
+            pkg_prefix = "",
+            preproc = PreprocConfig.for_target("js", "wasm"),
+            sigs = collections.Map[Text, FuncSig].new(),
+            expand_non_tv = false,
+            darwin_libc = false,
+        }
+    }
+
     pub pure fn for_arch(arch Arch, module_name Text) TranslateConfig {
-        if arch == Arch.Arm64 {
-            TranslateConfig.arm64(module_name)
-        } else {
-            TranslateConfig.amd64(module_name)
+        match arch {
+            Arch.Arm64 => TranslateConfig.arm64(module_name)
+            Arch.Amd64 => TranslateConfig.amd64(module_name)
+            Arch.X86_32 => TranslateConfig.x86_32(module_name)
+            Arch.Riscv64 => TranslateConfig.riscv64(module_name)
+            Arch.Arm32 => TranslateConfig.arm32(module_name)
+            Arch.Wasm => TranslateConfig.wasm(module_name)
         }
     }
 
@@ -95,14 +167,14 @@ impl Translator {
         asm.build_tags = pp.build_exprs
         let res = self.translate_ast(asm)?
         Ok(TranslateResult {
-            kir = res.kir,
-            funcs = res.funcs,
-            data_blobs = res.data_blobs,
-            externs = res.externs,
-            inst_count = res.inst_count,
-            darwin_trampolines = res.darwin_trampolines,
-            build_exprs = pp.build_exprs,
-            build_match = pp.build_match,
+                kir = res.kir,
+                funcs = res.funcs,
+                data_blobs = res.data_blobs,
+                externs = res.externs,
+                inst_count = res.inst_count,
+                darwin_trampolines = res.darwin_trampolines,
+                build_exprs = pp.build_exprs,
+                build_match = pp.build_match,
         })
     }
 
@@ -141,7 +213,6 @@ impl Translator {
             let sig = match known_sigs.get(sname) {
                 Some(explicit_sig) => explicit_sig
                 None => {
-                    // Also check unsanitized/stripped bare name in `cfg.sigs`
                     let bare = sanitize_kir_sym(td.raw_sym, false, "")
                     match known_sigs.get(bare) {
                         Some(bare_sig) => FuncSig {
@@ -161,7 +232,6 @@ impl Translator {
         }
 
         // 2b. Propagate signatures for pure tail-jump alias wrappers (`TEXT ·Alias(SB); B ·Target(SB)`)
-        //     such as `runtime·cmpstring -> cmpbody<>` and `Casint64 -> Cas64` when no explicit sig was set!
         ti = 0
         while ti < len(asm.texts) {
             let td = asm.texts[ti]
@@ -199,13 +269,12 @@ impl Translator {
             known_sigs,
         }
 
-        // 3. Lower every `TEXT` declaration
+        // 3. Lower every `TEXT` declaration through its dedicated architecture backend
         ti = 0
         while ti < len(asm.texts) {
             let td = asm.texts[ti]
             let sig = resolved_sigs[ti]
 
-            // Fast-path Darwin `JMP libc_<sym>(SB)` direct tailcall trampoline!
             if self.cfg.darwin_libc {
                 match detect_darwin_tailcall_trampoline(td) {
                     Some(dsig) => {
@@ -217,10 +286,13 @@ impl Translator {
                 }
             }
 
-            if self.cfg.arch == Arch.Arm64 {
-                discard lower_arm64_func(lctx, td, sig, mb)?
-            } else {
-                discard lower_amd64_func(lctx, td, sig, mb)?
+            match self.cfg.arch {
+                Arch.Arm64 => { discard arm64.lower_arm64_func(lctx, td, sig, mb)? }
+                Arch.Amd64 => { discard amd64.lower_amd64_func(lctx, td, sig, mb)? }
+                Arch.X86_32 => { discard amd64.lower_386_func(lctx, td, sig, mb)? }
+                Arch.Riscv64 => { discard riscv64.lower_riscv64_func(lctx, td, sig, mb)? }
+                Arch.Arm32 => { discard arm.lower_arm32_func(lctx, td, sig, mb)? }
+                Arch.Wasm => { discard wasm.lower_wasm_func(lctx, td, sig, mb)? }
             }
             ti += 1
         }
@@ -235,15 +307,109 @@ impl Translator {
         }
 
         Ok(TranslateResult {
-            kir = mb.finish(),
-            funcs = mb.func_names,
-            data_blobs = blob_names,
-            externs = ext_names,
-            inst_count = mb.total_insts,
-            darwin_trampolines = mb.trampolines,
-            build_exprs = asm.build_tags,
-            build_match = true,
+                kir = mb.finish(),
+                funcs = mb.func_names,
+                data_blobs = blob_names,
+                externs = ext_names,
+                inst_count = mb.total_insts,
+                darwin_trampolines = mb.trampolines,
+                build_exprs = asm.build_tags,
+                build_match = true,
         })
+    }
+}
+
+/// Audit a single `.s` source file for parse, `OpSpec` mnemonic coverage, and full KIR lowering.
+pub fn scan_asm_source(arch Arch, file_name Text, src Text) ScanFileReport {
+    let cfg = TranslateConfig.for_arch(arch, file_name)
+    let pp = match preprocess(file_name, src, cfg.preproc) {
+        Ok(v) => v
+        Err(e) => {
+            return ScanFileReport {
+                file_name,
+                arch,
+                parsed = false,
+                translated = false,
+                text_count = 0,
+                total_insts = 0,
+                supported_insts = 0,
+                unique_mnemonics = [],
+                unsupported_mns = [],
+                error_msg = e.format(),
+            }
+        }
+    }
+    let asm = match parse_plan9(file_name, pp.source) {
+        Ok(v) => v
+        Err(e) => {
+            return ScanFileReport {
+                file_name,
+                arch,
+                parsed = false,
+                translated = false,
+                text_count = 0,
+                total_insts = 0,
+                supported_insts = 0,
+                unique_mnemonics = [],
+                unsupported_mns = [],
+                error_msg = e.format(),
+            }
+        }
+    }
+
+    var seen_mn = collections.Set[Text].new()
+    var unsup_seen = collections.Set[Text].new()
+    var unique_mns List[Text] = []
+    var unsup_mns List[Text] = []
+    var total_insts = 0
+    var supported_insts = 0
+
+    var ti = 0
+    while ti < len(asm.texts) {
+        let items = asm.texts[ti].items
+        var ii = 0
+        while ii < len(items) {
+            let it = items[ii]
+            if it.kind == AsmItemKind.Inst {
+                let mn = it.inst.mnemonic
+                let base_mn = strip_mnemonic_suffixes(mn)
+                total_insts += 1
+                let spec = lookup_op_spec(arch, mn)
+                if !seen_mn.contains(base_mn) {
+                    seen_mn.insert(base_mn)
+                    unique_mns.push(base_mn)
+                }
+                if spec.supported {
+                    supported_insts += 1
+                } else {
+                    if !unsup_seen.contains(base_mn) {
+                        unsup_seen.insert(base_mn)
+                        unsup_mns.push(base_mn)
+                    }
+                }
+            }
+            ii += 1
+        }
+        ti += 1
+    }
+
+    let tr = Translator.new(cfg)
+    let (translated, err_msg) = match tr.translate_ast(asm) {
+        Ok(_) => (true, "")
+        Err(e) => (false, e.format())
+    }
+
+    ScanFileReport {
+        file_name,
+        arch,
+        parsed = true,
+        translated,
+        text_count = len(asm.texts),
+        total_insts,
+        supported_insts,
+        unique_mnemonics = unique_mns,
+        unsupported_mns = unsup_mns,
+        error_msg = err_msg,
     }
 }
 
@@ -279,14 +445,27 @@ pure fn single_tailjump_target(td TextDecl) Option[(Text, Bool)] {
     if count == 1 && sym.len() > 0 { Some((sym, is_loc)) } else { None }
 }
 
-/// Convenience helper: translate an ARM64 Plan 9 `.s` snippet directly to Kova KIR.
+/// Convenience helpers for all 6 supported Go Plan 9 targets.
 pub fn translate_arm64(name Text, src Text) Result[TranslateResult, P9Error] {
-    let tr = Translator.new(TranslateConfig.arm64(name))
-    tr.translate_source(f"{name}.s", src)
+    Translator.new(TranslateConfig.arm64(name)).translate_source(f"{name}.s", src)
 }
 
-/// Convenience helper: translate an AMD64 Plan 9 `.s` snippet directly to Kova KIR.
 pub fn translate_amd64(name Text, src Text) Result[TranslateResult, P9Error] {
-    let tr = Translator.new(TranslateConfig.amd64(name))
-    tr.translate_source(f"{name}.s", src)
+    Translator.new(TranslateConfig.amd64(name)).translate_source(f"{name}.s", src)
+}
+
+pub fn translate_386(name Text, src Text) Result[TranslateResult, P9Error] {
+    Translator.new(TranslateConfig.x86_32(name)).translate_source(f"{name}.s", src)
+}
+
+pub fn translate_riscv64(name Text, src Text) Result[TranslateResult, P9Error] {
+    Translator.new(TranslateConfig.riscv64(name)).translate_source(f"{name}.s", src)
+}
+
+pub fn translate_arm32(name Text, src Text) Result[TranslateResult, P9Error] {
+    Translator.new(TranslateConfig.arm32(name)).translate_source(f"{name}.s", src)
+}
+
+pub fn translate_wasm(name Text, src Text) Result[TranslateResult, P9Error] {
+    Translator.new(TranslateConfig.wasm(name)).translate_source(f"{name}.s", src)
 }
