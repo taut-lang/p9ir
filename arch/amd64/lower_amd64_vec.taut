@@ -6,6 +6,8 @@ import std.collections
 import std.text
 import core.*
 
+const SYSV_ARG_REGS [Int; 6] = [7, 6, 2, 1, 8, 9]
+
 impl Amd64Lower {
     // SSE2 16-byte compare equal helper (returns 0xFF per matching byte lane)
     fn sse_cmpeq_bytes64(inout self, a Int, b Int) Int {
@@ -303,11 +305,10 @@ impl Amd64Lower {
                             cc = "c",
                             is_variadic = dsig.is_variadic,
                     })
-                    let sysv_regs = [7, 6, 2, 1, 8, 9]
                     var cargs List[Int] = []
                     var ai = 0
-                    while ai < len(dsig.param_tys) && ai < len(sysv_regs) {
-                        let raw = self.fb.load_slot_i64(self.gpr_slots[sysv_regs[ai]])
+                    while ai < len(dsig.param_tys) && ai < len(SYSV_ARG_REGS) {
+                        let raw = self.fb.load_slot_i64(self.gpr_slots[SYSV_ARG_REGS[ai]])
                         cargs.push(self.fb.coerce_i64_to_ty(raw, dsig.param_tys[ai]))
                         ai += 1
                     }
@@ -436,11 +437,10 @@ impl Amd64Lower {
                             cc = "c",
                             is_variadic = dsig.is_variadic,
                     })
-                    let sysv_regs = [7, 6, 2, 1, 8, 9]
                     var cargs List[Int] = []
                     var ai = 0
-                    while ai < len(dsig.param_tys) && ai < len(sysv_regs) {
-                        let raw = self.fb.load_slot_i64(self.gpr_slots[sysv_regs[ai]])
+                    while ai < len(dsig.param_tys) && ai < len(SYSV_ARG_REGS) {
+                        let raw = self.fb.load_slot_i64(self.gpr_slots[SYSV_ARG_REGS[ai]])
                         cargs.push(self.fb.coerce_i64_to_ty(raw, dsig.param_tys[ai]))
                         ai += 1
                     }
