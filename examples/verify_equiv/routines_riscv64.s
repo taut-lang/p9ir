@@ -171,3 +171,19 @@ TEXT ·RvVmv4rEqualBytes(SB),NOSPLIT,$0-24
 	VCPOPM	V12, A0
 	MOV	A0, ret+16(FP)
 	RET
+
+// RISC-V64 `DIV A1, A0, A0` trap-free (b == 0 => -1, INT64_MIN/-1 => INT64_MIN)
+TEXT ·RvDivSafe(SB),NOSPLIT,$0-24
+	MOV	a+0(FP), A0
+	MOV	b+8(FP), A1
+	DIV	A1, A0, A0
+	MOV	A0, ret+16(FP)
+	RET
+
+// RISC-V64 `REM A1, A0, A0` trap-free (b == 0 => a, INT64_MIN/-1 => 0)
+TEXT ·RvRemSafe(SB),NOSPLIT,$0-24
+	MOV	a+0(FP), A0
+	MOV	b+8(FP), A1
+	REM	A1, A0, A0
+	MOV	A0, ret+16(FP)
+	RET

@@ -8,7 +8,7 @@ on:
 
 jobs:
   verify-and-test:
-    name: Taut Verify + AOT/Kova/JIT Tests + 185 Alive2 Z3 Proofs (${{ matrix.os }})
+    name: Taut Verify + AOT/Kova/JIT Tests + 200 Alive2 Z3 Proofs (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     strategy:
@@ -45,7 +45,7 @@ jobs:
           taut test . --backend kova
           taut test . --backend jit
 
-      - name: Build CLI & Run 185 Kova Alive2 64-bit Z3 Equivalence Proofs (5 Arches)
+      - name: Build CLI & Run 200 Kova Alive2 64-bit Z3 Equivalence Proofs + FP Oracle (5 Arches)
         run: |
           set -euo pipefail
           mkdir -p build/tv
@@ -80,24 +80,24 @@ jobs:
             PROOFS=$((PROOFS + 1))
           }
 
-          # 1. ARM64 & AMD64 == Go Reference + ARM64 == AMD64 (102 proofs: SVE, Raw WORD/BYTE, BMI1/2, AVX-512, NEON, RCL, PSHUFHW!)
+          # 1. ARM64 & AMD64 == Go Reference + ARM64 == AMD64 (108 proofs: SVE, Raw WORD/BYTE, BMI1/2, AVX-512, NEON, RCL, PSHUFHW, safe UDIV/SDIV, PSRLL!)
           for fn in ReverseBytes64 RotateLeft64 RotateRight64 Add64Carry Sub64Borrow Min64 Abs64 AtomicXchg64 AtomicXadd64 AtomicCas64 Equal8 Compare8 Xor3_64 Bcax64 Andn64 RawWordRev64 RawWordXor3_64; do
             verify_eq arm64_ref examples/verify_equiv/go_reference.kir build/tv/arm64_tv.kir "$fn"
             verify_eq amd64_ref examples/verify_equiv/go_reference.kir build/tv/amd64_tv.kir "$fn"
             verify_eq arm64_amd64 build/tv/arm64_tv.kir build/tv/amd64_tv.kir "$fn"
           done
-          for fn in AtomicLoad64 Rax1_64 Xar13_64 Extr17_64 Movk64 LdpwSum64 RawWordAdd64 SveRdvlAddvl SvePredAddD SveWhileloSel SveDupLsr SveCntpAll Arm64Bfi Arm64Bfxil Arm64Sbfiz Arm64Ubfxw Arm64CinvEq Arm64MaddOrder Arm64CcmpOrder NeonVaddB16 NeonVrev64H8 NeonVzip1B16; do
+          for fn in AtomicLoad64 Rax1_64 Xar13_64 Extr17_64 Movk64 LdpwSum64 RawWordAdd64 SveRdvlAddvl SvePredAddD SveWhileloSel SveDupLsr SveCntpAll Arm64Bfi Arm64Bfxil Arm64Sbfiz Arm64Ubfxw Arm64CinvEq Arm64MaddOrder Arm64CcmpOrder NeonVaddB16 NeonVrev64H8 NeonVzip1B16 Arm64UdivSafe Arm64SdivSafe Arm64UdivwSafe Arm64SdivwSafe; do
             verify_eq arm64_ref examples/verify_equiv/go_reference.kir build/tv/arm64_tv.kir "$fn"
           done
-          for fn in TernlogMaj64 TernlogCh64 Rorx19_64 BitTest64 BitSet64 BitReset64 Imul3Const64 Paddd2_64 VpcmpuqEq RawByteAndn64 RawByteRorx19 BmiBlsi64 BmiBlsr64 BmiBlsmsk64 BmiBzhi64 BmiBextr64 BitComp64 ShllPair32 Avx512Kandnot Avx512Vprolq PsllqSat65 PsralSat65 RclqCount3 PshufhwB1 Avx512Knotw; do
+          for fn in TernlogMaj64 TernlogCh64 Rorx19_64 BitTest64 BitSet64 BitReset64 Imul3Const64 Paddd2_64 VpcmpuqEq RawByteAndn64 RawByteRorx19 BmiBlsi64 BmiBlsr64 BmiBlsmsk64 BmiBzhi64 BmiBextr64 BitComp64 ShllPair32 Avx512Kandnot Avx512Vprolq PsllqSat65 PsralSat65 RclqCount3 PshufhwB1 Avx512Knotw PsrllRight5 VpsrlqRight7; do
             verify_eq amd64_ref examples/verify_equiv/go_reference.kir build/tv/amd64_tv.kir "$fn"
           done
           for fn in LeadingZeros64 TrailingZeros64 MulHi64 RawWordClz64; do
             verify_eq arm64_amd64 build/tv/arm64_tv.kir build/tv/amd64_tv.kir "$fn"
           done
 
-          # 2. RISC-V64 == Go Reference (15) + RISC-V64 == ARM64/AMD64 (18) = 33 proofs (RV64GC + Zbb + RVV 1.0)
-          for fn in ReverseBytes64 RotateLeft64 RotateRight64 Add64Carry Sub64Borrow Min64 Abs64 AtomicXchg64 AtomicXadd64 Equal8 Compare8 Andn64 Rorx19_64 RvVidFirstNonZero RvVmv4rEqualBytes; do
+          # 2. RISC-V64 == Go Reference (17) + RISC-V64 == ARM64/AMD64 (18) = 35 proofs (RV64GC + Zbb + RVV 1.0 + safe DIV/REM)
+          for fn in ReverseBytes64 RotateLeft64 RotateRight64 Add64Carry Sub64Borrow Min64 Abs64 AtomicXchg64 AtomicXadd64 Equal8 Compare8 Andn64 Rorx19_64 RvVidFirstNonZero RvVmv4rEqualBytes RvDivSafe RvRemSafe; do
             verify_eq riscv64_ref examples/verify_equiv/go_reference.kir build/tv/riscv64_tv.kir "$fn"
           done
           for fn in ReverseBytes64 RotateLeft64 RotateRight64 LeadingZeros64 TrailingZeros64 MulHi64 Add64Carry Sub64Borrow Min64 Abs64 AtomicXchg64 AtomicXadd64 Equal8 Compare8 Andn64; do
@@ -107,8 +107,8 @@ jobs:
             verify_eq riscv64_amd64 build/tv/riscv64_tv.kir build/tv/amd64_tv.kir "$fn"
           done
 
-          # 3. ARM32 (ARMv7) == Go 32-bit Reference (27 proofs: BFC/BFI/BFX/BFXU/REVSH/XTAB*/MMUL/Raw WORD REV/REV16/SLL+SRA sat!)
-          for fn in ReverseBytes32 RotateRight32 RotateLeft32 Add32Carry Sub32Borrow Min32 Abs32 MulHi32 BitClear32 ShiftAdd32 Equal4 Compare4 Divuhw32 Mulawt32 ScaledMemLoad32 Arm32Bfc Arm32Bfi Arm32Bfx Arm32Bfxu Arm32Revsh Arm32Xtab Arm32Xtabu Arm32Mmul Arm32RawRev Arm32RawRev16 Arm32SllSat Arm32SraSat; do
+          # 3. ARM32 (ARMv7) == Go 32-bit Reference (34 proofs: MMULS borrow, MMULA, barrel LSL/LSR/ASR/ROR carry, DIVHW, BFC/BFI/BFX/BFXU, Raw WORD!)
+          for fn in ReverseBytes32 RotateRight32 RotateLeft32 Add32Carry Sub32Borrow Min32 Abs32 MulHi32 BitClear32 ShiftAdd32 Equal4 Compare4 Divuhw32 Mulawt32 ScaledMemLoad32 Arm32Bfc Arm32Bfi Arm32Bfx Arm32Bfxu Arm32Revsh Arm32Xtab Arm32Xtabu Arm32Mmul Arm32RawRev Arm32RawRev16 Arm32SllSat Arm32SraSat Arm32MmulsBorrow Arm32MmulaExact Arm32BarrelLslCarry Arm32BarrelLsrCarry Arm32BarrelAsrCarry Arm32BarrelRorCarry Arm32DivhwSafe; do
             verify_eq arm32_ref examples/verify_equiv/go_reference.kir build/tv/arm_tv.kir "$fn"
           done
 
@@ -123,5 +123,25 @@ jobs:
             verify_eq wasm_amd64 build/tv/wasm_tv.kir build/tv/amd64_tv.kir "$fn"
           done
 
-          echo "ALL ${PROOFS}/185 ALIVE2 Z3 EQUIVALENCE PROOFS PASSED (100% unsat)!"
-          test "$PROOFS" -eq 185
+          echo "ALL ${PROOFS}/200 ALIVE2 Z3 EQUIVALENCE PROOFS PASSED (100% unsat)!"
+          test "$PROOFS" -eq 200
+
+          # 5. Kova Golden Oracle IEEE-754 FP NaN / +-0.0 / Unordered-Flag Runtime Checks
+          check_run() {
+            local mod="$1" fn="$2" a="$3" b="$4" want="$5"
+            local out
+            out=$(kova run "$mod" "$fn" "$a" "$b")
+            echo "  oracle $fn($a, $b) -> $out"
+            echo "$out" | grep -q "($want)" || { echo "FAIL $fn: expected ($want), got $out"; exit 1; }
+          }
+          check_run build/tv/arm64_tv.kir Arm64FmaxdBits -4620693217682128896 9221120237041090560 9221120237041090560
+          check_run build/tv/arm64_tv.kir Arm64FmindBits -4620693217682128896 9221120237041090560 9221120237041090560
+          check_run build/tv/arm64_tv.kir Arm64FmaxdBits -9223372036854775808 0 0
+          check_run build/tv/arm64_tv.kir Arm64FmindBits 0 -9223372036854775808 -9223372036854775808
+          check_run build/tv/arm64_tv.kir Arm64FcmpdFlags 9221120237041090560 -4620693217682128896 12
+          check_run build/tv/arm64_tv.kir Arm64FcseldLtBits 9221120237041090560 -4620693217682128896 9221120237041090560
+          check_run build/tv/amd64_tv.kir Amd64MaxsdBits 9221120237041090560 -4620693217682128896 -4620693217682128896
+          check_run build/tv/amd64_tv.kir Amd64MinsdBits -4620693217682128896 9221120237041090560 9221120237041090560
+          check_run build/tv/amd64_tv.kir Amd64UcomisdFlags -4620693217682128896 4612811918334230528 1
+          check_run build/tv/amd64_tv.kir Amd64UcomisdFlags 9221120237041090560 -4620693217682128896 3
+          echo "ALL 10 IEEE-754 FP NaN / +-0.0 / UNORDERED-FLAG ORACLE CHECKS PASSED!"

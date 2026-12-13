@@ -1542,3 +1542,310 @@ bb0(i64 %a, i64 %k):
     %r = and.i64 %sh, %m32
     ret %r
 }
+
+// ARM32 `MMULS R0, R1, R2, R0` (SMMLS: `((Ra << 32) - SInt(Rn)*SInt(Rm)) >>> 32`, preserving bit-31 borrow)
+fn @Arm32MmulsBorrow(i64, i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b, i64 %acc):
+    %c32 = const.i64 32
+    %m32 = const.i64 4294967295
+    %ta = trunc.i32 %a
+    %sa = sext.i64 %ta
+    %tb = trunc.i32 %b
+    %sb = sext.i64 %tb
+    %prod = mul.wrap.i64 %sa, %sb
+    %acc32 = and.i64 %acc, %m32
+    %acc_hi = shl.i64 %acc32, %c32
+    %diff = sub.wrap.i64 %acc_hi, %prod
+    %hi = lshr.i64 %diff, %c32
+    %r = and.i64 %hi, %m32
+    ret %r
+}
+
+// ARM32 `MMULA R0, R1, R2, R0` (SMMLA: `((Ra << 32) + SInt(Rn)*SInt(Rm)) >>> 32`)
+fn @Arm32MmulaExact(i64, i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b, i64 %acc):
+    %c32 = const.i64 32
+    %m32 = const.i64 4294967295
+    %ta = trunc.i32 %a
+    %sa = sext.i64 %ta
+    %tb = trunc.i32 %b
+    %sb = sext.i64 %tb
+    %prod = mul.wrap.i64 %sa, %sb
+    %acc32 = and.i64 %acc, %m32
+    %acc_hi = shl.i64 %acc32, %c32
+    %sum = add.wrap.i64 %acc_hi, %prod
+    %hi = lshr.i64 %sum, %c32
+    %r = and.i64 %hi, %m32
+    ret %r
+}
+
+// ARM32 `CMP R0, R0; MOVW.S R0<<R1, R2; MOVW $0, R3; ADC $0, R3, R3` (LSL carry-out, old_c=1)
+fn @Arm32BarrelLslCarry(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %k):
+    %z0 = const.i64 0
+    %c1 = const.i64 1
+    %c32 = const.i64 32
+    %m8 = const.i64 255
+    %m32 = const.i64 4294967295
+    %a32 = and.i64 %a, %m32
+    %k8 = and.i64 %k, %m8
+    %is0 = icmp.eq %k8, %z0
+    %ov = icmp.uge %k8, %c32
+    %eq32 = icmp.eq %k8, %c32
+    %b0 = and.i64 %a32, %c1
+    %c_big = select.i64 %eq32, %b0, %z0
+    %pos_raw = sub.wrap.i64 %c32, %k8
+    %oob0 = zext.i64 %is0
+    %oob1 = zext.i64 %ov
+    %oob_or = or.i64 %oob0, %oob1
+    %oob = icmp.ne %oob_or, %z0
+    %pos = select.i64 %oob, %z0, %pos_raw
+    %sh = lshr.i64 %a32, %pos
+    %c_in = and.i64 %sh, %c1
+    %c_nz = select.i64 %ov, %c_big, %c_in
+    %r = select.i64 %is0, %c1, %c_nz
+    ret %r
+}
+
+// ARM32 `CMP R0, R0; MOVW.S R0>>R1, R2; MOVW $0, R3; ADC $0, R3, R3` (LSR carry-out, old_c=1)
+fn @Arm32BarrelLsrCarry(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %k):
+    %z0 = const.i64 0
+    %c1 = const.i64 1
+    %c31 = const.i64 31
+    %c32 = const.i64 32
+    %m8 = const.i64 255
+    %m32 = const.i64 4294967295
+    %a32 = and.i64 %a, %m32
+    %k8 = and.i64 %k, %m8
+    %is0 = icmp.eq %k8, %z0
+    %ov = icmp.uge %k8, %c32
+    %eq32 = icmp.eq %k8, %c32
+    %b31s = lshr.i64 %a32, %c31
+    %b31 = and.i64 %b31s, %c1
+    %c_big = select.i64 %eq32, %b31, %z0
+    %pos_raw = sub.wrap.i64 %k8, %c1
+    %oob0 = zext.i64 %is0
+    %oob1 = zext.i64 %ov
+    %oob_or = or.i64 %oob0, %oob1
+    %oob = icmp.ne %oob_or, %z0
+    %pos = select.i64 %oob, %z0, %pos_raw
+    %sh = lshr.i64 %a32, %pos
+    %c_in = and.i64 %sh, %c1
+    %c_nz = select.i64 %ov, %c_big, %c_in
+    %r = select.i64 %is0, %c1, %c_nz
+    ret %r
+}
+
+// ARM64 `UDIV R1, R0, R0` (b == 0 => 0)
+fn @Arm64UdivSafe(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %z0 = const.i64 0
+    %c1 = const.i64 1
+    %is0 = icmp.eq %b, %z0
+    %sb = select.i64 %is0, %c1, %b
+    %q = udiv.i64 %a, %sb
+    %r = select.i64 %is0, %z0, %q
+    ret %r
+}
+
+// ARM64 `SDIV R1, R0, R0` (b == 0 => 0, INT64_MIN/-1 => INT64_MIN)
+fn @Arm64SdivSafe(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %z0 = const.i64 0
+    %c1 = const.i64 1
+    %m1 = const.i64 -1
+    %imin = const.i64 -9223372036854775808
+    %is0 = icmp.eq %b, %z0
+    %is_min = icmp.eq %a, %imin
+    %is_m1 = icmp.eq %b, %m1
+    %m_z = zext.i64 %is_min
+    %n_z = zext.i64 %is_m1
+    %ov_i = and.i64 %m_z, %n_z
+    %ov = icmp.ne %ov_i, %z0
+    %z_z = zext.i64 %is0
+    %bad_i = or.i64 %z_z, %ov_i
+    %bad = icmp.ne %bad_i, %z0
+    %sb = select.i64 %bad, %c1, %b
+    %q = sdiv.i64 %a, %sb
+    %q1 = select.i64 %ov, %imin, %q
+    %r = select.i64 %is0, %z0, %q1
+    ret %r
+}
+
+// ARM64 `UDIVW R1, R0, R0` (32-bit zero-extended, b32 == 0 => 0)
+fn @Arm64UdivwSafe(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %z0 = const.i64 0
+    %c1 = const.i64 1
+    %m32 = const.i64 4294967295
+    %a32 = and.i64 %a, %m32
+    %b32 = and.i64 %b, %m32
+    %is0 = icmp.eq %b32, %z0
+    %sb = select.i64 %is0, %c1, %b32
+    %q = udiv.i64 %a32, %sb
+    %q1 = select.i64 %is0, %z0, %q
+    %r = and.i64 %q1, %m32
+    ret %r
+}
+
+// ARM64 `SDIVW R1, R0, R0` (32-bit signed, zero-extended, b32 == 0 => 0)
+fn @Arm64SdivwSafe(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %z0 = const.i64 0
+    %c1 = const.i64 1
+    %m32 = const.i64 4294967295
+    %ta = trunc.i32 %a
+    %sa = sext.i64 %ta
+    %tb = trunc.i32 %b
+    %sb0 = sext.i64 %tb
+    %is0 = icmp.eq %sb0, %z0
+    %sb = select.i64 %is0, %c1, %sb0
+    %q = sdiv.i64 %sa, %sb
+    %q1 = select.i64 %is0, %z0, %q
+    %r = and.i64 %q1, %m32
+    ret %r
+}
+
+// AMD64 SSE2 `PSRLL $5, X0` (logical RIGHT shift of two 32-bit lanes!)
+fn @PsrllRight5(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %c5 = const.i64 5
+    %c32 = const.i64 32
+    %m32 = const.i64 4294967295
+    %lo0 = and.i64 %x, %m32
+    %lo = lshr.i64 %lo0, %c5
+    %hi0 = lshr.i64 %x, %c32
+    %hi1 = lshr.i64 %hi0, %c5
+    %hi = shl.i64 %hi1, %c32
+    %r = or.i64 %lo, %hi
+    ret %r
+}
+
+// AMD64 AVX2 `VPSRLQ $7, X0, X0`
+fn @VpsrlqRight7(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %c7 = const.i64 7
+    %r = lshr.i64 %x, %c7
+    ret %r
+}
+
+// RISC-V64 `DIV A1, A0, A0` (b == 0 => -1, INT64_MIN/-1 => INT64_MIN)
+fn @RvDivSafe(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %z0 = const.i64 0
+    %c1 = const.i64 1
+    %m1 = const.i64 -1
+    %imin = const.i64 -9223372036854775808
+    %is0 = icmp.eq %b, %z0
+    %is_min = icmp.eq %a, %imin
+    %is_m1 = icmp.eq %b, %m1
+    %m_z = zext.i64 %is_min
+    %n_z = zext.i64 %is_m1
+    %ov_i = and.i64 %m_z, %n_z
+    %ov = icmp.ne %ov_i, %z0
+    %z_z = zext.i64 %is0
+    %bad_i = or.i64 %z_z, %ov_i
+    %bad = icmp.ne %bad_i, %z0
+    %sb = select.i64 %bad, %c1, %b
+    %q = sdiv.i64 %a, %sb
+    %q1 = select.i64 %ov, %imin, %q
+    %r = select.i64 %is0, %m1, %q1
+    ret %r
+}
+
+// RISC-V64 `REM A1, A0, A0` (b == 0 => a, INT64_MIN/-1 => 0)
+fn @RvRemSafe(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %z0 = const.i64 0
+    %c1 = const.i64 1
+    %m1 = const.i64 -1
+    %imin = const.i64 -9223372036854775808
+    %is0 = icmp.eq %b, %z0
+    %is_min = icmp.eq %a, %imin
+    %is_m1 = icmp.eq %b, %m1
+    %m_z = zext.i64 %is_min
+    %n_z = zext.i64 %is_m1
+    %ov_i = and.i64 %m_z, %n_z
+    %ov = icmp.ne %ov_i, %z0
+    %z_z = zext.i64 %is0
+    %bad_i = or.i64 %z_z, %ov_i
+    %bad = icmp.ne %bad_i, %z0
+    %sb = select.i64 %bad, %c1, %b
+    %q = srem.i64 %a, %sb
+    %q1 = select.i64 %ov, %z0, %q
+    %r = select.i64 %is0, %a, %q1
+    ret %r
+}
+
+// ARM32 `CMP R0, R0; MOVW.S R0->R1, R2; MOVW $0, R3; ADC $0, R3, R3` (ASR carry-out, old_c=1)
+fn @Arm32BarrelAsrCarry(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %k):
+    %z0 = const.i64 0
+    %c1 = const.i64 1
+    %c31 = const.i64 31
+    %c32 = const.i64 32
+    %m8 = const.i64 255
+    %m32 = const.i64 4294967295
+    %a32 = and.i64 %a, %m32
+    %k8 = and.i64 %k, %m8
+    %is0 = icmp.eq %k8, %z0
+    %ov = icmp.uge %k8, %c32
+    %b31s = lshr.i64 %a32, %c31
+    %b31 = and.i64 %b31s, %c1
+    %pos_raw = sub.wrap.i64 %k8, %c1
+    %oob0 = zext.i64 %is0
+    %oob1 = zext.i64 %ov
+    %oob_or = or.i64 %oob0, %oob1
+    %oob = icmp.ne %oob_or, %z0
+    %pos = select.i64 %oob, %z0, %pos_raw
+    %sh = lshr.i64 %a32, %pos
+    %c_in = and.i64 %sh, %c1
+    %c_nz = select.i64 %ov, %b31, %c_in
+    %r = select.i64 %is0, %c1, %c_nz
+    ret %r
+}
+
+// ARM32 `CMP R0, R0; MOVW.S R0@>R1, R2; MOVW $0, R3; ADC $0, R3, R3` (ROR carry-out, old_c=1)
+fn @Arm32BarrelRorCarry(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %k):
+    %z0 = const.i64 0
+    %c1 = const.i64 1
+    %c31 = const.i64 31
+    %c32 = const.i64 32
+    %m8 = const.i64 255
+    %m31 = const.i64 31
+    %m32 = const.i64 4294967295
+    %a32 = and.i64 %a, %m32
+    %k8 = and.i64 %k, %m8
+    %is0 = icmp.eq %k8, %z0
+    %sh = and.i64 %k8, %m31
+    %lsh0 = sub.wrap.i64 %c32, %sh
+    %lsh = and.i64 %lsh0, %m31
+    %lo = lshr.i64 %a32, %sh
+    %hi = shl.i64 %a32, %lsh
+    %rot0 = or.i64 %lo, %hi
+    %rot = and.i64 %rot0, %m32
+    %b31s = lshr.i64 %rot, %c31
+    %b31 = and.i64 %b31s, %c1
+    %r = select.i64 %is0, %c1, %b31
+    ret %r
+}
+
+// ARM32 `DIVHW R1, R0, R0` (signed 32-bit hardware division, b32 == 0 => 0)
+fn @Arm32DivhwSafe(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %z0 = const.i64 0
+    %c1 = const.i64 1
+    %m32 = const.i64 4294967295
+    %ta = trunc.i32 %a
+    %sa = sext.i64 %ta
+    %tb = trunc.i32 %b
+    %sb0 = sext.i64 %tb
+    %is0 = icmp.eq %sb0, %z0
+    %sb = select.i64 %is0, %c1, %sb0
+    %q = sdiv.i64 %sa, %sb
+    %q1 = select.i64 %is0, %z0, %q
+    %r = and.i64 %q1, %m32
+    ret %r
+}

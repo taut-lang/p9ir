@@ -180,10 +180,12 @@ impl Arm64Lower {
             let eq = self.fb.fp_cmp_f64("oeq", s2, s1)
             let lt = self.fb.fp_cmp_f64("olt", s2, s1)
             let ge = self.fb.fp_cmp_f64("oge", s2, s1)
+            let uno = self.fb.fp_uno_i64_f64(s2, s1)
+            let c_flag = self.fb.or_i64(self.fb.i1_to_i64(ge), uno)
             self.fb.store_slot_i64(self.flag_z, self.fb.i1_to_i64(eq))
             self.fb.store_slot_i64(self.flag_n, self.fb.i1_to_i64(lt))
-            self.fb.store_slot_i64(self.flag_c, self.fb.i1_to_i64(ge))
-            self.fb.store_slot_i64(self.flag_v, self.fb.const_i64(0))
+            self.fb.store_slot_i64(self.flag_c, c_flag)
+            self.fb.store_slot_i64(self.flag_v, uno)
             return Ok(true)
         }
 

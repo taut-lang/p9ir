@@ -462,8 +462,7 @@ impl Arm64Lower {
             }
             let rhs = self.read_fp(ops[0].reg)?
             let lhs = if nops == 3 { self.read_fp(ops[1].reg)? } else { self.read_fp(ops[nops - 1].reg)? }
-            let intr = if mn == "FMAXD" { "fmax" } else { "fmin" }
-            discard self.write_fp(ops[nops - 1].reg, self.fb.fp_intrin2_f64(intr, lhs, rhs))?
+            discard self.write_fp(ops[nops - 1].reg, self.fb.fp_arm_minmax_f64(lhs, rhs, mn == "FMAXD"))?
             return Ok(true)
         }
         if mn == "FCSELD" {

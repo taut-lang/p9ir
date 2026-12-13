@@ -106,7 +106,9 @@ impl Amd64Lower {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "MINSD/MAXSD requires 2 operands")) }
             let (s_lo, _) = self.read_xmm(ops[0].reg, line, mn)?
             let (d_lo, d_hi) = self.read_xmm(ops[1].reg, line, mn)?
-            let res = self.fb.fp_intrin2_f64(if mn == "MINSD" { "fmin" } else { "fmax" }, d_lo, s_lo)
+            // Hardware x86 `MAXSD src, dst`: `(dst > src) ? dst : src` (returns `src` on NaN or +/-0.0).
+            let cmp = self.fb.fp_cmp_f64(if mn == "MINSD" { "olt" } else { "ogt" }, d_lo, s_lo)
+            let res = self.fb.select_i64(cmp, d_lo, s_lo)
             discard self.write_xmm(ops[1].reg, res, d_hi, line, mn)?
             return Ok(true)
         }
@@ -130,13 +132,15 @@ impl Amd64Lower {
         }
         if mn == "UCOMISD" || mn == "COMISD" {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "UCOMISD requires 2 operands")) }
-            let (a_lo, _) = self.read_xmm(ops[0].reg, line, mn)?
-            let (b_lo, _) = self.read_xmm(ops[1].reg, line, mn)?
-            let eq = self.fb.fp_cmp_f64("oeq", a_lo, b_lo)
-            let lt = self.fb.fp_cmp_f64("olt", a_lo, b_lo)
+            let (s_lo, _) = self.read_xmm(ops[0].reg, line, mn)?
+            let (d_lo, _) = self.read_xmm(ops[1].reg, line, mn)?
+            // Plan 9 `UCOMISD src, dst` (`66 0f 2e /r`): compares `dst` against `src`; unordered sets ZF=CF=1.
+            let eq = self.fb.i1_to_i64(self.fb.fp_cmp_f64("oeq", d_lo, s_lo))
+            let lt = self.fb.i1_to_i64(self.fb.fp_cmp_f64("olt", d_lo, s_lo))
+            let uno = self.fb.fp_uno_i64_f64(d_lo, s_lo)
             let z0 = self.fb.const_i64(0)
-            self.fb.store_slot_i64(self.flag_zf, self.fb.i1_to_i64(eq))
-            self.fb.store_slot_i64(self.flag_cf, self.fb.i1_to_i64(lt))
+            self.fb.store_slot_i64(self.flag_zf, self.fb.or_i64(eq, uno))
+            self.fb.store_slot_i64(self.flag_cf, self.fb.or_i64(lt, uno))
             self.fb.store_slot_i64(self.flag_sf, z0)
             self.fb.store_slot_i64(self.flag_of, z0)
             return Ok(true)

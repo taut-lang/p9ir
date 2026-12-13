@@ -407,3 +407,86 @@ TEXT ·NeonVzip1B16(SB),NOSPLIT,$0-24
 	VMOV	V0.D[0], R0
 	MOVD	R0, ret+16(FP)
 	RET
+
+// ARM64 `UDIV R1, R0, R0` trap-free (b == 0 => 0)
+TEXT ·Arm64UdivSafe(SB),NOSPLIT,$0-24
+	MOVD	a+0(FP), R0
+	MOVD	b+8(FP), R1
+	UDIV	R1, R0, R0
+	MOVD	R0, ret+16(FP)
+	RET
+
+// ARM64 `SDIV R1, R0, R0` trap-free (b == 0 => 0, INT64_MIN/-1 => INT64_MIN)
+TEXT ·Arm64SdivSafe(SB),NOSPLIT,$0-24
+	MOVD	a+0(FP), R0
+	MOVD	b+8(FP), R1
+	SDIV	R1, R0, R0
+	MOVD	R0, ret+16(FP)
+	RET
+
+// ARM64 `UDIVW R1, R0, R0` trap-free 32-bit zero-extended
+TEXT ·Arm64UdivwSafe(SB),NOSPLIT,$0-24
+	MOVD	a+0(FP), R0
+	MOVD	b+8(FP), R1
+	UDIVW	R1, R0, R0
+	MOVD	R0, ret+16(FP)
+	RET
+
+// ARM64 `SDIVW R1, R0, R0` trap-free 32-bit zero-extended (INT32_MIN/-1 => 0x80000000)
+TEXT ·Arm64SdivwSafe(SB),NOSPLIT,$0-24
+	MOVD	a+0(FP), R0
+	MOVD	b+8(FP), R1
+	SDIVW	R1, R0, R0
+	MOVD	R0, ret+16(FP)
+	RET
+
+// ARM64 IEEE-754 `FMAXD` (NaN-propagating & +0.0 > -0.0; verified via `kova run` oracle!)
+TEXT ·Arm64FmaxdBits(SB),NOSPLIT,$0-24
+	MOVD	a+0(FP), R0
+	MOVD	b+8(FP), R1
+	FMOVD	R0, F0
+	FMOVD	R1, F1
+	FMAXD	F1, F0, F2
+	FMOVD	F2, R0
+	MOVD	R0, ret+16(FP)
+	RET
+
+// ARM64 IEEE-754 `FMIND` (NaN-propagating & -0.0 < +0.0; verified via `kova run` oracle!)
+TEXT ·Arm64FmindBits(SB),NOSPLIT,$0-24
+	MOVD	a+0(FP), R0
+	MOVD	b+8(FP), R1
+	FMOVD	R0, F0
+	FMOVD	R1, F1
+	FMIND	F1, F0, F2
+	FMOVD	F2, R0
+	MOVD	R0, ret+16(FP)
+	RET
+
+// ARM64 `FCMPD` NZCV packing (`bit0=N, bit1=Z, bit2=C, bit3=V`; unordered NaN => 0b1100 = 12)
+TEXT ·Arm64FcmpdFlags(SB),NOSPLIT,$0-24
+	MOVD	a+0(FP), R0
+	MOVD	b+8(FP), R1
+	FMOVD	R0, F0
+	FMOVD	R1, F1
+	FCMPD	F1, F0
+	CSET	MI, R4
+	CSET	EQ, R5
+	CSET	CS, R6
+	CSET	VS, R7
+	ORR	R5<<1, R4, R4
+	ORR	R6<<2, R4, R4
+	ORR	R7<<3, R4, R4
+	MOVD	R4, ret+16(FP)
+	RET
+
+// ARM64 `FCMPD` + `FCSELD LT` on NaN (unordered sets V=1, N=0 => LT(N!=V) is TRUE!)
+TEXT ·Arm64FcseldLtBits(SB),NOSPLIT,$0-24
+	MOVD	a+0(FP), R0
+	MOVD	b+8(FP), R1
+	FMOVD	R0, F0
+	FMOVD	R1, F1
+	FCMPD	F1, F0
+	FCSELD	LT, F0, F1, F2
+	FMOVD	F2, R0
+	MOVD	R0, ret+16(FP)
+	RET

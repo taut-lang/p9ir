@@ -618,16 +618,13 @@ impl Riscv64Lower {
             let d = if is_w { if is_u { self.fb.zext32_i64(raw_d) } else { self.fb.sext32_i64(raw_d) } } else { raw_d }
             let n = if is_w { if is_u { self.fb.zext32_i64(raw_n) } else { self.fb.sext32_i64(raw_n) } } else { raw_n }
             let z0 = self.fb.const_i64(0)
-            let c1 = self.fb.const_i64(1)
-            let is_zero = self.fb.icmp("eq", d, z0)
-            let safe_d = self.fb.select_i64(is_zero, c1, d)
-            let q = if is_rem {
-                if is_u { self.fb.urem_i64(n, safe_d) } else { self.fb.srem_i64(n, safe_d) }
+            let m1 = self.fb.const_i64(-1)
+            let imin = self.fb.const_i64(-9223372036854775807 - 1)
+            let checked = if is_rem {
+                if is_u { self.fb.safe_urem_i64(n, d, n) } else { self.fb.safe_srem_i64(n, d, n, z0) }
             } else {
-                if is_u { self.fb.udiv_i64(n, safe_d) } else { self.fb.sdiv_i64(n, safe_d) }
+                if is_u { self.fb.safe_udiv_i64(n, d, m1) } else { self.fb.safe_sdiv_i64(n, d, m1, imin) }
             }
-            let fallback = if is_rem { n } else { self.fb.const_i64(-1) }
-            let checked = self.fb.select_i64(is_zero, fallback, q)
             let res = if is_w { self.fb.sext32_i64(checked) } else { checked }
             discard self.write_gpr(dst.reg, res, line, raw_mn)?
             return Ok(true)

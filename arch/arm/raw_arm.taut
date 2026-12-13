@@ -297,14 +297,26 @@ impl Arm32Lower {
             if nops != want || ops[want - 1].kind != OperandKind.Reg {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, f"{base} requires {want} operands"))
             }
+            // Hardware ARMv7 `SMMUL` / `SMMLA` / `SMMLS`:
+            //   SMMUL: (SInt(Rn) * SInt(Rm))<63:32>
+            //   SMMLA: ((SInt(Ra) << 32) + SInt(Rn) * SInt(Rm))<63:32>
+            //   SMMLS: ((SInt(Ra) << 32) - SInt(Rn) * SInt(Rm))<63:32>
+            // Note: subtracting full 64-bit `prod` from `acc << 32` is essential
+            // for `MMULS` because any non-zero low 32 bits of `prod` borrow 1 from bit 32!
             let a = self.fb.sext32_i64(self.eval_scalar32(ops[0], line, raw_mn)?)
             let b = self.fb.sext32_i64(self.eval_scalar32(ops[1], line, raw_mn)?)
-            let hi = self.fb.ashr_i64_imm(self.fb.mul_i64(a, b), 32)
+            let prod = self.fb.mul_i64(a, b)
             let out = if base == "MMUL" {
-                hi
+                self.fb.lshr_i64_imm(prod, 32)
             } else {
                 let acc = self.eval_scalar32(ops[2], line, raw_mn)?
-                if base == "MMULA" { self.fb.add_i64(acc, hi) } else { self.fb.sub_i64(acc, hi) }
+                let acc_hi = self.fb.shl_i64_imm(acc, 32)
+                let combined = if base == "MMULA" {
+                    self.fb.add_i64(acc_hi, prod)
+                } else {
+                    self.fb.sub_i64(acc_hi, prod)
+                }
+                self.fb.lshr_i64_imm(combined, 32)
             }
             discard self.write_gpr(ops[want - 1].reg, self.fb.zext32_i64(out), line, raw_mn)?
             return Ok(true)

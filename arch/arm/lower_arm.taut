@@ -206,27 +206,67 @@ impl Arm32Lower {
         }
     }
 
-    // ARMv7 register-controlled shift: inspects Rs[7:0]; counts >= 32 saturate
+    // ARMv7 barrel shifter: inspects amt[7:0]; counts >= 32 saturate
     // (0 for LSL/LSR, sign-bit fill for ASR; ROR rotates mod 32).
-    fn arm32_shift_sat(inout self, base Int, amt Int, kind ShiftKind) Int {
-        if kind == ShiftKind.Ror {
-            return self.fb.rotr32_in_i64(base, amt)
-        }
+    // When `update_c` is true (`.S` move/logical/shift/TST/TEQ), updates `flag_c`
+    // with the exact ARMv7 shifter carry-out (preserving `flag_c` when `amt8 == 0`).
+    fn arm32_shift_sat_c(inout self, base Int, amt Int, kind ShiftKind, update_c Bool) Int {
         let z0 = self.fb.const_i64(0)
+        let c1 = self.fb.const_i64(1)
         let c32 = self.fb.const_i64(32)
         let c31 = self.fb.const_i64(31)
         let amt8 = self.fb.and_i64(amt, self.fb.const_i64(255))
+        let is_zero = self.fb.icmp("eq", amt8, z0)
+        if kind == ShiftKind.Ror {
+            let out = self.fb.rotr32_in_i64(base, amt8)
+            if update_c {
+                let old_c = self.fb.load_slot_i64(self.flag_c)
+                let bit31 = self.fb.and_i64(self.fb.lshr_i64_imm(out, 31), c1)
+                let new_c = self.fb.select_i64(is_zero, old_c, bit31)
+                self.fb.store_slot_i64(self.flag_c, new_c)
+            }
+            return out
+        }
         let ovf = self.fb.icmp("uge", amt8, c32)
         let safe_amt = self.fb.select_i64(ovf, c31, amt8)
-        match kind {
+        let out = match kind {
             ShiftKind.Lsl => self.fb.select_i64(ovf, z0, self.fb.shl32_in_i64(base, safe_amt))
             ShiftKind.Lsr => self.fb.select_i64(ovf, z0, self.fb.lshr32_in_i64(base, safe_amt))
             ShiftKind.Asr => self.fb.ashr32_in_i64(base, safe_amt)
             _ => base
         }
+        if update_c {
+            let old_c = self.fb.load_slot_i64(self.flag_c)
+            let oob_i64 = self.fb.or_i64(self.fb.i1_to_i64(is_zero), self.fb.i1_to_i64(ovf))
+            let oob = self.fb.icmp("ne", oob_i64, z0)
+            let raw_pos = if kind == ShiftKind.Lsl {
+                self.fb.sub_i64(c32, amt8)
+            } else {
+                self.fb.sub_i64(amt8, c1)
+            }
+            let safe_pos = self.fb.select_i64(oob, z0, raw_pos)
+            let c_in_range = self.fb.and_i64(self.fb.lshr32_in_i64(base, safe_pos), c1)
+            let is_eq32 = self.fb.icmp("eq", amt8, c32)
+            let b0 = self.fb.and_i64(base, c1)
+            let b31 = self.fb.and_i64(self.fb.lshr_i64_imm(base, 31), c1)
+            let c_big = match kind {
+                ShiftKind.Lsl => self.fb.select_i64(is_eq32, b0, z0)
+                ShiftKind.Lsr => self.fb.select_i64(is_eq32, b31, z0)
+                ShiftKind.Asr => b31
+                _ => old_c
+            }
+            let c_nz = self.fb.select_i64(ovf, c_big, c_in_range)
+            let new_c = self.fb.select_i64(is_zero, old_c, c_nz)
+            self.fb.store_slot_i64(self.flag_c, new_c)
+        }
+        out
     }
 
     fn eval_scalar32(inout self, op Operand, line Int, mn Text) Result[Int, P9Error] {
+        self.eval_scalar32_c(op, false, line, mn)
+    }
+
+    fn eval_scalar32_c(inout self, op Operand, update_c Bool, line Int, mn Text) Result[Int, P9Error] {
         match op.kind {
             OperandKind.Imm => Ok(self.fb.zext32_i64(self.fb.const_i64(op.imm)))
             OperandKind.Reg => Ok(self.fb.zext32_i64(self.read_gpr(op.reg, line, mn)?))
@@ -234,10 +274,10 @@ impl Arm32Lower {
                 let base = self.fb.zext32_i64(self.read_gpr(op.reg, line, mn)?)
                 if op.reg2.len() > 0 {
                     let amt = self.fb.zext32_i64(self.read_gpr(op.reg2, line, mn)?)
-                    return Ok(self.arm32_shift_sat(base, amt, op.shift_kind))
+                    return Ok(self.arm32_shift_sat_c(base, amt, op.shift_kind, update_c))
                 }
                 let amt = self.fb.const_i64(op.imm)
-                Ok(self.arm32_shift_sat(base, amt, op.shift_kind))
+                Ok(self.arm32_shift_sat_c(base, amt, op.shift_kind, update_c))
             }
             OperandKind.FpAddr => {
                 if self.fp_frame_ptr < 0 {
@@ -526,7 +566,7 @@ impl Arm32Lower {
                 return Ok(true)
             }
             if !src_mem && dst.kind == OperandKind.Reg {
-                var val = self.eval_scalar32(src, line, raw_mn)?
+                var val = self.eval_scalar32_c(src, mods.sets_flags, line, raw_mn)?
                 if width == 1 {
                     val = if is_signed { self.fb.zext32_i64(self.fb.sext8_i64(val)) } else { self.fb.zext8_i64(val) }
                 } else if width == 2 {
@@ -594,7 +634,8 @@ impl Arm32Lower {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "ARM32 ALU requires 2 or 3 operands"))
             }
             let dst = ops[nops - 1]
-            let s1 = self.eval_scalar32(ops[0], line, raw_mn)?
+            let is_logic = base == "AND" || base == "ORR" || base == "EOR" || base == "BIC"
+            let s1 = self.eval_scalar32_c(ops[0], mods.sets_flags && is_logic, line, raw_mn)?
             let s2 = if nops == 3 {
                 self.eval_scalar32(ops[1], line, raw_mn)?
             } else {
@@ -635,7 +676,7 @@ impl Arm32Lower {
             if nops != 2 || ops[1].kind != OperandKind.Reg {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "MVN requires 2 operands"))
             }
-            let v = self.eval_scalar32(ops[0], line, raw_mn)?
+            let v = self.eval_scalar32_c(ops[0], mods.sets_flags, line, raw_mn)?
             let r = self.fb.zext32_i64(self.fb.not_i64(v))
             if mods.sets_flags { self.set_flags_logic32(r) }
             discard self.write_gpr(ops[1].reg, r, line, raw_mn)?
@@ -651,9 +692,9 @@ impl Arm32Lower {
             let amt = self.eval_scalar32(ops[0], line, raw_mn)?
             let src = if nops == 3 { self.eval_scalar32(ops[1], line, raw_mn)? } else { self.fb.zext32_i64(self.read_gpr(dst.reg, line, raw_mn)?) }
             let r = match base {
-                "SLL" => self.arm32_shift_sat(src, amt, ShiftKind.Lsl)
-                "SRL" => self.arm32_shift_sat(src, amt, ShiftKind.Lsr)
-                _ => self.arm32_shift_sat(src, amt, ShiftKind.Asr)
+                "SLL" => self.arm32_shift_sat_c(src, amt, ShiftKind.Lsl, mods.sets_flags)
+                "SRL" => self.arm32_shift_sat_c(src, amt, ShiftKind.Lsr, mods.sets_flags)
+                _ => self.arm32_shift_sat_c(src, amt, ShiftKind.Asr, mods.sets_flags)
             }
             if mods.sets_flags { self.set_flags_logic32(r) }
             discard self.write_gpr(dst.reg, r, line, raw_mn)?
@@ -763,11 +804,12 @@ impl Arm32Lower {
             let n_raw = if nops == 3 { self.eval_scalar32(ops[1], line, raw_mn)? } else { self.fb.zext32_i64(self.read_gpr(dst.reg, line, raw_mn)?) }
             let d = if is_u { self.fb.zext32_i64(d_raw) } else { self.fb.sext32_i64(d_raw) }
             let n = if is_u { self.fb.zext32_i64(n_raw) } else { self.fb.sext32_i64(n_raw) }
+            let z0 = self.fb.const_i64(0)
             let r = match base {
-                "DIV" => self.fb.zext32_i64(self.fb.sdiv_i64(n, d))
-                "DIVU" => self.fb.zext32_i64(self.fb.udiv_i64(n, d))
-                "MOD" => self.fb.zext32_i64(self.fb.srem_i64(n, d))
-                _ => self.fb.zext32_i64(self.fb.urem_i64(n, d))
+                "DIV" => self.fb.zext32_i64(self.fb.safe_sdiv_i64(n, d, z0, self.fb.const_i64(-2147483648)))
+                "DIVU" => self.fb.zext32_i64(self.fb.safe_udiv_i64(n, d, z0))
+                "MOD" => self.fb.zext32_i64(self.fb.safe_srem_i64(n, d, z0, z0))
+                _ => self.fb.zext32_i64(self.fb.safe_urem_i64(n, d, z0))
             }
             discard self.write_gpr(dst.reg, r, line, raw_mn)?
             return Ok(true)
@@ -779,7 +821,8 @@ impl Arm32Lower {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "CMP/CMN/TST/TEQ requires 2 operands"))
             }
             // Plan 9 ARM32: `CMP s1, s2` computes `s2 - s1`!
-            let s1 = self.eval_scalar32(ops[0], line, raw_mn)?
+            let is_logic_cmp = base == "TST" || base == "TEQ"
+            let s1 = self.eval_scalar32_c(ops[0], is_logic_cmp, line, raw_mn)?
             let s2 = self.eval_scalar32(ops[1], line, raw_mn)?
             if base == "CMP" {
                 discard self.set_flags_sub32(s2, s1, false, true)
@@ -959,10 +1002,12 @@ impl Arm32Lower {
             let eq = if is_f32 { self.fb.fp_cmp_f32("oeq", s2, s1) } else { self.fb.fp_cmp_f64("oeq", s2, s1) }
             let lt = if is_f32 { self.fb.fp_cmp_f32("olt", s2, s1) } else { self.fb.fp_cmp_f64("olt", s2, s1) }
             let ge = if is_f32 { self.fb.fp_cmp_f32("oge", s2, s1) } else { self.fb.fp_cmp_f64("oge", s2, s1) }
+            let uno = if is_f32 { self.fb.fp_uno_i64_f32(s2, s1) } else { self.fb.fp_uno_i64_f64(s2, s1) }
+            let c_flag = self.fb.or_i64(self.fb.i1_to_i64(ge), uno)
             self.fb.store_slot_i64(self.flag_z, self.fb.i1_to_i64(eq))
             self.fb.store_slot_i64(self.flag_n, self.fb.i1_to_i64(lt))
-            self.fb.store_slot_i64(self.flag_c, self.fb.i1_to_i64(ge))
-            self.fb.store_slot_i64(self.flag_v, self.fb.const_i64(0))
+            self.fb.store_slot_i64(self.flag_c, c_flag)
+            self.fb.store_slot_i64(self.flag_v, uno)
             return Ok(true)
         }
 
