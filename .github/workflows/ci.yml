@@ -19,21 +19,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Taut & Kova Toolchain (cached)
-        uses: ./.github/actions/setup-taut-kova
+      - name: Restore Taut incremental verification & build cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/taut-cache
+          key: taut-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('taut.toml') }}-${{ github.sha }}
+          restore-keys: |
+            taut-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('taut.toml') }}-
+            taut-cache-v1-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Install Z3 & Clang
-        run: |
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install z3 || true
-          else
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq z3 clang lld
-          fi
-          z3 --version
+      - name: Setup Taut & Kova Toolchain (decoupled cache + nightly fast-path)
+        uses: ./.github/actions/setup-taut-kova
 
       - name: Format check & static formal verification (`taut fmt`, `taut check`)
         run: |
+          z3 --version
           taut fmt --check .
           taut check .
           taut check cmd/p9ir
@@ -45,7 +45,7 @@ jobs:
           taut test . --backend kova
           taut test . --backend jit
 
-      - name: Build CLI & Run 200 Kova Alive2 64-bit Z3 Equivalence Proofs + FP Oracle (5 Arches)
+      - name: Build CLI & Run 200 Kova Alive2 64-bit Z3 Equivalence Proofs + FP Oracle (5 Arches, 4-Way Parallel)
         run: |
           set -euo pipefail
           mkdir -p build/tv
@@ -66,65 +66,107 @@ jobs:
           kova check build/tv/arm_tv.kir
           kova check build/tv/wasm_tv.kir
 
+          JOBS_FILE="build/tv/proof_jobs.txt"
+          RES_DIR="build/tv/proof_results"
+          rm -rf "$JOBS_FILE" "$RES_DIR"
+          mkdir -p "$RES_DIR"
+          : > "$JOBS_FILE"
+
           PROOFS=0
-          verify_eq() {
-            local tag="$1" lhs="$2" rhs="$3" fn="$4"
-            local smt="build/tv/eq_${tag}_${fn}.smt2"
-            kova verify-equiv "$lhs" "$rhs" --fn "$fn" --out "$smt"
-            local res
-            res=$(z3 -T:10 "$smt")
-            if [ "$res" != "unsat" ]; then
-              echo "FAIL ${tag}/${fn}: ${res}"
-              exit 1
-            fi
+          queue_eq() {
             PROOFS=$((PROOFS + 1))
+            printf '%d %s %s %s %s\n' "$PROOFS" "$1" "$2" "$3" "$4" >> "$JOBS_FILE"
           }
 
           # 1. ARM64 & AMD64 == Go Reference + ARM64 == AMD64 (108 proofs: SVE, Raw WORD/BYTE, BMI1/2, AVX-512, NEON, RCL, PSHUFHW, safe UDIV/SDIV, PSRLL!)
           for fn in ReverseBytes64 RotateLeft64 RotateRight64 Add64Carry Sub64Borrow Min64 Abs64 AtomicXchg64 AtomicXadd64 AtomicCas64 Equal8 Compare8 Xor3_64 Bcax64 Andn64 RawWordRev64 RawWordXor3_64; do
-            verify_eq arm64_ref examples/verify_equiv/go_reference.kir build/tv/arm64_tv.kir "$fn"
-            verify_eq amd64_ref examples/verify_equiv/go_reference.kir build/tv/amd64_tv.kir "$fn"
-            verify_eq arm64_amd64 build/tv/arm64_tv.kir build/tv/amd64_tv.kir "$fn"
+            queue_eq arm64_ref examples/verify_equiv/go_reference.kir build/tv/arm64_tv.kir "$fn"
+            queue_eq amd64_ref examples/verify_equiv/go_reference.kir build/tv/amd64_tv.kir "$fn"
+            queue_eq arm64_amd64 build/tv/arm64_tv.kir build/tv/amd64_tv.kir "$fn"
           done
           for fn in AtomicLoad64 Rax1_64 Xar13_64 Extr17_64 Movk64 LdpwSum64 RawWordAdd64 SveRdvlAddvl SvePredAddD SveWhileloSel SveDupLsr SveCntpAll Arm64Bfi Arm64Bfxil Arm64Sbfiz Arm64Ubfxw Arm64CinvEq Arm64MaddOrder Arm64CcmpOrder NeonVaddB16 NeonVrev64H8 NeonVzip1B16 Arm64UdivSafe Arm64SdivSafe Arm64UdivwSafe Arm64SdivwSafe; do
-            verify_eq arm64_ref examples/verify_equiv/go_reference.kir build/tv/arm64_tv.kir "$fn"
+            queue_eq arm64_ref examples/verify_equiv/go_reference.kir build/tv/arm64_tv.kir "$fn"
           done
           for fn in TernlogMaj64 TernlogCh64 Rorx19_64 BitTest64 BitSet64 BitReset64 Imul3Const64 Paddd2_64 VpcmpuqEq RawByteAndn64 RawByteRorx19 BmiBlsi64 BmiBlsr64 BmiBlsmsk64 BmiBzhi64 BmiBextr64 BitComp64 ShllPair32 Avx512Kandnot Avx512Vprolq PsllqSat65 PsralSat65 RclqCount3 PshufhwB1 Avx512Knotw PsrllRight5 VpsrlqRight7; do
-            verify_eq amd64_ref examples/verify_equiv/go_reference.kir build/tv/amd64_tv.kir "$fn"
+            queue_eq amd64_ref examples/verify_equiv/go_reference.kir build/tv/amd64_tv.kir "$fn"
           done
           for fn in LeadingZeros64 TrailingZeros64 MulHi64 RawWordClz64; do
-            verify_eq arm64_amd64 build/tv/arm64_tv.kir build/tv/amd64_tv.kir "$fn"
+            queue_eq arm64_amd64 build/tv/arm64_tv.kir build/tv/amd64_tv.kir "$fn"
           done
 
           # 2. RISC-V64 == Go Reference (17) + RISC-V64 == ARM64/AMD64 (18) = 35 proofs (RV64GC + Zbb + RVV 1.0 + safe DIV/REM)
           for fn in ReverseBytes64 RotateLeft64 RotateRight64 Add64Carry Sub64Borrow Min64 Abs64 AtomicXchg64 AtomicXadd64 Equal8 Compare8 Andn64 Rorx19_64 RvVidFirstNonZero RvVmv4rEqualBytes RvDivSafe RvRemSafe; do
-            verify_eq riscv64_ref examples/verify_equiv/go_reference.kir build/tv/riscv64_tv.kir "$fn"
+            queue_eq riscv64_ref examples/verify_equiv/go_reference.kir build/tv/riscv64_tv.kir "$fn"
           done
           for fn in ReverseBytes64 RotateLeft64 RotateRight64 LeadingZeros64 TrailingZeros64 MulHi64 Add64Carry Sub64Borrow Min64 Abs64 AtomicXchg64 AtomicXadd64 Equal8 Compare8 Andn64; do
-            verify_eq riscv64_arm64 build/tv/riscv64_tv.kir build/tv/arm64_tv.kir "$fn"
+            queue_eq riscv64_arm64 build/tv/riscv64_tv.kir build/tv/arm64_tv.kir "$fn"
           done
           for fn in OnesCount64 Andn64 Rorx19_64; do
-            verify_eq riscv64_amd64 build/tv/riscv64_tv.kir build/tv/amd64_tv.kir "$fn"
+            queue_eq riscv64_amd64 build/tv/riscv64_tv.kir build/tv/amd64_tv.kir "$fn"
           done
 
           # 3. ARM32 (ARMv7) == Go 32-bit Reference (34 proofs: MMULS borrow, MMULA, barrel LSL/LSR/ASR/ROR carry, DIVHW, BFC/BFI/BFX/BFXU, Raw WORD!)
           for fn in ReverseBytes32 RotateRight32 RotateLeft32 Add32Carry Sub32Borrow Min32 Abs32 MulHi32 BitClear32 ShiftAdd32 Equal4 Compare4 Divuhw32 Mulawt32 ScaledMemLoad32 Arm32Bfc Arm32Bfi Arm32Bfx Arm32Bfxu Arm32Revsh Arm32Xtab Arm32Xtabu Arm32Mmul Arm32RawRev Arm32RawRev16 Arm32SllSat Arm32SraSat Arm32MmulsBorrow Arm32MmulaExact Arm32BarrelLslCarry Arm32BarrelLsrCarry Arm32BarrelAsrCarry Arm32BarrelRorCarry Arm32DivhwSafe; do
-            verify_eq arm32_ref examples/verify_equiv/go_reference.kir build/tv/arm_tv.kir "$fn"
+            queue_eq arm32_ref examples/verify_equiv/go_reference.kir build/tv/arm_tv.kir "$fn"
           done
 
           # 4. WebAssembly == Go Reference (17) + Wasm == ARM64/AMD64 (6) = 23 proofs (Full SIMD128 + VPOPCNTQ!)
           for fn in RotateLeft64 RotateRight64 Sub64Borrow Min64 Abs64 Equal8 LogicalNot64 WasmRet0Move Andn64 WasmV128Bitselect WasmI64x2Add WasmI32x4Mul WasmI32x4Shl WasmI16x8AddSatU WasmI32x4DotI16x8S WasmI64x2ExtendLowI32x4S WasmI32Extend8S; do
-            verify_eq wasm_ref examples/verify_equiv/go_reference.kir build/tv/wasm_tv.kir "$fn"
+            queue_eq wasm_ref examples/verify_equiv/go_reference.kir build/tv/wasm_tv.kir "$fn"
           done
           for fn in LeadingZeros64 TrailingZeros64 Andn64; do
-            verify_eq wasm_arm64 build/tv/wasm_tv.kir build/tv/arm64_tv.kir "$fn"
+            queue_eq wasm_arm64 build/tv/wasm_tv.kir build/tv/arm64_tv.kir "$fn"
           done
           for fn in OnesCount64 Andn64 Avx512Vpopcntq; do
-            verify_eq wasm_amd64 build/tv/wasm_tv.kir build/tv/amd64_tv.kir "$fn"
+            queue_eq wasm_amd64 build/tv/wasm_tv.kir build/tv/amd64_tv.kir "$fn"
           done
 
-          echo "ALL ${PROOFS}/200 ALIVE2 Z3 EQUIVALENCE PROOFS PASSED (100% unsat)!"
           test "$PROOFS" -eq 200
+
+          # Execute all 200 independent Alive2 Z3 proofs across 4 workers (bash-3.2 safe on macOS & Linux)
+          xargs -P 4 -n 5 bash -c '
+            idx="$1"; tag="$2"; lhs="$3"; rhs="$4"; fn="$5"
+            smt="build/tv/eq_${idx}_${tag}_${fn}.smt2"
+            out_file="build/tv/proof_results/${idx}.status"
+            if ! err=$(kova verify-equiv "$lhs" "$rhs" --fn "$fn" --out "$smt" 2>&1); then
+              printf "FAIL #%s %s/%s: kova verify-equiv failed: %s\n" "$idx" "$tag" "$fn" "$err" > "$out_file"
+              exit 0
+            fi
+            if ! res=$(z3 -T:10 "$smt" 2>&1); then
+              printf "FAIL #%s %s/%s: z3 failed: %s\n" "$idx" "$tag" "$fn" "$res" > "$out_file"
+              exit 0
+            fi
+            if [ "$res" != "unsat" ]; then
+              printf "FAIL #%s %s/%s: %s\n" "$idx" "$tag" "$fn" "$res" > "$out_file"
+            else
+              printf "PASS\n" > "$out_file"
+            fi
+          ' _ < "$JOBS_FILE"
+
+          PASSED=0
+          FAILED=0
+          i=1
+          while [ "$i" -le "$PROOFS" ]; do
+            st_file="${RES_DIR}/${i}.status"
+            if [ ! -f "$st_file" ]; then
+              echo "FAIL #${i}: missing proof result file" >&2
+              FAILED=$((FAILED + 1))
+            else
+              st=$(cat "$st_file")
+              if [ "$st" = "PASS" ]; then
+                PASSED=$((PASSED + 1))
+              else
+                echo "$st" >&2
+                FAILED=$((FAILED + 1))
+              fi
+            fi
+            i=$((i + 1))
+          done
+          if [ "$FAILED" -ne 0 ] || [ "$PASSED" -ne 200 ]; then
+            echo "PROOF AUDIT FAILED: passed=${PASSED}/200 failed=${FAILED}" >&2
+            exit 1
+          fi
+          echo "ALL ${PASSED}/200 ALIVE2 Z3 EQUIVALENCE PROOFS PASSED (100% unsat, 4-way parallel)!"
 
           # 5. Kova Golden Oracle IEEE-754 FP NaN / +-0.0 / Unordered-Flag Runtime Checks
           check_run() {
