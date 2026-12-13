@@ -214,18 +214,6 @@ impl Amd64Lower {
             discard self.write_xmm(ops[1].reg, self.fb.or_i64(lo0, lo1), self.fb.or_i64(hi0, hi1), line, mn)?
             return Ok(true)
         }
-        if mn == "PSLLQ" || mn == "PSRLQ" {
-            if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "PSLLQ/PSRLQ requires 2 operands")) }
-            let amt = self.read_op(ops[0], 8, line, mn)?
-            let (d_lo, d_hi) = self.read_xmm(ops[1].reg, line, mn)?
-            let (r_lo, r_hi) = if mn == "PSLLQ" {
-                (self.fb.shl_i64(d_lo, amt), self.fb.shl_i64(d_hi, amt))
-            } else {
-                (self.fb.lshr_i64(d_lo, amt), self.fb.lshr_i64(d_hi, amt))
-            }
-            discard self.write_xmm(ops[1].reg, r_lo, r_hi, line, mn)?
-            return Ok(true)
-        }
         if mn == "PCMPEQB" {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "PCMPEQB requires 2 operands")) }
             let s = self.read_vec_qwords(ops[0], 2, line, mn)?

@@ -8,7 +8,7 @@ on:
 
 jobs:
   verify-and-test:
-    name: Taut Verify + AOT/Kova/JIT Tests + 173 Alive2 Z3 Proofs (${{ matrix.os }})
+    name: Taut Verify + AOT/Kova/JIT Tests + 185 Alive2 Z3 Proofs (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     strategy:
@@ -45,7 +45,7 @@ jobs:
           taut test . --backend kova
           taut test . --backend jit
 
-      - name: Build CLI & Run 173 Kova Alive2 64-bit Z3 Equivalence Proofs (5 Arches)
+      - name: Build CLI & Run 185 Kova Alive2 64-bit Z3 Equivalence Proofs (5 Arches)
         run: |
           set -euo pipefail
           mkdir -p build/tv
@@ -80,16 +80,16 @@ jobs:
             PROOFS=$((PROOFS + 1))
           }
 
-          # 1. ARM64 & AMD64 == Go Reference + ARM64 == AMD64 (92 proofs: SVE, Raw WORD/BYTE, BMI1/2, AVX-512!)
+          # 1. ARM64 & AMD64 == Go Reference + ARM64 == AMD64 (102 proofs: SVE, Raw WORD/BYTE, BMI1/2, AVX-512, NEON, RCL, PSHUFHW!)
           for fn in ReverseBytes64 RotateLeft64 RotateRight64 Add64Carry Sub64Borrow Min64 Abs64 AtomicXchg64 AtomicXadd64 AtomicCas64 Equal8 Compare8 Xor3_64 Bcax64 Andn64 RawWordRev64 RawWordXor3_64; do
             verify_eq arm64_ref examples/verify_equiv/go_reference.kir build/tv/arm64_tv.kir "$fn"
             verify_eq amd64_ref examples/verify_equiv/go_reference.kir build/tv/amd64_tv.kir "$fn"
             verify_eq arm64_amd64 build/tv/arm64_tv.kir build/tv/amd64_tv.kir "$fn"
           done
-          for fn in AtomicLoad64 Rax1_64 Xar13_64 Extr17_64 Movk64 LdpwSum64 RawWordAdd64 SveRdvlAddvl SvePredAddD SveWhileloSel SveDupLsr SveCntpAll Arm64Bfi Arm64Bfxil Arm64Sbfiz Arm64Ubfxw Arm64CinvEq; do
+          for fn in AtomicLoad64 Rax1_64 Xar13_64 Extr17_64 Movk64 LdpwSum64 RawWordAdd64 SveRdvlAddvl SvePredAddD SveWhileloSel SveDupLsr SveCntpAll Arm64Bfi Arm64Bfxil Arm64Sbfiz Arm64Ubfxw Arm64CinvEq Arm64MaddOrder Arm64CcmpOrder NeonVaddB16 NeonVrev64H8 NeonVzip1B16; do
             verify_eq arm64_ref examples/verify_equiv/go_reference.kir build/tv/arm64_tv.kir "$fn"
           done
-          for fn in TernlogMaj64 TernlogCh64 Rorx19_64 BitTest64 BitSet64 BitReset64 Imul3Const64 Paddd2_64 VpcmpuqEq RawByteAndn64 RawByteRorx19 BmiBlsi64 BmiBlsr64 BmiBlsmsk64 BmiBzhi64 BmiBextr64 BitComp64 ShllPair32 Avx512Kandnot Avx512Vprolq; do
+          for fn in TernlogMaj64 TernlogCh64 Rorx19_64 BitTest64 BitSet64 BitReset64 Imul3Const64 Paddd2_64 VpcmpuqEq RawByteAndn64 RawByteRorx19 BmiBlsi64 BmiBlsr64 BmiBlsmsk64 BmiBzhi64 BmiBextr64 BitComp64 ShllPair32 Avx512Kandnot Avx512Vprolq PsllqSat65 PsralSat65 RclqCount3 PshufhwB1 Avx512Knotw; do
             verify_eq amd64_ref examples/verify_equiv/go_reference.kir build/tv/amd64_tv.kir "$fn"
           done
           for fn in LeadingZeros64 TrailingZeros64 MulHi64 RawWordClz64; do
@@ -107,8 +107,8 @@ jobs:
             verify_eq riscv64_amd64 build/tv/riscv64_tv.kir build/tv/amd64_tv.kir "$fn"
           done
 
-          # 3. ARM32 (ARMv7) == Go 32-bit Reference (25 proofs: BFC/BFI/BFX/BFXU/REVSH/XTAB*/MMUL/Raw WORD REV/REV16!)
-          for fn in ReverseBytes32 RotateRight32 RotateLeft32 Add32Carry Sub32Borrow Min32 Abs32 MulHi32 BitClear32 ShiftAdd32 Equal4 Compare4 Divuhw32 Mulawt32 ScaledMemLoad32 Arm32Bfc Arm32Bfi Arm32Bfx Arm32Bfxu Arm32Revsh Arm32Xtab Arm32Xtabu Arm32Mmul Arm32RawRev Arm32RawRev16; do
+          # 3. ARM32 (ARMv7) == Go 32-bit Reference (27 proofs: BFC/BFI/BFX/BFXU/REVSH/XTAB*/MMUL/Raw WORD REV/REV16/SLL+SRA sat!)
+          for fn in ReverseBytes32 RotateRight32 RotateLeft32 Add32Carry Sub32Borrow Min32 Abs32 MulHi32 BitClear32 ShiftAdd32 Equal4 Compare4 Divuhw32 Mulawt32 ScaledMemLoad32 Arm32Bfc Arm32Bfi Arm32Bfx Arm32Bfxu Arm32Revsh Arm32Xtab Arm32Xtabu Arm32Mmul Arm32RawRev Arm32RawRev16 Arm32SllSat Arm32SraSat; do
             verify_eq arm32_ref examples/verify_equiv/go_reference.kir build/tv/arm_tv.kir "$fn"
           done
 
@@ -123,5 +123,5 @@ jobs:
             verify_eq wasm_amd64 build/tv/wasm_tv.kir build/tv/amd64_tv.kir "$fn"
           done
 
-          echo "ALL ${PROOFS}/173 ALIVE2 Z3 EQUIVALENCE PROOFS PASSED (100% unsat)!"
-          test "$PROOFS" -eq 173
+          echo "ALL ${PROOFS}/185 ALIVE2 Z3 EQUIVALENCE PROOFS PASSED (100% unsat)!"
+          test "$PROOFS" -eq 185

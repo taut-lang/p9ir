@@ -199,8 +199,8 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line Int) Optio
             let vvvv_v = Operand.make_reg(x86_vec_name(vvvv, v_len))
 
             // BMI1 / BMI2 in map 2 (0F 38) & map 3 (0F 3A)
-            if map_id == 2 && pp == 0 && vop == 242 { // ANDN (0F 38 F2)
-                out.push(mk_x86_inst(f"ANDN{sfx}", [vvvv_g, rm_g, reg_g], line, false))
+            if map_id == 2 && pp == 0 && vop == 242 { // ANDN (0F 38 F2): Plan 9 `ANDN rm, vvvv, reg` = (~vvvv) & rm
+                out.push(mk_x86_inst(f"ANDN{sfx}", [rm_g, vvvv_g, reg_g], line, false))
                 continue
             }
             if map_id == 2 && pp == 0 && vop == 245 { // BZHI (0F 38 F5)

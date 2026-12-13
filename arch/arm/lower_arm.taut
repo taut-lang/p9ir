@@ -206,24 +206,38 @@ impl Arm32Lower {
         }
     }
 
+    // ARMv7 register-controlled shift: inspects Rs[7:0]; counts >= 32 saturate
+    // (0 for LSL/LSR, sign-bit fill for ASR; ROR rotates mod 32).
+    fn arm32_shift_sat(inout self, base Int, amt Int, kind ShiftKind) Int {
+        if kind == ShiftKind.Ror {
+            return self.fb.rotr32_in_i64(base, amt)
+        }
+        let z0 = self.fb.const_i64(0)
+        let c32 = self.fb.const_i64(32)
+        let c31 = self.fb.const_i64(31)
+        let amt8 = self.fb.and_i64(amt, self.fb.const_i64(255))
+        let ovf = self.fb.icmp("uge", amt8, c32)
+        let safe_amt = self.fb.select_i64(ovf, c31, amt8)
+        match kind {
+            ShiftKind.Lsl => self.fb.select_i64(ovf, z0, self.fb.shl32_in_i64(base, safe_amt))
+            ShiftKind.Lsr => self.fb.select_i64(ovf, z0, self.fb.lshr32_in_i64(base, safe_amt))
+            ShiftKind.Asr => self.fb.ashr32_in_i64(base, safe_amt)
+            _ => base
+        }
+    }
+
     fn eval_scalar32(inout self, op Operand, line Int, mn Text) Result[Int, P9Error] {
         match op.kind {
             OperandKind.Imm => Ok(self.fb.zext32_i64(self.fb.const_i64(op.imm)))
             OperandKind.Reg => Ok(self.fb.zext32_i64(self.read_gpr(op.reg, line, mn)?))
             OperandKind.RegShift => {
                 let base = self.fb.zext32_i64(self.read_gpr(op.reg, line, mn)?)
-                let amt = if op.reg2.len() > 0 {
-                    self.fb.zext32_i64(self.read_gpr(op.reg2, line, mn)?)
-                } else {
-                    self.fb.const_i64(op.imm)
+                if op.reg2.len() > 0 {
+                    let amt = self.fb.zext32_i64(self.read_gpr(op.reg2, line, mn)?)
+                    return Ok(self.arm32_shift_sat(base, amt, op.shift_kind))
                 }
-                match op.shift_kind {
-                    ShiftKind.Lsl => Ok(self.fb.shl32_in_i64(base, amt))
-                    ShiftKind.Lsr => Ok(self.fb.lshr32_in_i64(base, amt))
-                    ShiftKind.Asr => Ok(self.fb.ashr32_in_i64(base, amt))
-                    ShiftKind.Ror => Ok(self.fb.rotr32_in_i64(base, amt))
-                    _ => Ok(base)
-                }
+                let amt = self.fb.const_i64(op.imm)
+                Ok(self.arm32_shift_sat(base, amt, op.shift_kind))
             }
             OperandKind.FpAddr => {
                 if self.fp_frame_ptr < 0 {
@@ -637,9 +651,9 @@ impl Arm32Lower {
             let amt = self.eval_scalar32(ops[0], line, raw_mn)?
             let src = if nops == 3 { self.eval_scalar32(ops[1], line, raw_mn)? } else { self.fb.zext32_i64(self.read_gpr(dst.reg, line, raw_mn)?) }
             let r = match base {
-                "SLL" => self.fb.shl32_in_i64(src, amt)
-                "SRL" => self.fb.lshr32_in_i64(src, amt)
-                _ => self.fb.ashr32_in_i64(src, amt)
+                "SLL" => self.arm32_shift_sat(src, amt, ShiftKind.Lsl)
+                "SRL" => self.arm32_shift_sat(src, amt, ShiftKind.Lsr)
+                _ => self.arm32_shift_sat(src, amt, ShiftKind.Asr)
             }
             if mods.sets_flags { self.set_flags_logic32(r) }
             discard self.write_gpr(dst.reg, r, line, raw_mn)?

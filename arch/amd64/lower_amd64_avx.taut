@@ -443,29 +443,14 @@ impl Amd64Lower {
             return Ok(true)
         }
         if mn == "ANDNQ" || mn == "ANDNL" {
-            // Plan 9 BMI1: `ANDN src1, src2, dst` => `dst = (~src1) & src2`
+            // Plan 9 BMI1: `ANDN rm, vvvv, dst` encodes `andn dst, vvvv, rm` => `dst = (~vvvv) & rm`
             if nops != 3 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "ANDN requires src1, src2, dst")) }
             let w = if mn == "ANDNL" { 4 } else { 8 }
-            let s1 = self.read_op(ops[0], w, line, mn)?
-            let s2 = self.read_op(ops[1], w, line, mn)?
-            let res = self.mask_width(self.fb.and_i64(self.fb.not_i64(s1), s2), w)
+            let rm_v = self.read_op(ops[0], w, line, mn)?
+            let vvvv_v = self.read_op(ops[1], w, line, mn)?
+            let res = self.mask_width(self.fb.and_i64(self.fb.not_i64(vvvv_v), rm_v), w)
             self.set_flags_logic(res, w)
             discard self.write_op(ops[2], w, res, line, mn)?
-            return Ok(true)
-        }
-        if mn == "RCRQ" || mn == "RCRL" || mn == "RCRW" || mn == "RCRB" {
-            if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "RCR requires count, dst")) }
-            let w = amd64_op_width(mn)
-            let bits = w * 8
-            let dst = self.read_op(ops[1], w, line, mn)?
-            let old_cf = self.fb.load_slot_i64(self.flag_cf)
-            let new_cf = self.fb.and_i64(dst, self.fb.const_i64(1))
-            let res = self.mask_width(
-                self.fb.or_i64(self.fb.lshr_i64_imm(dst, 1), self.fb.shl_i64_imm(old_cf, bits - 1)),
-                w
-            )
-            self.fb.store_slot_i64(self.flag_cf, new_cf)
-            discard self.write_op(ops[1], w, res, line, mn)?
             return Ok(true)
         }
         if mn == "BTQ" || mn == "BTL" || mn == "BTW"
@@ -588,7 +573,9 @@ impl Amd64Lower {
             if dst_k {
                 self.write_k_reg(ops[1].reg, masked)
             } else {
-                discard self.write_op(ops[1], w, masked, line, mn)?
+                // AVX-512 KMOV{B,W,D,Q} k, r32/r64 zero-extends the destination GPR.
+                let dw = if ops[1].kind == OperandKind.Reg { 8 } else { w }
+                discard self.write_op(ops[1], dw, masked, line, mn)?
             }
             return Ok(true)
         }
@@ -746,34 +733,6 @@ impl Amd64Lower {
             }
             return self.write_vec_qwords(dst, res, mn.starts_with("V"), line, mn)
         }
-        if mn == "PSRLL" || mn == "PSLLL" || mn == "PSRLQ" || mn == "PSRAL"
-            || mn == "VPSRLD" || mn == "VPSLLD" || mn == "VPSRLQ" || mn == "VPSLLQ"
-        {
-            let dst = ops[nops - 1]
-            let nq = if dst.kind == OperandKind.Reg
-                && amd64_vec_index(dst.reg) >= 0 { amd64_vec_qwords(dst.reg) } else { 2 }
-            let amt = if ops[0].kind == OperandKind.Imm { self.fb.const_i64(ops[0].imm) } else { self.read_vec_qwords(ops[0], 2, line, mn)?[0] }
-            let src_op = if nops == 3 { ops[1] } else { ops[1] }
-            let src = self.read_vec_qwords(src_op, nq, line, mn)?
-            var res List[Int] = []
-            var q = 0
-            while q < nq {
-                let v = if mn == "PSRLQ" || mn == "VPSRLQ" {
-                    self.fb.lshr_i64(src[q], self.fb.and_i64(amt, self.fb.const_i64(63)))
-                } else if mn == "VPSLLQ" {
-                    self.fb.shl_i64(src[q], self.fb.and_i64(amt, self.fb.const_i64(63)))
-                } else if mn == "PSLLL" || mn == "VPSLLD" {
-                    self.lane32_pair_op(src[q], amt, 3)
-                } else if mn == "PSRAL" {
-                    self.lane32_pair_op(src[q], amt, 5)
-                } else {
-                    self.lane32_pair_op(src[q], amt, 4)
-                }
-                res.push(v)
-                q += 1
-            }
-            return self.write_vec_qwords(dst, res, mn.starts_with("V"), line, mn)
-        }
         if mn == "PSRLDQ" || mn == "PSLLDQ" || mn == "VPSRLDQ" || mn == "VPSLLDQ" || mn == "PALIGNR"
             || mn == "VPALIGNR" {
             let dst = ops[nops - 1]
@@ -882,8 +841,24 @@ impl Amd64Lower {
                         res.push(s0)
                         res.push(s1)
                     }
+                } else if mn == "PSHUFHW" {
+                    // Preserve low 64 bits; shuffle high 4x16-bit words by imm8
+                    let m16 = self.fb.const_i64(65535)
+                    let hi = src[lane + 1]
+                    let hw = [
+                        self.fb.and_i64(hi, m16),
+                        self.fb.and_i64(self.fb.lshr_i64_imm(hi, 16), m16),
+                        self.fb.and_i64(self.fb.lshr_i64_imm(hi, 32), m16),
+                        self.fb.and_i64(self.fb.lshr_i64_imm(hi, 48), m16),
+                    ]
+                    let r0 = hw[imm & 3]
+                    let r1 = self.fb.shl_i64_imm(hw[(imm >> 2) & 3], 16)
+                    let r2 = self.fb.shl_i64_imm(hw[(imm >> 4) & 3], 32)
+                    let r3 = self.fb.shl_i64_imm(hw[(imm >> 6) & 3], 48)
+                    res.push(src[lane])
+                    res.push(self.fb.or_i64(self.fb.or_i64(r0, r1), self.fb.or_i64(r2, r3)))
                 } else {
-                    // 32-bit lane shuffle (PSHUFD/VPSHUFD/SHUFPS/PSHUFHW)
+                    // 32-bit lane shuffle (PSHUFD/VPSHUFD/SHUFPS)
                     let pick_d = [
                         self.fb.zext32_i64(src[lane]),
                         self.fb.lshr_i64_imm(src[lane], 32),
