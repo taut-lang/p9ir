@@ -766,7 +766,7 @@ impl Amd64Lower {
             }
             let src = self.read_vec_qwords(if is_3 { ops[1] } else { dst }, nq, line, mn)?
             let bits = if mn.ends_with("W") { 16 } else if mn.ends_with("Q") { 64 } else { 32 }
-            let is_l = mn.contains("LL")
+            let is_l = mn.contains("SLL")
             let is_a = mn.contains("RA")
             let ovf = self.fb.icmp("uge", cnt, self.fb.const_i64(bits))
             let sh_max = self.fb.const_i64(bits - 1)

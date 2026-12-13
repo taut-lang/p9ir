@@ -453,3 +453,57 @@ TEXT ·Avx512Knotw(SB),NOSPLIT,$0-16
 	KMOVW	K2, AX
 	MOVQ	AX, ret+8(FP)
 	RET
+
+// SSE2 `PSRLL $5, X0` logical RIGHT shift of two 32-bit lanes (Layer-2 regression: must NOT shift left!)
+TEXT ·PsrllRight5(SB),NOSPLIT,$0-16
+	MOVQ	x+0(FP), X0
+	PSRLL	$5, X0
+	MOVQ	X0, AX
+	MOVQ	AX, ret+8(FP)
+	RET
+
+// AVX2 `VPSRLQ $7, X0, X0` logical right shift of 64-bit lane
+TEXT ·VpsrlqRight7(SB),NOSPLIT,$0-16
+	MOVQ	x+0(FP), X0
+	VPSRLQ	$7, X0, X0
+	MOVQ	X0, AX
+	MOVQ	AX, ret+8(FP)
+	RET
+
+// AMD64 SSE2 `MAXSD src, dst` (`dst > src ? dst : src`; returns src on NaN or +/-0.0)
+TEXT ·Amd64MaxsdBits(SB),NOSPLIT,$0-24
+	MOVQ	a+0(FP), AX
+	MOVQ	b+8(FP), BX
+	MOVQ	AX, X0
+	MOVQ	BX, X1
+	MAXSD	X1, X0
+	MOVQ	X0, AX
+	MOVQ	AX, ret+16(FP)
+	RET
+
+// AMD64 SSE2 `MINSD src, dst` (`dst < src ? dst : src`; returns src on NaN or +/-0.0)
+TEXT ·Amd64MinsdBits(SB),NOSPLIT,$0-24
+	MOVQ	a+0(FP), AX
+	MOVQ	b+8(FP), BX
+	MOVQ	AX, X0
+	MOVQ	BX, X1
+	MINSD	X1, X0
+	MOVQ	X0, AX
+	MOVQ	AX, ret+16(FP)
+	RET
+
+// AMD64 SSE2 `UCOMISD src, dst` (`bit0=CF, bit1=ZF`; compares dst vs src; unordered => CF=ZF=1 => 3)
+TEXT ·Amd64UcomisdFlags(SB),NOSPLIT,$0-24
+	MOVQ	a+0(FP), AX
+	MOVQ	b+8(FP), BX
+	MOVQ	AX, X0
+	MOVQ	BX, X1
+	UCOMISD	X1, X0
+	SETCS	R8
+	MOVBQZX	R8, R8
+	SETEQ	R9
+	MOVBQZX	R9, R9
+	SHLQ	$1, R9
+	ORQ	R9, R8
+	MOVQ	R8, ret+16(FP)
+	RET

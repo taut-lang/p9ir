@@ -239,3 +239,73 @@ TEXT ·Arm32SraSat(SB),NOSPLIT,$0-12
 	SRA	R1, R0, R0
 	MOVW	R0, ret+8(FP)
 	RET
+
+// ARM32 `MMULS R0, R1, R2, R0` (ARMv7 SMMLS: `((Ra << 32) - SInt(Rn)*SInt(Rm)) >>> 32`, bit-31 borrow regression!)
+TEXT ·Arm32MmulsBorrow(SB),NOSPLIT,$0-16
+	MOVW	a+0(FP), R0
+	MOVW	b+4(FP), R1
+	MOVW	acc+8(FP), R2
+	MMULS	R0, R1, R2, R0
+	MOVW	R0, ret+12(FP)
+	RET
+
+// ARM32 `MMULA R0, R1, R2, R0` (ARMv7 SMMLA: `((Ra << 32) + SInt(Rn)*SInt(Rm)) >>> 32`)
+TEXT ·Arm32MmulaExact(SB),NOSPLIT,$0-16
+	MOVW	a+0(FP), R0
+	MOVW	b+4(FP), R1
+	MOVW	acc+8(FP), R2
+	MMULA	R0, R1, R2, R0
+	MOVW	R0, ret+12(FP)
+	RET
+
+// ARM32 `MOVW.S R0<<R1, R2` barrel-shifter LSL carry-out (preserves C=1 when R1[7:0]==0!)
+TEXT ·Arm32BarrelLslCarry(SB),NOSPLIT,$0-12
+	MOVW	a+0(FP), R0
+	MOVW	k+4(FP), R1
+	CMP	R0, R0
+	MOVW.S	R0<<R1, R2
+	MOVW	$0, R3
+	ADC	$0, R3, R3
+	MOVW	R3, ret+8(FP)
+	RET
+
+// ARM32 `MOVW.S R0>>R1, R2` barrel-shifter LSR carry-out (preserves C=1 when R1[7:0]==0!)
+TEXT ·Arm32BarrelLsrCarry(SB),NOSPLIT,$0-12
+	MOVW	a+0(FP), R0
+	MOVW	k+4(FP), R1
+	CMP	R0, R0
+	MOVW.S	R0>>R1, R2
+	MOVW	$0, R3
+	ADC	$0, R3, R3
+	MOVW	R3, ret+8(FP)
+	RET
+
+// ARM32 `MOVW.S R0->R1, R2` barrel-shifter ASR carry-out (preserves C=1 when R1[7:0]==0!)
+TEXT ·Arm32BarrelAsrCarry(SB),NOSPLIT,$0-12
+	MOVW	a+0(FP), R0
+	MOVW	k+4(FP), R1
+	CMP	R0, R0
+	MOVW.S	R0->R1, R2
+	MOVW	$0, R3
+	ADC	$0, R3, R3
+	MOVW	R3, ret+8(FP)
+	RET
+
+// ARM32 `MOVW.S R0@>R1, R2` barrel-shifter ROR carry-out (bit 31 of rotated out; preserves C=1 when R1[7:0]==0!)
+TEXT ·Arm32BarrelRorCarry(SB),NOSPLIT,$0-12
+	MOVW	a+0(FP), R0
+	MOVW	k+4(FP), R1
+	CMP	R0, R0
+	MOVW.S	R0@>R1, R2
+	MOVW	$0, R3
+	ADC	$0, R3, R3
+	MOVW	R3, ret+8(FP)
+	RET
+
+// ARM32 `DIVHW R1, R0, R0` hardware signed 32-bit division (b == 0 => 0, INT32_MIN/-1 => 0x80000000)
+TEXT ·Arm32DivhwSafe(SB),NOSPLIT,$0-12
+	MOVW	a+0(FP), R0
+	MOVW	b+4(FP), R1
+	DIVHW	R1, R0, R0
+	MOVW	R0, ret+8(FP)
+	RET

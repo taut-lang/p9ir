@@ -184,6 +184,64 @@ impl KirFuncBuilder {
     pub fn udiv_i64(inout self, a Int, b Int) Int { self.binop("udiv", "i64", a, b) }
     pub fn srem_i64(inout self, a Int, b Int) Int { self.binop("srem", "i64", a, b) }
     pub fn urem_i64(inout self, a Int, b Int) Int { self.binop("urem", "i64", a, b) }
+
+    /// Trap-free 64-bit unsigned division (`b == 0 => div0_val`).
+    pub fn safe_udiv_i64(inout self, a Int, b Int, div0_val Int) Int {
+        let z0 = self.const_i64(0)
+        let c1 = self.const_i64(1)
+        let is_z = self.icmp("eq", b, z0)
+        let safe_b = self.select_i64(is_z, c1, b)
+        let q = self.udiv_i64(a, safe_b)
+        self.select_i64(is_z, div0_val, q)
+    }
+
+    /// Trap-free 64-bit unsigned remainder (`b == 0 => div0_val`).
+    pub fn safe_urem_i64(inout self, a Int, b Int, div0_val Int) Int {
+        let z0 = self.const_i64(0)
+        let c1 = self.const_i64(1)
+        let is_z = self.icmp("eq", b, z0)
+        let safe_b = self.select_i64(is_z, c1, b)
+        let r = self.urem_i64(a, safe_b)
+        self.select_i64(is_z, div0_val, r)
+    }
+
+    /// Trap-free 64-bit signed division (`b == 0 => div0_val`, `INT64_MIN / -1 => ovf_val`).
+    pub fn safe_sdiv_i64(inout self, a Int, b Int, div0_val Int, ovf_val Int) Int {
+        let z0 = self.const_i64(0)
+        let c1 = self.const_i64(1)
+        let m1 = self.const_i64(-1)
+        let imin = self.const_i64(-9223372036854775807 - 1)
+        let is_z = self.icmp("eq", b, z0)
+        let is_min = self.icmp("eq", a, imin)
+        let is_m1 = self.icmp("eq", b, m1)
+        let ovf_i64 = self.and_i64(self.i1_to_i64(is_min), self.i1_to_i64(is_m1))
+        let is_ovf = self.icmp("ne", ovf_i64, z0)
+        let bad_i64 = self.or_i64(self.i1_to_i64(is_z), ovf_i64)
+        let bad = self.icmp("ne", bad_i64, z0)
+        let safe_b = self.select_i64(bad, c1, b)
+        let q = self.sdiv_i64(a, safe_b)
+        let q1 = self.select_i64(is_ovf, ovf_val, q)
+        self.select_i64(is_z, div0_val, q1)
+    }
+
+    /// Trap-free 64-bit signed remainder (`b == 0 => div0_val`, `INT64_MIN % -1 => ovf_val`).
+    pub fn safe_srem_i64(inout self, a Int, b Int, div0_val Int, ovf_val Int) Int {
+        let z0 = self.const_i64(0)
+        let c1 = self.const_i64(1)
+        let m1 = self.const_i64(-1)
+        let imin = self.const_i64(-9223372036854775807 - 1)
+        let is_z = self.icmp("eq", b, z0)
+        let is_min = self.icmp("eq", a, imin)
+        let is_m1 = self.icmp("eq", b, m1)
+        let ovf_i64 = self.and_i64(self.i1_to_i64(is_min), self.i1_to_i64(is_m1))
+        let is_ovf = self.icmp("ne", ovf_i64, z0)
+        let bad_i64 = self.or_i64(self.i1_to_i64(is_z), ovf_i64)
+        let bad = self.icmp("ne", bad_i64, z0)
+        let safe_b = self.select_i64(bad, c1, b)
+        let r = self.srem_i64(a, safe_b)
+        let r1 = self.select_i64(is_ovf, ovf_val, r)
+        self.select_i64(is_z, div0_val, r1)
+    }
     pub fn and_i64(inout self, a Int, b Int) Int { self.binop("and", "i64", a, b) }
     pub fn or_i64(inout self, a Int, b Int) Int { self.binop("or", "i64", a, b) }
     pub fn xor_i64(inout self, a Int, b Int) Int { self.binop("xor", "i64", a, b) }
@@ -742,6 +800,39 @@ impl KirFuncBuilder {
         let v = self.fresh_val()
         self.push_line(f"    %v{v} = fcmp.{pred}.i1 %v{fa}, %v{fb}\n")
         v
+    }
+
+    /// Returns i64 `1` iff either f64 operand is NaN (`!(a == a && b == b)`), else `0`.
+    pub fn fp_uno_i64_f64(inout self, a_bits Int, b_bits Int) Int {
+        let a_ord = self.i1_to_i64(self.fp_cmp_f64("oeq", a_bits, a_bits))
+        let b_ord = self.i1_to_i64(self.fp_cmp_f64("oeq", b_bits, b_bits))
+        let both_ord = self.and_i64(a_ord, b_ord)
+        self.xor_i64(both_ord, self.const_i64(1))
+    }
+
+    /// Returns i64 `1` iff either f32 operand is NaN (`!(a == a && b == b)`), else `0`.
+    pub fn fp_uno_i64_f32(inout self, a_bits Int, b_bits Int) Int {
+        let a_ord = self.i1_to_i64(self.fp_cmp_f32("oeq", a_bits, a_bits))
+        let b_ord = self.i1_to_i64(self.fp_cmp_f32("oeq", b_bits, b_bits))
+        let both_ord = self.and_i64(a_ord, b_ord)
+        self.xor_i64(both_ord, self.const_i64(1))
+    }
+
+    /// IEEE-754-2019 / ARMv8 `FMAXD`/`FMIND` (NaN-propagating and `+0.0 > -0.0`).
+    pub fn fp_arm_minmax_f64(inout self, a_bits Int, b_bits Int, is_max Bool) Int {
+        let z0 = self.const_i64(0)
+        let uno = self.fp_uno_i64_f64(a_bits, b_bits)
+        let any_nan = self.icmp("ne", uno, z0)
+        let nan_v = self.fp_binop_f64("fadd", a_bits, b_bits)
+        let az = self.i1_to_i64(self.fp_cmp_f64("oeq", a_bits, z0))
+        let bz = self.i1_to_i64(self.fp_cmp_f64("oeq", b_bits, z0))
+        let both_z_i64 = self.and_i64(az, bz)
+        let both_z = self.icmp("ne", both_z_i64, z0)
+        let zero_v = if is_max { self.and_i64(a_bits, b_bits) } else { self.or_i64(a_bits, b_bits) }
+        let cmp = self.fp_cmp_f64(if is_max { "ogt" } else { "olt" }, a_bits, b_bits)
+        let ord_v = self.select_i64(cmp, a_bits, b_bits)
+        let non_nan = self.select_i64(both_z, zero_v, ord_v)
+        self.select_i64(any_nan, nan_v, non_nan)
     }
 
     pub fn fp_unary_f64(inout self, intrin_nm Text, a_bits Int) Int {
