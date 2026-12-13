@@ -371,13 +371,12 @@ impl Amd64Lower {
             return Ok(true)
         }
         if mn == "PUSHAL" || mn == "POPAL" {
-            let regs = [0, 1, 2, 3, 4, 5, 6, 7]
             if mn == "PUSHAL" {
                 let sp = self.fb.sub_i64(self.fb.load_slot_i64(self.gpr_slots[4]), self.fb.const_i64(32))
                 self.fb.store_slot_i64(self.gpr_slots[4], sp)
                 var ri = 0
                 while ri < 8 {
-                    let v = self.fb.load_slot_i64(self.gpr_slots[regs[ri]])
+                    let v = self.fb.load_slot_i64(self.gpr_slots[ri])
                     self.fb.store_mem_i64(self.fb.add_i64(sp, self.fb.const_i64((7 - ri) * 4)), v, 4)
                     ri += 1
                 }
@@ -385,9 +384,9 @@ impl Amd64Lower {
                 let sp = self.fb.load_slot_i64(self.gpr_slots[4])
                 var ri = 0
                 while ri < 8 {
-                    if regs[ri] != 4 {
+                    if ri != 4 {
                         let v = self.fb.load_mem_i64(self.fb.add_i64(sp, self.fb.const_i64((7 - ri) * 4)), 4, false)
-                        self.write_gpr_idx(regs[ri], 4, false, v)
+                        self.write_gpr_idx(ri, 4, false, v)
                     }
                     ri += 1
                 }

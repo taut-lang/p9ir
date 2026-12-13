@@ -2,7 +2,7 @@
 
 **`p9ir`** (`github.com/taut-lang/p9ir`) is a standalone, formally verified, **100% Pure-Taut** translator that lowers Go Plan 9 `.s` assembly across **all 5 core Go architectures (`arm64`, `amd64`/`386`, `riscv64`, `arm`, `wasm`)** directly to **Kova KIR v0.1** SSA IR — achieving **100.0% whole-file, mnemonic, and `(opcode, operand-shape)` format coverage across Go 1.24, 1.25, 1.26, and 1.27 standard libraries (`1,159 / 1,159` `.s` files, `313,869 / 313,869` instructions)** AND **100.0% (`8 / 8` files, `372 / 372` formats, `3,088 / 3,088` instructions)** on the `cpunion/p9ir` conformance suite, with **zero external assembler (`gas`/`clang`/`masm`)**, **zero `.c` files**, **zero Python scripts**, and **200 Kova Alive2 64-bit Z3 bit-exact equivalence proofs (`kova verify-equiv`)** against pure-Go reference implementations and across architectures.
 
-Designed as both a standalone CLI (`p9ir translate`, `p9ir check`, `p9ir scan`) and a reusable multi-package Taut library dependency for [`taut-lang/plumb`](https://github.com/taut-lang/plumb).
+Designed as both a standalone CLI (`p9ir translate`, `p9ir check`, `p9ir scan`) and a reusable multi-package Taut library dependency for [`taut-lang/gantry`](https://github.com/taut-lang/gantry).
 
 ---
 
@@ -50,7 +50,7 @@ Every supported instruction across all 6 targets is described once in `lookup_op
 - Exact condition-flag read/write bitmasks (`FL_Z`, `FL_N`, `FL_C`, `FL_V`, `FL_ALL`)
 - Required ISA `CpuFeature` bitmask (`FEAT_ATOMICS`, `FEAT_FP`, `FEAT_SIMD128`, `FEAT_AVX2`, `FEAT_AVX512`, `FEAT_BMI`, `FEAT_CRYPTO`, `FEAT_RVV`, `FEAT_ZBB`, `FEAT_SVE`)
 
-Any unimplemented future or privileged-env instruction (e.g., `SM4E`, `TDPBF16PS`, `FLDENV`/`FSTENV`/`FSAVE`/`FRSTOR`) fails closed with a structured `Err(P9Error { kind = UnsupportedOp, file, line, mnemonic, message })` (CLI exit code `2`) so compilers like `plumb` fall back cleanly to Go's `*_generic.go` implementations.
+Any unimplemented future or privileged-env instruction (e.g., `SM4E`, `TDPBF16PS`, `FLDENV`/`FSTENV`/`FSAVE`/`FRSTOR`) fails closed with a structured `Err(P9Error { kind = UnsupportedOp, file, line, mnemonic, message })` (CLI exit code `2`) so compilers like `gantry` fall back cleanly to Go's `*_generic.go` implementations.
 
 ---
 
@@ -126,7 +126,7 @@ kova verify-equiv examples/verify_equiv/go_reference.kir riscv64_tv.kir --fn Com
 z3 eq.smt2   # -> unsat (proved equivalent for all 2^64 inputs & heap bytes!)
 ```
 
-### Taut Library Dependency (e.g., in `taut-lang/plumb`)
+### Taut Library Dependency (e.g., in `taut-lang/gantry`)
 ```toml
 # taut.toml
 [dependencies]

@@ -105,13 +105,8 @@ pure fn parse_uint_radix(s Text, start Int, radix Int) Int {
         } else if radix == 8 {
             acc = (acc << 3) | d
         } else {
-            // Safe 64-bit decimal accumulation (wraps cleanly for 2^63..2^64-1 literals)
-            let hi = (acc >> 32) & 4294967295
-            let lo = acc & 4294967295
-            let lo2 = lo * 10 + d
-            let carry = (lo2 >> 32) & 4294967295
-            let hi2 = (hi * 10 + carry) & 4294967295
-            acc = (hi2 << 32) | (lo2 & 4294967295)
+            // Two's-complement 64-bit wrapping decimal accumulation (2^63..2^64-1 literals)
+            acc = wrapping { acc * 10 + d }
         }
         i += 1
     }

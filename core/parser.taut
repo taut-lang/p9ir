@@ -1046,35 +1046,19 @@ impl Parser {
 }
 
 pure fn wrap_add64(a Int, b Int) Int {
-    let lo = (a & 4294967295) + (b & 4294967295)
-    let hi = (((a >> 32) & 4294967295) + ((b >> 32) & 4294967295) + ((lo >> 32) & 1)) & 4294967295
-    (hi << 32) | (lo & 4294967295)
+    wrapping { a + b }
 }
 
 pure fn wrap_neg64(x Int) Int {
-    wrap_add64(x ^ -1, 1)
+    wrapping { -x }
 }
 
 pure fn wrap_sub64(a Int, b Int) Int {
-    wrap_add64(a, wrap_neg64(b))
+    wrapping { a - b }
 }
 
 pure fn wrap_mul64(a Int, b Int) Int {
-    // 100% overflow-free 64-bit wrapping multiply via 16-bit unsigned limbs (max product < 2^32 << 2^63)
-    var acc = 0
-    var i = 0
-    while i < 4 {
-        let ai = (a >> (i * 16)) & 65535
-        var j = 0
-        while j < 4 - i {
-            let bj = (b >> (j * 16)) & 65535
-            let prod = ai * bj
-            acc = wrap_add64(acc, prod << ((i + j) * 16))
-            j += 1
-        }
-        i += 1
-    }
-    acc
+    wrapping { a * b }
 }
 
 pure fn lookup_known_const(name Text) Int {
