@@ -390,7 +390,7 @@ impl Arm64Lower {
             return Ok(true)
         }
         if mn == "CCMP" || mn == "CCMPW" {
-            // Plan 9 ARM64: `CCMP cond, s1, s2, $nzcv` -> if cond: CMP(s1, s2), else NZCV = nzcv
+            // Go Plan 9 ARM64: `CCMP cond, Rn, Rm, $nzcv` encodes `ccmp Rn, Rm, #nzcv, cond` (computes Rn - Rm!)
             if nops != 4 {
                 return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "CCMP requires cond, s1, s2, $nzcv"))
             }
@@ -402,13 +402,17 @@ impl Arm64Lower {
                 s1 = self.fb.zext32_i64(s1)
                 s2 = self.fb.zext32_i64(s2)
             }
-            let diff = self.fb.sub_i64(s2, s1)
+            let diff = self.fb.sub_i64(s1, s2)
             let z0 = self.fb.const_i64(0)
-            let cmp_z = self.fb.i1_to_i64(self.fb.icmp("eq", if is32 { self.fb.zext32_i64(diff) } else { diff }, z0))
-            let cmp_n = self.fb.i1_to_i64(self.fb.icmp("slt", if is32 { self.fb.sext32_i64(diff) } else { diff }, z0))
-            let cmp_c = self.fb.i1_to_i64(self.fb.icmp("uge", s2, s1))
+            let diff_z = if is32 { self.fb.zext32_i64(diff) } else { diff }
+            let diff_s = if is32 { self.fb.sext32_i64(diff) } else { diff }
+            let s1_s = if is32 { self.fb.sext32_i64(s1) } else { s1 }
+            let s2_s = if is32 { self.fb.sext32_i64(s2) } else { s2 }
+            let cmp_z = self.fb.i1_to_i64(self.fb.icmp("eq", diff_z, z0))
+            let cmp_n = self.fb.i1_to_i64(self.fb.icmp("slt", diff_s, z0))
+            let cmp_c = self.fb.i1_to_i64(self.fb.icmp("uge", s1, s2))
             let cmp_v = self.fb.i1_to_i64(
-                self.fb.icmp("slt", self.fb.and_i64(self.fb.xor_i64(s2, s1), self.fb.xor_i64(s2, diff)), z0)
+                self.fb.icmp("slt", self.fb.and_i64(self.fb.xor_i64(s1_s, s2_s), self.fb.xor_i64(s1_s, diff_s)), z0)
             )
             let nzcv = ops[3].imm
             let fn_v = self.fb.const_i64((nzcv >> 3) & 1)
@@ -603,7 +607,28 @@ impl Arm64Lower {
         if mn == "VREV64" {
             if nops != 2 { return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VREV64 requires 2 vec ops")) }
             let (lo, hi) = self.read_vec(ops[0].reg)?
-            discard self.write_vec(ops[1].reg, self.fb.bswap64(lo), self.fb.bswap64(hi))?
+            let arr = ops[0].arrange
+            if arr.starts_with("S") {
+                let c32 = self.fb.const_i64(32)
+                let r_lo = self.fb.rotr64(lo, c32)
+                let r_hi = self.fb.rotr64(hi, c32)
+                discard self.write_vec(ops[1].reg, r_lo, r_hi)?
+            } else if arr.starts_with("H") {
+                let m16 = self.fb.const_i64(65535)
+                let lo0 = self.fb.shl_i64_imm(self.fb.and_i64(lo, m16), 48)
+                let lo1 = self.fb.shl_i64_imm(self.fb.and_i64(self.fb.lshr_i64_imm(lo, 16), m16), 32)
+                let lo2 = self.fb.shl_i64_imm(self.fb.and_i64(self.fb.lshr_i64_imm(lo, 32), m16), 16)
+                let lo3 = self.fb.and_i64(self.fb.lshr_i64_imm(lo, 48), m16)
+                let r_lo = self.fb.or_i64(self.fb.or_i64(lo0, lo1), self.fb.or_i64(lo2, lo3))
+                let hi0 = self.fb.shl_i64_imm(self.fb.and_i64(hi, m16), 48)
+                let hi1 = self.fb.shl_i64_imm(self.fb.and_i64(self.fb.lshr_i64_imm(hi, 16), m16), 32)
+                let hi2 = self.fb.shl_i64_imm(self.fb.and_i64(self.fb.lshr_i64_imm(hi, 32), m16), 16)
+                let hi3 = self.fb.and_i64(self.fb.lshr_i64_imm(hi, 48), m16)
+                let r_hi = self.fb.or_i64(self.fb.or_i64(hi0, hi1), self.fb.or_i64(hi2, hi3))
+                discard self.write_vec(ops[1].reg, r_lo, r_hi)?
+            } else {
+                discard self.write_vec(ops[1].reg, self.fb.bswap64(lo), self.fb.bswap64(hi))?
+            }
             return Ok(true)
         }
         if mn == "VEXT" {
@@ -660,8 +685,47 @@ impl Arm64Lower {
                 }
                 return Ok(true)
             }
+            let na = if mn == "VZIP1" { n0 } else { n1 }
+            let ma = if mn == "VZIP1" { m0 } else { m1 }
+            if arr.starts_with("B") {
+                let m8 = self.fb.const_i64(255)
+                var out_lo = self.fb.const_i64(0)
+                var out_hi = self.fb.const_i64(0)
+                var i = 0
+                while i < 4 {
+                    let bn = self.fb.and_i64(self.fb.lshr_i64_imm(na, i * 8), m8)
+                    let bm = self.fb.and_i64(self.fb.lshr_i64_imm(ma, i * 8), m8)
+                    out_lo = self.fb.or_i64(out_lo, self.fb.shl_i64_imm(bn, i * 16))
+                    out_lo = self.fb.or_i64(out_lo, self.fb.shl_i64_imm(bm, i * 16 + 8))
+                    let bn2 = self.fb.and_i64(self.fb.lshr_i64_imm(na, (i + 4) * 8), m8)
+                    let bm2 = self.fb.and_i64(self.fb.lshr_i64_imm(ma, (i + 4) * 8), m8)
+                    out_hi = self.fb.or_i64(out_hi, self.fb.shl_i64_imm(bn2, i * 16))
+                    out_hi = self.fb.or_i64(out_hi, self.fb.shl_i64_imm(bm2, i * 16 + 8))
+                    i += 1
+                }
+                discard self.write_vec(ops[2].reg, out_lo, out_hi)?
+                return Ok(true)
+            }
+            if arr.starts_with("H") {
+                let m16 = self.fb.const_i64(65535)
+                var out_lo = self.fb.const_i64(0)
+                var out_hi = self.fb.const_i64(0)
+                var i = 0
+                while i < 2 {
+                    let hn = self.fb.and_i64(self.fb.lshr_i64_imm(na, i * 16), m16)
+                    let hm = self.fb.and_i64(self.fb.lshr_i64_imm(ma, i * 16), m16)
+                    out_lo = self.fb.or_i64(out_lo, self.fb.shl_i64_imm(hn, i * 32))
+                    out_lo = self.fb.or_i64(out_lo, self.fb.shl_i64_imm(hm, i * 32 + 16))
+                    let hn2 = self.fb.and_i64(self.fb.lshr_i64_imm(na, (i + 2) * 16), m16)
+                    let hm2 = self.fb.and_i64(self.fb.lshr_i64_imm(ma, (i + 2) * 16), m16)
+                    out_hi = self.fb.or_i64(out_hi, self.fb.shl_i64_imm(hn2, i * 32))
+                    out_hi = self.fb.or_i64(out_hi, self.fb.shl_i64_imm(hm2, i * 32 + 16))
+                    i += 1
+                }
+                discard self.write_vec(ops[2].reg, out_lo, out_hi)?
+                return Ok(true)
+            }
             // S4 interleave: VZIP1 -> (n[0], m[0], n[1], m[1]); VZIP2 -> (n[2], m[2], n[3], m[3])
-            let (na, ma) = if mn == "VZIP1" { (n0, m0) } else { (n1, m1) }
             let n_lo = self.fb.zext32_i64(na)
             let n_hi = self.fb.lshr_i64_imm(na, 32)
             let m_lo = self.fb.zext32_i64(ma)

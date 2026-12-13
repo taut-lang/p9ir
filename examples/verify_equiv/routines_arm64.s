@@ -356,3 +356,54 @@ TEXT ·Arm64CinvEq(SB),NOSPLIT,$0-32
 	CINV	EQ, R2, R0
 	MOVD	R0, ret+24(FP)
 	RET
+
+// ARM64 `MADD Rm, Ra, Rn, Rd` => `Ra + Rn*Rm` (Z3 cross-impl regression)
+TEXT ·Arm64MaddOrder(SB),NOSPLIT,$0-32
+	MOVD	a+0(FP), R0
+	MOVD	b+8(FP), R1
+	MOVD	c+16(FP), R2
+	MADD	R0, R2, R1, R0
+	MOVD	R0, ret+24(FP)
+	RET
+
+// ARM64 `CCMP cond, Rn, Rm, $nzcv` => `Rn - Rm` (Z3 cross-impl regression)
+TEXT ·Arm64CcmpOrder(SB),NOSPLIT,$0-32
+	MOVD	a+0(FP), R0
+	MOVD	b+8(FP), R1
+	MOVD	c+16(FP), R2
+	CMP	R1, R0
+	CCMP	EQ, R2, R0, $0
+	CSET	LT, R0
+	MOVD	R0, ret+24(FP)
+	RET
+
+// ARM64 NEON `VADD V1.B16, V0.B16, V0.B16` exact 8-bit lane add (Z3 cross-impl regression)
+TEXT ·NeonVaddB16(SB),NOSPLIT,$0-24
+	MOVD	a+0(FP), R0
+	MOVD	b+8(FP), R1
+	VMOV	R0, V0.D[0]
+	VMOV	R1, V1.D[0]
+	VADD	V1.B16, V0.B16, V0.B16
+	VMOV	V0.D[0], R0
+	MOVD	R0, ret+16(FP)
+	RET
+
+// ARM64 NEON `VREV64 V0.H8, V0.H8` halfword reversal (Z3 cross-impl regression)
+TEXT ·NeonVrev64H8(SB),NOSPLIT,$0-16
+	MOVD	x+0(FP), R0
+	VMOV	R0, V0.D[0]
+	VREV64	V0.H8, V0.H8
+	VMOV	V0.D[0], R0
+	MOVD	R0, ret+8(FP)
+	RET
+
+// ARM64 NEON `VZIP1 V1.B16, V0.B16, V0.B16` byte interleave (Z3 cross-impl regression)
+TEXT ·NeonVzip1B16(SB),NOSPLIT,$0-24
+	MOVD	a+0(FP), R0
+	MOVD	b+8(FP), R1
+	VMOV	R0, V0.D[0]
+	VMOV	R1, V1.D[0]
+	VZIP1	V1.B16, V0.B16, V0.B16
+	VMOV	V0.D[0], R0
+	MOVD	R0, ret+16(FP)
+	RET

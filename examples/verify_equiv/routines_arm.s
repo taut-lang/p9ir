@@ -223,3 +223,19 @@ TEXT ·Arm32RawRev16(SB),NOSPLIT,$0-8
 	WORD	$0xe6bf0fb0
 	MOVW	R0, ret+4(FP)
 	RET
+
+// ARM32 `SLL R1, R0, R0` with ARMv7 Rs[7:0] >= 32 saturation (Z3 cross-impl regression)
+TEXT ·Arm32SllSat(SB),NOSPLIT,$0-12
+	MOVW	a+0(FP), R0
+	MOVW	k+4(FP), R1
+	SLL	R1, R0, R0
+	MOVW	R0, ret+8(FP)
+	RET
+
+// ARM32 `SRA R1, R0, R0` with ARMv7 Rs[7:0] >= 32 saturation (Z3 cross-impl regression)
+TEXT ·Arm32SraSat(SB),NOSPLIT,$0-12
+	MOVW	a+0(FP), R0
+	MOVW	k+4(FP), R1
+	SRA	R1, R0, R0
+	MOVW	R0, ret+8(FP)
+	RET

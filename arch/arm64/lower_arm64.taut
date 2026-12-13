@@ -897,12 +897,13 @@ impl Arm64Lower {
             return Ok(true)
         }
         if mn == "MADD" || mn == "MSUB" {
+            // Go Plan 9 ARM64: `MADD Rm, Ra, Rn, Rd` encodes `madd Rd, Rn, Rm, Ra` => `Ra + Rn*Rm`
             if nops != 4 || ops[3].kind != core.OperandKind.Reg {
                 return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "MADD/MSUB requires 4 operands"))
             }
             let rm = self.eval_scalar_op(ops[0], line, mn)?
-            let rn = self.eval_scalar_op(ops[1], line, mn)?
-            let ra = self.eval_scalar_op(ops[2], line, mn)?
+            let ra = self.eval_scalar_op(ops[1], line, mn)?
+            let rn = self.eval_scalar_op(ops[2], line, mn)?
             let prod = self.fb.mul_i64(rn, rm)
             let res = if mn == "MADD" { self.fb.add_i64(ra, prod) } else { self.fb.sub_i64(ra, prod) }
             discard self.write_gpr(ops[3].reg, res)?
@@ -1273,6 +1274,25 @@ pub fn lower_arm64_func(
     fb.store_slot_i64(flag_z, z0)
     fb.store_slot_i64(flag_c, z0)
     fb.store_slot_i64(flag_v, z0)
+    var uses_vec = false
+    var vi_chk = 0
+    while vi_chk < len(td.items) && !uses_vec {
+        if td.items[vi_chk].kind == core.AsmItemKind.Inst {
+            let imn = td.items[vi_chk].inst.mnemonic
+            if imn.starts_with("V") || imn.starts_with("AES") || imn.starts_with("SHA") || imn.starts_with("PMULL") {
+                uses_vec = true
+            }
+        }
+        vi_chk += 1
+    }
+    if uses_vec {
+        var vz = 0
+        while vz < 32 {
+            fb.store_slot_i64(vec_lo[vz], z0)
+            fb.store_slot_i64(vec_hi[vz], z0)
+            vz += 1
+        }
+    }
 
     if sig.abi == core.GoAbi.Abi0 {
         pi = 0

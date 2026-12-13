@@ -197,11 +197,11 @@ TEXT ·TernlogCh64(SB),NOSPLIT,$0-32
 	MOVQ	AX, ret+24(FP)
 	RET
 
-// BMI1 ANDNQ: (~a) & b (proved == ARM64 BIC == RV64 Zbb ANDN == Wasm!)
+// BMI1 ANDNQ: `ANDNQ rm, vvvv, dst` => `(~vvvv) & rm` = `(~a) & b` (proved == ARM64 BIC == RV64 Zbb ANDN == Wasm!)
 TEXT ·Andn64(SB),NOSPLIT,$0-24
 	MOVQ	a+0(FP), AX
 	MOVQ	b+8(FP), CX
-	ANDNQ	AX, CX, AX
+	ANDNQ	CX, AX, AX
 	MOVQ	AX, ret+16(FP)
 	RET
 
@@ -405,5 +405,51 @@ TEXT ·Avx512Vpopcntq(SB),NOSPLIT,$0-16
 	MOVQ	x+0(FP), X0
 	VPOPCNTQ	X0, X1
 	MOVQ	X1, AX
+	MOVQ	AX, ret+8(FP)
+	RET
+
+// SSE2 `PSLLQ $65` saturates to 0 (Z3 cross-impl regression)
+TEXT ·PsllqSat65(SB),NOSPLIT,$0-16
+	MOVQ	x+0(FP), X0
+	PSLLQ	$65, X0
+	MOVQ	X0, AX
+	MOVQ	AX, ret+8(FP)
+	RET
+
+// SSE2 `PSRAL $65` saturates each 32-bit lane to sign bit (Z3 cross-impl regression)
+TEXT ·PsralSat65(SB),NOSPLIT,$0-16
+	MOVQ	x+0(FP), X0
+	PSRAL	$65, X0
+	MOVQ	X0, AX
+	MOVQ	AX, ret+8(FP)
+	RET
+
+// x86 `STC; RCLQ $3, AX` arbitrary-count 65-bit rotate through CF (Z3 cross-impl regression)
+TEXT ·RclqCount3(SB),NOSPLIT,$0-16
+	MOVQ	x+0(FP), AX
+	STC
+	RCLQ	$3, AX
+	MOVQ	AX, ret+8(FP)
+	RET
+
+// SSE2 `PSHUFHW $0xb1` high-quadword 16-bit shuffle preserving low 64 bits
+TEXT ·PshufhwB1(SB),NOSPLIT,$0-24
+	MOVQ	a+0(FP), AX
+	MOVQ	b+8(FP), CX
+	MOVQ	AX, X0
+	PINSRQ	$1, CX, X0
+	PSHUFHW	$0xb1, X0, X0
+	PEXTRQ	$0, X0, AX
+	PEXTRQ	$1, X0, CX
+	XORQ	CX, AX
+	MOVQ	AX, ret+16(FP)
+	RET
+
+// AVX-512 `KMOVW` + `KNOTW` 16-bit opmask zero-extension
+TEXT ·Avx512Knotw(SB),NOSPLIT,$0-16
+	MOVQ	a+0(FP), AX
+	KMOVW	AX, K1
+	KNOTW	K1, K2
+	KMOVW	K2, AX
 	MOVQ	AX, ret+8(FP)
 	RET

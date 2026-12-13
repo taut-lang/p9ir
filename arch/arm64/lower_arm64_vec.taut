@@ -441,13 +441,48 @@ impl Arm64Lower {
             let (a_lo, a_hi) = self.read_vec(ops[0].reg)?
             let (b_lo, b_hi) = if nops == 3 { self.read_vec(ops[1].reg)? } else { self.read_vec(dst.reg)? }
             let arr = if ops[0].kind == core.OperandKind.VecReg { ops[0].arrange } else { "D" }
-            if arr == "S4" {
+            if arr.starts_with("B") {
+                // Exact SWAR 8-bit lane-wise add (zero carry bleed across bytes)
+                let k7f = self.fb.const_i64(9187201950435737471)  // 0x7F7F7F7F7F7F7F7F
+                let k80 = self.fb.const_i64(-9187201950435737472) // 0x8080808080808080
+                let lo_s = self.fb.add_i64(self.fb.and_i64(a_lo, k7f), self.fb.and_i64(b_lo, k7f))
+                let lo_r = self.fb.xor_i64(lo_s, self.fb.and_i64(self.fb.xor_i64(a_lo, b_lo), k80))
+                let hi_r = if arr == "B16" {
+                    let hi_s = self.fb.add_i64(self.fb.and_i64(a_hi, k7f), self.fb.and_i64(b_hi, k7f))
+                    self.fb.xor_i64(hi_s, self.fb.and_i64(self.fb.xor_i64(a_hi, b_hi), k80))
+                } else {
+                    self.fb.const_i64(0)
+                }
+                discard self.write_vec(dst.reg, lo_r, hi_r)?
+                return Ok(true)
+            }
+            if arr.starts_with("H") {
+                // Exact SWAR 16-bit lane-wise add (zero carry bleed across halfwords)
+                let k7f = self.fb.const_i64(9223231297218904063)  // 0x7FFF7FFF7FFF7FFF
+                let k80 = self.fb.const_i64(-9223231297218904064) // 0x8000800080008000
+                let lo_s = self.fb.add_i64(self.fb.and_i64(a_lo, k7f), self.fb.and_i64(b_lo, k7f))
+                let lo_r = self.fb.xor_i64(lo_s, self.fb.and_i64(self.fb.xor_i64(a_lo, b_lo), k80))
+                let hi_r = if arr == "H8" {
+                    let hi_s = self.fb.add_i64(self.fb.and_i64(a_hi, k7f), self.fb.and_i64(b_hi, k7f))
+                    self.fb.xor_i64(hi_s, self.fb.and_i64(self.fb.xor_i64(a_hi, b_hi), k80))
+                } else {
+                    self.fb.const_i64(0)
+                }
+                discard self.write_vec(dst.reg, lo_r, hi_r)?
+                return Ok(true)
+            }
+            if arr == "S4" || arr == "S2" {
                 let m32 = self.fb.const_i64(4294967295)
                 let lo0 = self.fb.and_i64(self.fb.add_i64(a_lo, b_lo), m32)
                 let lo1 = self.fb.shl_i64_imm(self.fb.add_i64(self.fb.lshr_i64_imm(a_lo, 32), self.fb.lshr_i64_imm(b_lo, 32)), 32)
-                let hi0 = self.fb.and_i64(self.fb.add_i64(a_hi, b_hi), m32)
-                let hi1 = self.fb.shl_i64_imm(self.fb.add_i64(self.fb.lshr_i64_imm(a_hi, 32), self.fb.lshr_i64_imm(b_hi, 32)), 32)
-                discard self.write_vec(dst.reg, self.fb.or_i64(lo0, lo1), self.fb.or_i64(hi0, hi1))?
+                let hi_r = if arr == "S4" {
+                    let hi0 = self.fb.and_i64(self.fb.add_i64(a_hi, b_hi), m32)
+                    let hi1 = self.fb.shl_i64_imm(self.fb.add_i64(self.fb.lshr_i64_imm(a_hi, 32), self.fb.lshr_i64_imm(b_hi, 32)), 32)
+                    self.fb.or_i64(hi0, hi1)
+                } else {
+                    self.fb.const_i64(0)
+                }
+                discard self.write_vec(dst.reg, self.fb.or_i64(lo0, lo1), hi_r)?
                 return Ok(true)
             }
             let r_lo = self.fb.add_i64(a_lo, b_lo)
@@ -460,6 +495,14 @@ impl Arm64Lower {
                 return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VREV32 requires 2 operands"))
             }
             let (lo, hi) = self.read_vec(ops[0].reg)?
+            if ops[0].arrange.starts_with("H") {
+                // Swap pairs of 16-bit halfwords within each 32-bit lane
+                let m = self.fb.const_i64(281470681808895) // 0x0000FFFF0000FFFF
+                let r_lo = self.fb.or_i64(self.fb.shl_i64_imm(self.fb.and_i64(lo, m), 16), self.fb.and_i64(self.fb.lshr_i64_imm(lo, 16), m))
+                let r_hi = self.fb.or_i64(self.fb.shl_i64_imm(self.fb.and_i64(hi, m), 16), self.fb.and_i64(self.fb.lshr_i64_imm(hi, 16), m))
+                discard self.write_vec(ops[1].reg, r_lo, r_hi)?
+                return Ok(true)
+            }
             let r_lo = self.neon_rev32_64(lo)
             let r_hi = self.neon_rev32_64(hi)
             discard self.write_vec(ops[1].reg, r_lo, r_hi)?

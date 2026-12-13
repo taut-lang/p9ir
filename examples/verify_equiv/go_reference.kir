@@ -1331,3 +1331,214 @@ bb0(i64 %x):
     %r = and.i64 %se, %m32
     ret %r
 }
+
+// =============================================================================
+// Cross-Implementation Z3 Bug-Hunt Regression Proofs (+12 -> 185 total proofs)
+// =============================================================================
+
+// AMD64 `PSLLQ $65` saturates to 0 (never wraps mod 64!)
+fn @PsllqSat65(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %z = const.i64 0
+    ret %z
+}
+
+// AMD64 `PSRAL $65` saturates each 32-bit lane to sign bit (0 or 0xFFFFFFFF)
+fn @PsralSat65(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %c31 = const.i64 31
+    %c32 = const.i64 32
+    %m32 = const.i64 4294967295
+    %t0 = trunc.i32 %x
+    %s0 = sext.i64 %t0
+    %a0 = ashr.i64 %s0, %c31
+    %l0 = and.i64 %a0, %m32
+    %hi = lshr.i64 %x, %c32
+    %t1 = trunc.i32 %hi
+    %s1 = sext.i64 %t1
+    %a1 = ashr.i64 %s1, %c31
+    %m1 = and.i64 %a1, %m32
+    %l1 = shl.i64 %m1, %c32
+    %r = or.i64 %l0, %l1
+    ret %r
+}
+
+// AMD64 `STC; RCLQ $3, AX` -> 65-bit {CF=1, x} rotated left by 3
+fn @RclqCount3(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %c3 = const.i64 3
+    %c4 = const.i64 4
+    %c62 = const.i64 62
+    %lo = shl.i64 %x, %c3
+    %hi = lshr.i64 %x, %c62
+    %r0 = or.i64 %lo, %c4
+    %r = or.i64 %r0, %hi
+    ret %r
+}
+
+// AMD64 `PSHUFHW $0xb1`: preserves low 64 bits; swaps adjacent 16-bit pairs in high 64 bits
+fn @PshufhwB1(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %m16 = const.i64 65535
+    %c16 = const.i64 16
+    %c32 = const.i64 32
+    %c48 = const.i64 48
+    %w0 = and.i64 %b, %m16
+    %b1 = lshr.i64 %b, %c16
+    %w1 = and.i64 %b1, %m16
+    %b2 = lshr.i64 %b, %c32
+    %w2 = and.i64 %b2, %m16
+    %b3 = lshr.i64 %b, %c48
+    %w3 = and.i64 %b3, %m16
+    %s0 = shl.i64 %w0, %c16
+    %p0 = or.i64 %w1, %s0
+    %s3 = shl.i64 %w3, %c32
+    %s2 = shl.i64 %w2, %c48
+    %p1 = or.i64 %s3, %s2
+    %hw = or.i64 %p0, %p1
+    %r = xor.i64 %a, %hw
+    ret %r
+}
+
+// AMD64 AVX-512 `KMOVW a, K1; KNOTW K1, K2; KMOVW K2, AX` -> (~a) & 0xFFFF (zero-extended!)
+fn @Avx512Knotw(i64) -> (i64) cc(c) {
+bb0(i64 %a):
+    %m16 = const.i64 65535
+    %lo = and.i64 %a, %m16
+    %r = xor.i64 %lo, %m16
+    ret %r
+}
+
+// ARM64 `MADD Rm, Ra, Rn, Rd` => `Ra + Rn*Rm` (here `c + b*a`)
+fn @Arm64MaddOrder(i64, i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b, i64 %c):
+    %p = mul.wrap.i64 %b, %a
+    %r = add.wrap.i64 %c, %p
+    ret %r
+}
+
+// ARM64 `CMP R1, R0; CCMP EQ, R2, R0, $0; CSET LT, R0` => `(a == b) ? (c <s a) : 0`
+fn @Arm64CcmpOrder(i64, i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b, i64 %c):
+    %z0 = const.i64 0
+    %c1 = const.i64 1
+    %eq = icmp.eq %a, %b
+    %lt = icmp.slt %c, %a
+    %lt_v = select.i64 %lt, %c1, %z0
+    %r = select.i64 %eq, %lt_v, %z0
+    ret %r
+}
+
+// ARM64 NEON `VADD V1.B16, V0.B16, V0.B16` (exact 8-bit lane add, zero carry bleed)
+fn @NeonVaddB16(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %k7f = const.i64 9187201950435737471
+    %k80 = const.i64 -9187201950435737472
+    %a7 = and.i64 %a, %k7f
+    %b7 = and.i64 %b, %k7f
+    %s = add.wrap.i64 %a7, %b7
+    %axb = xor.i64 %a, %b
+    %top = and.i64 %axb, %k80
+    %r = xor.i64 %s, %top
+    ret %r
+}
+
+// ARM64 NEON `VREV64 V0.H8, V0.H8` (reverse 4x16-bit halfwords within each 64-bit lane)
+fn @NeonVrev64H8(i64) -> (i64) cc(c) {
+bb0(i64 %x):
+    %m16 = const.i64 65535
+    %c16 = const.i64 16
+    %c32 = const.i64 32
+    %c48 = const.i64 48
+    %x0 = and.i64 %x, %m16
+    %h0 = shl.i64 %x0, %c48
+    %t1 = lshr.i64 %x, %c16
+    %x1 = and.i64 %t1, %m16
+    %h1 = shl.i64 %x1, %c32
+    %t2 = lshr.i64 %x, %c32
+    %x2 = and.i64 %t2, %m16
+    %h2 = shl.i64 %x2, %c16
+    %t3 = lshr.i64 %x, %c48
+    %h3 = and.i64 %t3, %m16
+    %p0 = or.i64 %h0, %h1
+    %p1 = or.i64 %h2, %h3
+    %r = or.i64 %p0, %p1
+    ret %r
+}
+
+// ARM64 NEON `VZIP1 V1.B16, V0.B16, V0.B16` (interleave bytes [a0,b0,a1,b1,a2,b2,a3,b3])
+fn @NeonVzip1B16(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %b):
+    %m8 = const.i64 255
+    %c8 = const.i64 8
+    %c16 = const.i64 16
+    %c24 = const.i64 24
+    %c32 = const.i64 32
+    %c40 = const.i64 40
+    %c48 = const.i64 48
+    %c56 = const.i64 56
+    %b0 = and.i64 %a, %m8
+    %bb0 = and.i64 %b, %m8
+    %b1 = shl.i64 %bb0, %c8
+    %a1r = lshr.i64 %a, %c8
+    %a1m = and.i64 %a1r, %m8
+    %b2 = shl.i64 %a1m, %c16
+    %b1r = lshr.i64 %b, %c8
+    %b1m = and.i64 %b1r, %m8
+    %b3 = shl.i64 %b1m, %c24
+    %a2r = lshr.i64 %a, %c16
+    %a2m = and.i64 %a2r, %m8
+    %b4 = shl.i64 %a2m, %c32
+    %b2r = lshr.i64 %b, %c16
+    %b2m = and.i64 %b2r, %m8
+    %b5 = shl.i64 %b2m, %c40
+    %a3r = lshr.i64 %a, %c24
+    %a3m = and.i64 %a3r, %m8
+    %b6 = shl.i64 %a3m, %c48
+    %b3r = lshr.i64 %b, %c24
+    %b3m = and.i64 %b3r, %m8
+    %b7 = shl.i64 %b3m, %c56
+    %q0 = or.i64 %b0, %b1
+    %q1 = or.i64 %b2, %b3
+    %q2 = or.i64 %b4, %b5
+    %q3 = or.i64 %b6, %b7
+    %p0 = or.i64 %q0, %q1
+    %p1 = or.i64 %q2, %q3
+    %r = or.i64 %p0, %p1
+    ret %r
+}
+
+// ARM32 `SLL R1, R0, R0` with ARMv7 Rs[7:0] >= 32 saturation to 0
+fn @Arm32SllSat(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %k):
+    %z0 = const.i64 0
+    %m8 = const.i64 255
+    %m32 = const.i64 4294967295
+    %c31 = const.i64 31
+    %c32 = const.i64 32
+    %k8 = and.i64 %k, %m8
+    %ov = icmp.uge %k8, %c32
+    %sk = select.i64 %ov, %c31, %k8
+    %a32 = and.i64 %a, %m32
+    %sh0 = shl.i64 %a32, %sk
+    %sh = and.i64 %sh0, %m32
+    %r = select.i64 %ov, %z0, %sh
+    ret %r
+}
+
+// ARM32 `SRA R1, R0, R0` with ARMv7 Rs[7:0] >= 32 saturation to sign-bit fill
+fn @Arm32SraSat(i64, i64) -> (i64) cc(c) {
+bb0(i64 %a, i64 %k):
+    %m8 = const.i64 255
+    %m32 = const.i64 4294967295
+    %c31 = const.i64 31
+    %c32 = const.i64 32
+    %k8 = and.i64 %k, %m8
+    %ov = icmp.uge %k8, %c32
+    %sk = select.i64 %ov, %c31, %k8
+    %t32 = trunc.i32 %a
+    %se = sext.i64 %t32
+    %sh = ashr.i64 %se, %sk
+    %r = and.i64 %sh, %m32
+    ret %r
+}
