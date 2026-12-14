@@ -27,7 +27,7 @@ import core.*
 impl Amd64Lower {
     // Lazily allocate a 64-bit lane slot for vector register `ridx` (0..31), qword `q` (0..7)
     // Lanes 0..1 of ridx 0..15 alias directly to `self.xmm_lo[ridx]` / `self.xmm_hi[ridx]`!
-    fn ensure_vec_lane_slot(inout self, ridx Int, q Int) Int {
+    fn ensure_vec_lane_slot(inout self, ridx Int, q Int) KirSlotId {
         if ridx >= 0 && ridx < 16 {
             if q == 0 { return self.xmm_lo[ridx] }
             if q == 1 { return self.xmm_hi[ridx] }
@@ -35,12 +35,12 @@ impl Amd64Lower {
         if len(self.ext_vec_slots) == 0 {
             var i = 0
             while i < 256 {
-                self.ext_vec_slots.push(-1)
+                self.ext_vec_slots.push(KirSlotId.none())
                 i += 1
             }
         }
         let flat = (ridx & 31) * 8 + (q & 7)
-        if self.ext_vec_slots[flat] < 0 {
+        if !self.ext_vec_slots[flat].is_valid() {
             let sl = self.fb.alloc_slot(8, 8)
             self.fb.store_slot_i64(sl, self.fb.const_i64(0))
             self.ext_vec_slots[flat] = sl
@@ -48,14 +48,15 @@ impl Amd64Lower {
         self.ext_vec_slots[flat]
     }
 
-    fn read_vec_qwords(inout self, op Operand, nq Int, line Int, mn Text) Result[List[Int], P9Error] {
-        var out List[Int] = []
+    fn read_vec_qwords(inout self, op Operand, nq Int, line LineNo, mn Text) Result[List[KirValId], P9Error] {
+        var out List[KirValId] = []
         if op.kind == OperandKind.Reg {
             let ridx = amd64_vec_index(op.reg)
-            if ridx >= 0 {
+            if ridx.is_valid() {
+                let ri = ridx.raw()
                 var q = 0
                 while q < nq {
-                    let sl = self.ensure_vec_lane_slot(ridx, q)
+                    let sl = self.ensure_vec_lane_slot(ri, q)
                     out.push(self.fb.load_slot_i64(sl))
                     q += 1
                 }
@@ -83,29 +84,30 @@ impl Amd64Lower {
     fn write_vec_qwords(
         inout self,
         op Operand,
-        vals List[Int],
+        vals List[KirValId],
         zero_upper Bool,
-        line Int,
+        line LineNo,
         mn Text
     ) Result[Bool, P9Error] {
         if op.kind == OperandKind.Reg {
             let ridx = amd64_vec_index(op.reg)
-            if ridx < 0 {
+            if !ridx.is_valid() {
                 if len(vals) > 0 {
                     return self.write_gpr(op.reg, 8, vals[0], line, mn)
                 }
                 return Ok(true)
             }
+            let ri = ridx.raw()
             var q = 0
             while q < len(vals) && q < 8 {
-                let sl = self.ensure_vec_lane_slot(ridx, q)
+                let sl = self.ensure_vec_lane_slot(ri, q)
                 self.fb.store_slot_i64(sl, vals[q])
                 q += 1
             }
             if zero_upper && len(self.ext_vec_slots) > 0 {
                 while q < 8 {
-                    let flat = (ridx & 31) * 8 + q
-                    if self.ext_vec_slots[flat] >= 0 {
+                    let flat = (ri & 31) * 8 + q
+                    if self.ext_vec_slots[flat].is_valid() {
                         self.fb.store_slot_i64(self.ext_vec_slots[flat], self.fb.const_i64(0))
                     }
                     q += 1
@@ -123,7 +125,7 @@ impl Amd64Lower {
         Ok(true)
     }
 
-    fn ensure_k_slot(inout self, kidx Int) Int {
+    fn ensure_k_slot(inout self, kidx Int) KirSlotId {
         if len(self.k_slots) == 0 {
             var i = 0
             while i < 8 {
@@ -136,21 +138,21 @@ impl Amd64Lower {
         self.k_slots[kidx & 7]
     }
 
-    fn read_k_reg(inout self, name Text) Int {
+    fn read_k_reg(inout self, name Text) KirValId {
         let idx = amd64_k_index(name)
-        if idx <= 0 { return self.fb.const_i64(-1) }
-        self.fb.load_slot_i64(self.ensure_k_slot(idx))
+        if !idx.is_valid() || idx.raw() == 0 { return self.fb.const_i64(-1) }
+        self.fb.load_slot_i64(self.ensure_k_slot(idx.raw()))
     }
 
-    fn write_k_reg(inout self, name Text, val Int) {
+    fn write_k_reg(inout self, name Text, val KirValId) {
         let idx = amd64_k_index(name)
-        if idx >= 0 && idx < 8 {
-            self.fb.store_slot_i64(self.ensure_k_slot(idx), val)
+        if idx.is_valid() && idx.raw() < 8 {
+            self.fb.store_slot_i64(self.ensure_k_slot(idx.raw()), val)
         }
     }
 
     // Exact 3-input Boolean truth-table evaluation for `VPTERNLOGD`/`VPTERNLOGQ`!
-    fn vpternlog64(inout self, a Int, b Int, c Int, imm8 Int) Int {
+    fn vpternlog64(inout self, a KirValId, b KirValId, c KirValId, imm8 Int) KirValId {
         let na = self.fb.not_i64(a)
         let nb = self.fb.not_i64(b)
         let nc = self.fb.not_i64(c)
@@ -172,7 +174,7 @@ impl Amd64Lower {
     }
 
     // Exact 32-bit packed lane arithmetic (`op`: 0=add, 1=sub, 2=cmpeq, 3=shl, 4=lshr, 5=ashr)
-    fn lane32_pair_op(inout self, a Int, b Int, op Int) Int {
+    fn lane32_pair_op(inout self, a KirValId, b KirValId, op Int) KirValId {
         let a0 = self.fb.zext32_i64(a)
         let a1 = self.fb.lshr_i64_imm(a, 32)
         let b0 = self.fb.zext32_i64(b)
@@ -194,7 +196,7 @@ impl Amd64Lower {
     }
 
     // Exact 16-byte SSSE3/AVX2 `PSHUFB` on a single 128-bit lane `(lo, hi)` with control `(clo, chi)`
-    fn pshufb128(inout self, lo Int, hi Int, clo Int, chi Int) (Int, Int) {
+    fn pshufb128(inout self, lo KirValId, hi KirValId, clo KirValId, chi KirValId) (KirValId, KirValId) {
         let m8 = self.fb.const_i64(255)
         let c15 = self.fb.const_i64(15)
         let c7 = self.fb.const_i64(7)
@@ -226,7 +228,7 @@ impl Amd64Lower {
     }
 
     // Exact 128-bit byte right/left shift (`PSRLDQ`/`PSLLDQ`) and `PALIGNR`
-    fn palignr128(inout self, lo0 Int, hi0 Int, lo1 Int, hi1 Int, cnt Int) (Int, Int) {
+    fn palignr128(inout self, lo0 KirValId, hi0 KirValId, lo1 KirValId, hi1 KirValId, cnt Int) (KirValId, KirValId) {
         let k = cnt & 31
         let z0 = self.fb.const_i64(0)
         if k == 0 { return (lo0, hi0) }
@@ -265,16 +267,16 @@ impl Amd64Lower {
     fn emit_x86_crypto_call(
         inout self,
         sym Text,
-        args List[Int],
+        args List[KirValId],
         dst Operand,
         nq Int,
         inout mb KirModuleBuilder,
-        line Int,
+        line LineNo,
         mn Text
     ) Result[Bool, P9Error] {
         let scratch = self.fb.alloc_slot(nq * 8, 8)
-        let dst_i64 = self.fb.bitcast("i64", scratch)
-        var cargs List[Int] = [dst_i64]
+        let dst_i64 = self.fb.slot_to_i64(scratch)
+        var cargs List[KirValId] = [dst_i64]
         var ptys List[KirTy] = [KirTy.I64]
         var i = 0
         while i < len(args) {
@@ -284,7 +286,7 @@ impl Amd64Lower {
         }
         mb.add_extern(KirExternDecl { name = sym, param_tys = ptys, ret_tys = [], cc = "c", is_variadic = false })
         discard self.fb.emit_call(KirTy.Void, sym, cargs)
-        var res List[Int] = []
+        var res List[KirValId] = []
         var q = 0
         while q < nq {
             let p = self.fb.ptr_add_imm(scratch, q * 8)
@@ -565,8 +567,8 @@ impl Amd64Lower {
         if mn == "KMOVB" || mn == "KMOVW" || mn == "KMOVD" || mn == "KMOVQ" {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "KMOV requires 2 operands")) }
             let w = match mn { "KMOVB" => 1, "KMOVW" => 2, "KMOVD" => 4, _ => 8 }
-            let src_k = ops[0].kind == OperandKind.Reg && amd64_k_index(ops[0].reg) >= 0
-            let dst_k = ops[1].kind == OperandKind.Reg && amd64_k_index(ops[1].reg) >= 0
+            let src_k = ops[0].kind == OperandKind.Reg && amd64_k_index(ops[0].reg).is_valid()
+            let dst_k = ops[1].kind == OperandKind.Reg && amd64_k_index(ops[1].reg).is_valid()
             let val = if src_k { self.read_k_reg(ops[0].reg) } else { self.read_op(ops[0], w, line, mn)? }
             let masked = self.mask_width(val, w)
             if dst_k {
@@ -598,9 +600,9 @@ impl Amd64Lower {
             // Optional AVX-512 mask operand `VMOVDQU64 src, K1, dst`
             let src = ops[0]
             let dst = ops[nops - 1]
-            let nq = if src.kind == OperandKind.Reg && amd64_vec_index(src.reg) >= 0 {
+            let nq = if src.kind == OperandKind.Reg && amd64_vec_index(src.reg).is_valid() {
                 amd64_vec_qwords(src.reg)
-            } else if dst.kind == OperandKind.Reg && amd64_vec_index(dst.reg) >= 0 {
+            } else if dst.kind == OperandKind.Reg && amd64_vec_index(dst.reg).is_valid() {
                 amd64_vec_qwords(dst.reg)
             } else {
                 2
@@ -685,10 +687,10 @@ impl Amd64Lower {
         {
             let dst = ops[nops - 1]
             let nq = if dst.kind == OperandKind.Reg
-                && amd64_vec_index(dst.reg) >= 0 { amd64_vec_qwords(dst.reg) } else { 2 }
+                && amd64_vec_index(dst.reg).is_valid() { amd64_vec_qwords(dst.reg) } else { 2 }
             let a = self.read_vec_qwords(ops[0], nq, line, mn)?
             let b = self.read_vec_qwords(if nops == 3 { ops[1] } else { ops[1] }, nq, line, mn)?
-            var res List[Int] = []
+            var res List[KirValId] = []
             var q = 0
             while q < nq {
                 let v = if mn == "VPXOR" || mn == "VPXORQ" || mn == "XORPS" {
@@ -710,10 +712,10 @@ impl Amd64Lower {
         {
             let dst = ops[nops - 1]
             let nq = if dst.kind == OperandKind.Reg
-                && amd64_vec_index(dst.reg) >= 0 { amd64_vec_qwords(dst.reg) } else { 2 }
+                && amd64_vec_index(dst.reg).is_valid() { amd64_vec_qwords(dst.reg) } else { 2 }
             let s0 = self.read_vec_qwords(ops[0], nq, line, mn)?
             let s1 = self.read_vec_qwords(if nops == 3 { ops[1] } else { ops[1] }, nq, line, mn)?
-            var res List[Int] = []
+            var res List[KirValId] = []
             var q = 0
             while q < nq {
                 let v = if mn == "PADDQ" || mn == "VPADDQ" {
@@ -736,10 +738,10 @@ impl Amd64Lower {
             || mn == "VPALIGNR" {
             let dst = ops[nops - 1]
             let nq = if dst.kind == OperandKind.Reg
-                && amd64_vec_index(dst.reg) >= 0 { amd64_vec_qwords(dst.reg) } else { 2 }
+                && amd64_vec_index(dst.reg).is_valid() { amd64_vec_qwords(dst.reg) } else { 2 }
             let cnt = ops[0].imm
             let z0 = self.fb.const_i64(0)
-            var res List[Int] = []
+            var res List[KirValId] = []
             if mn == "PALIGNR" || mn == "VPALIGNR" {
                 let lo_src = self.read_vec_qwords(ops[1], nq, line, mn)?
                 let hi_src = self.read_vec_qwords(if nops == 4 { ops[2] } else { ops[2] }, nq, line, mn)?
@@ -803,7 +805,7 @@ impl Amd64Lower {
             let nq = amd64_vec_qwords(dst.reg)
             let ctrl = self.read_vec_qwords(ops[0], nq, line, mn)?
             let src = self.read_vec_qwords(if nops == 3 { ops[1] } else { ops[1] }, nq, line, mn)?
-            var res List[Int] = []
+            var res List[KirValId] = []
             var lane = 0
             while lane < nq {
                 let (r0, r1) = self.pshufb128(src[lane], src[lane + 1], ctrl[lane], ctrl[lane + 1])
@@ -820,7 +822,7 @@ impl Amd64Lower {
             let imm = ops[0].imm
             let src = self.read_vec_qwords(ops[1], nq, line, mn)?
             let src2 = if nops >= 4 { self.read_vec_qwords(ops[2], nq, line, mn)? } else { src }
-            var res List[Int] = []
+            var res List[KirValId] = []
             var lane = 0
             while lane < nq {
                 if mn == "PBLENDW" || mn == "VPBLENDD" {
@@ -924,13 +926,13 @@ impl Amd64Lower {
         if mn == "VPBROADCASTB" {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "VPBROADCASTB requires src, dst")) }
             let nq = amd64_vec_qwords(ops[1].reg)
-            let raw = if ops[0].kind == OperandKind.Reg && amd64_vec_index(ops[0].reg) >= 0 {
+            let raw = if ops[0].kind == OperandKind.Reg && amd64_vec_index(ops[0].reg).is_valid() {
                 self.read_vec_qwords(ops[0], 2, line, mn)?[0]
             } else {
                 self.read_op(ops[0], 1, line, mn)?
             }
             let splat = self.fb.mul_i64(self.fb.zext8_i64(raw), self.fb.const_i64(72340172838076673))
-            var out List[Int] = []
+            var out List[KirValId] = []
             var q = 0
             while q < nq {
                 out.push(splat)
@@ -987,7 +989,7 @@ impl Amd64Lower {
             let s2 = self.read_vec_qwords(ops[1], nq, line, mn)?
             let s1 = self.read_vec_qwords(ops[2], nq, line, mn)?
             let d = self.read_vec_qwords(ops[3], nq, line, mn)?
-            var out List[Int] = []
+            var out List[KirValId] = []
             var q = 0
             while q < nq {
                 out.push(self.vpternlog64(d[q], s1[q], s2[q], imm8))
@@ -1026,7 +1028,7 @@ impl Amd64Lower {
             let km = self.read_k_reg(ops[1].reg)
             let scratch = self.fb.alloc_slot(nq * 8, 8)
             let ptr_sl = self.fb.alloc_slot(8, 8)
-            self.fb.store_slot_i64(ptr_sl, self.fb.bitcast("i64", scratch))
+            self.fb.store_slot_i64(ptr_sl, self.fb.slot_to_i64(scratch))
             let c1 = self.fb.const_i64(1)
             let c8 = self.fb.const_i64(8)
             let z0 = self.fb.const_i64(0)
@@ -1045,8 +1047,8 @@ impl Amd64Lower {
                 self.fb.switch_to(m_bb)
                 q += 1
             }
-            if ops[2].kind == OperandKind.Reg && amd64_vec_index(ops[2].reg) >= 0 {
-                var out List[Int] = []
+            if ops[2].kind == OperandKind.Reg && amd64_vec_index(ops[2].reg).is_valid() {
+                var out List[KirValId] = []
                 q = 0
                 while q < nq {
                     out.push(self.fb.load_mem_ptr(self.fb.ptr_add_imm(scratch, q * 8), 8, false))
@@ -1055,8 +1057,9 @@ impl Amd64Lower {
                 return self.write_vec_qwords(ops[2], out, true, line, mn)
             }
             let dst_addr = self.eval_mem_addr(ops[2], line, mn)?
-            let written = self.fb.sub_i64(self.fb.load_slot_i64(ptr_sl), self.fb.bitcast("i64", scratch))
-            self.fb.emit_memcpy(dst_addr, self.fb.bitcast("i64", scratch), written)
+            let scratch_i64 = self.fb.slot_to_i64(scratch)
+            let written = self.fb.sub_i64(self.fb.load_slot_i64(ptr_sl), scratch_i64)
+            self.fb.emit_memcpy(dst_addr, scratch_i64, written)
             return Ok(true)
         }
         if mn == "VPOPCNTB" {
@@ -1064,7 +1067,7 @@ impl Amd64Lower {
             let nq = amd64_vec_qwords(ops[1].reg)
             let s = self.read_vec_qwords(ops[0], nq, line, mn)?
             let m8 = self.fb.const_i64(255)
-            var out List[Int] = []
+            var out List[KirValId] = []
             var q = 0
             while q < nq {
                 var acc = self.fb.const_i64(0)
@@ -1083,13 +1086,13 @@ impl Amd64Lower {
         if mn == "VPERMB" || mn == "VPERMB.Z" || mn == "VPERMI2B" || mn == "VPERMI2B.Z" || mn == "VGF2P8AFFINEQB" {
             let dst = ops[nops - 1]
             let nq = amd64_vec_qwords(dst.reg)
-            var args List[Int] = []
+            var args List[KirValId] = []
             var oi = 0
             while oi < nops {
                 let op = ops[oi]
                 if op.kind == OperandKind.Imm {
                     args.push(self.fb.const_i64(op.imm))
-                } else if op.kind == OperandKind.Reg && amd64_k_index(op.reg) >= 0 {
+                } else if op.kind == OperandKind.Reg && amd64_k_index(op.reg).is_valid() {
                     args.push(self.read_k_reg(op.reg))
                 } else {
                     let vs = self.read_vec_qwords(op, nq, line, mn)?
@@ -1135,8 +1138,8 @@ impl Amd64Lower {
         {
             let dst = ops[nops - 1]
             let nq = if dst.kind == OperandKind.Reg
-                && amd64_vec_index(dst.reg) >= 0 { amd64_vec_qwords(dst.reg) } else { 2 }
-            var args List[Int] = []
+                && amd64_vec_index(dst.reg).is_valid() { amd64_vec_qwords(dst.reg) } else { 2 }
+            var args List[KirValId] = []
             var oi = 0
             while oi < nops {
                 if ops[oi].kind == OperandKind.Imm {

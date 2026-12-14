@@ -18,13 +18,13 @@ impl Arm64Lower {
     fn emit_vec_crypto_call(
         inout self,
         sym Text,
-        args List[Int],
+        args List[core.KirValId],
         dst_reg Text,
         inout mb core.KirModuleBuilder
     ) Result[Bool, core.P9Error] {
         let scratch = self.fb.alloc_slot(16, 8)
-        let dst_i64 = self.fb.bitcast("i64", scratch)
-        var cargs List[Int] = [dst_i64]
+        let dst_i64 = self.fb.slot_to_i64(scratch)
+        var cargs List[core.KirValId] = [dst_i64]
         var ptys List[core.KirTy] = [core.KirTy.I64]
         var i = 0
         while i < len(args) {
@@ -40,7 +40,7 @@ impl Arm64Lower {
                 is_variadic = false,
         })
         discard self.fb.emit_call(core.KirTy.Void, sym, cargs)
-        let lo = self.fb.load_mem_ptr(scratch, 8, false)
+        let lo = self.fb.load_mem_ptr(scratch.as_val(), 8, false)
         let hi_p = self.fb.ptr_add_imm(scratch, 8)
         let hi = self.fb.load_mem_ptr(hi_p, 8, false)
         discard self.write_vec(dst_reg, lo, hi)?
@@ -48,7 +48,7 @@ impl Arm64Lower {
     }
 
     // Shift/insert helper on two 32-bit lanes packed in a 64-bit word (`mode`: 0=SHL, 1=USHR, 2=SRI)
-    fn neon_shift_s2(inout self, src Int, dst_old Int, amt Int, mode Int) Int {
+    fn neon_shift_s2(inout self, src core.KirValId, dst_old core.KirValId, amt Int, mode Int) core.KirValId {
         let s = amt & 31
         let m32 = self.fb.const_i64(4294967295)
         let s0 = self.fb.zext32_i64(src)
@@ -74,7 +74,14 @@ impl Arm64Lower {
     }
 
     // Extract 16 bytes from 32-byte concatenation `(hi1:lo1 : hi0:lo0)` starting at byte `idx` (0..15)
-    fn neon_vext(inout self, lo0 Int, hi0 Int, lo1 Int, hi1 Int, idx Int) (Int, Int) {
+    fn neon_vext(
+        inout self,
+        lo0 core.KirValId,
+        hi0 core.KirValId,
+        lo1 core.KirValId,
+        hi1 core.KirValId,
+        idx Int
+    ) (core.KirValId, core.KirValId) {
         let k = idx & 15
         if k == 0 { return (lo0, hi0) }
         if k == 8 { return (hi0, lo1) }
@@ -93,7 +100,7 @@ impl Arm64Lower {
     }
 
     // Lookup single byte `b_idx` in 16-byte table `(t_lo, t_hi)` (returns 0 if b_idx >= 16)
-    fn neon_tbl_byte(inout self, t_lo Int, t_hi Int, b_idx Int) Int {
+    fn neon_tbl_byte(inout self, t_lo core.KirValId, t_hi core.KirValId, b_idx core.KirValId) core.KirValId {
         let m8 = self.fb.const_i64(255)
         let c8 = self.fb.const_i64(8)
         let c16 = self.fb.const_i64(16)
@@ -211,8 +218,8 @@ impl Arm64Lower {
             if nops != 2 { return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FMOVQ requires 2 operands")) }
             let is_p = mn.ends_with(".P")
             let is_w = mn.ends_with(".W")
-            let dst_f = if ops[1].kind == core.OperandKind.Reg { core.arm64_fp_index(ops[1].reg) } else { -1 }
-            let src_f = if ops[0].kind == core.OperandKind.Reg { core.arm64_fp_index(ops[0].reg) } else { -1 }
+            let dst_f = if ops[1].kind == core.OperandKind.Reg { core.arm64_fp_index(ops[1].reg).raw() } else { -1 }
+            let src_f = if ops[0].kind == core.OperandKind.Reg { core.arm64_fp_index(ops[0].reg).raw() } else { -1 }
             if dst_f >= 0 && src_f >= 0 {
                 let lo = self.fb.load_slot_i64(self.vec_lo[src_f])
                 let hi = self.fb.load_slot_i64(self.vec_hi[src_f])
@@ -244,8 +251,8 @@ impl Arm64Lower {
                 return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FLDPQ expects mem, (F1, F2)"))
             }
             let addr = self.eval_mem_addr(ops[0], mn.ends_with(".P"), mn.ends_with(".W"), line, mn)?
-            let f1 = core.arm64_fp_index(ops[1].reg)
-            let f2 = core.arm64_fp_index(ops[1].reg2)
+            let f1 = core.arm64_fp_index(ops[1].reg).raw()
+            let f2 = core.arm64_fp_index(ops[1].reg2).raw()
             let lo1 = self.fb.load_mem_i64(addr, 8, false)
             let hi1 = self.fb.load_mem_i64(self.fb.add_i64(addr, self.fb.const_i64(8)), 8, false)
             let lo2 = self.fb.load_mem_i64(self.fb.add_i64(addr, self.fb.const_i64(16)), 8, false)
@@ -266,8 +273,8 @@ impl Arm64Lower {
             if nops != 2 || ops[0].kind != core.OperandKind.RegPair {
                 return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FSTPQ expects (F1, F2), mem"))
             }
-            let f1 = core.arm64_fp_index(ops[0].reg)
-            let f2 = core.arm64_fp_index(ops[0].reg2)
+            let f1 = core.arm64_fp_index(ops[0].reg).raw()
+            let f2 = core.arm64_fp_index(ops[0].reg2).raw()
             let z0 = self.fb.const_i64(0)
             let lo1 = if f1 >= 0 { self.fb.load_slot_i64(self.vec_lo[f1]) } else { z0 }
             let hi1 = if f1 >= 0 { self.fb.load_slot_i64(self.vec_hi[f1]) } else { z0 }
@@ -826,7 +833,7 @@ impl Arm64Lower {
             let dst_reg = ops[nops - 1].reg
             let (d0, d1) = self.read_vec(dst_reg)?
             let (a0, a1) = self.read_vec(ops[0].reg)?
-            var args List[Int] = [d0, d1, a0, a1]
+            var args List[core.KirValId] = [d0, d1, a0, a1]
             if nops == 3 {
                 let (b0, b1) = self.read_vec(ops[1].reg)?
                 args.push(b0)

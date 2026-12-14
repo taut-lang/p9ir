@@ -148,19 +148,19 @@ pub enum P9ErrKind {
     LowerError = 5
 }
 
-// Standard Go `textflag.h` bitmask constants
-pub const TF_NOPROF        Int = 1
-pub const TF_DUPOK         Int = 2
-pub const TF_NOSPLIT       Int = 4
-pub const TF_RODATA        Int = 8
-pub const TF_NOPTR         Int = 16
-pub const TF_WRAPPER       Int = 32
-pub const TF_NEEDCTXT      Int = 64
-pub const TF_LOCAL         Int = 128
-pub const TF_REFLECTMETHOD Int = 256
-pub const TF_NOFRAME       Int = 512
-pub const TF_TOPFRAME      Int = 2048
-pub const TF_ABIWRAPPER    Int = 4096
+// Standard Go `textflag.h` typed bitmask constants
+pub const TF_NOPROF        TextFlagMask = TextFlagMask.from(1)
+pub const TF_DUPOK         TextFlagMask = TextFlagMask.from(2)
+pub const TF_NOSPLIT       TextFlagMask = TextFlagMask.from(4)
+pub const TF_RODATA        TextFlagMask = TextFlagMask.from(8)
+pub const TF_NOPTR         TextFlagMask = TextFlagMask.from(16)
+pub const TF_WRAPPER       TextFlagMask = TextFlagMask.from(32)
+pub const TF_NEEDCTXT      TextFlagMask = TextFlagMask.from(64)
+pub const TF_LOCAL         TextFlagMask = TextFlagMask.from(128)
+pub const TF_REFLECTMETHOD TextFlagMask = TextFlagMask.from(256)
+pub const TF_NOFRAME       TextFlagMask = TextFlagMask.from(512)
+pub const TF_TOPFRAME      TextFlagMask = TextFlagMask.from(2048)
+pub const TF_ABIWRAPPER    TextFlagMask = TextFlagMask.from(4096)
 
 // Verified architectural limits
 pub const MAX_ARM64_GPRS   Int = 31 // R0..R30 (31 = ZR/SP)
@@ -175,12 +175,7 @@ pub const MAX_DATA_SIZE    Int = 1048576
 // 2. Formally Verified Bit-Packing & Bounds Helpers (`@verify.checkfree`)
 // =========================================================================
 
-pub type RegIdxArm64   = Int where 0 <= self && self <= 31
-pub type RegIdxAmd64   = Int where 0 <= self && self <= 15
-pub type RegIdxRiscv64 = Int where 0 <= self && self <= 31
-pub type RegIdxArm32   = Int where 0 <= self && self <= 15
-pub type ShiftAmt64    = Int where 0 <= self && self <= 63
-pub type DataWidth     = Int where self == 1 || self == 2 || self == 4 || self == 8
+pub type DataWidth = Int where self == 1 || self == 2 || self == 4 || self == 8
 
 @verify.checkfree
 pub pure fn pack_reg_descriptor(
@@ -205,16 +200,16 @@ pub pure fn pack_reg_descriptor(
 
 @verify.checkfree
 pub pure fn clamp_shift64(amt Int) ShiftAmt64
-    ensures 0 <= result && result <= 63
+    ensures 0 <= result.raw() && result.raw() <= 63
 {
-    amt & 63
+    ShiftAmt64.from(amt & 63)
 }
 
 @verify.checkfree
-pub pure fn clamp_shift32(amt Int) Int
-    ensures 0 <= result && result <= 31
+pub pure fn clamp_shift32(amt Int) ShiftAmt32
+    ensures 0 <= result.raw() && result.raw() <= 31
 {
-    amt & 31
+    ShiftAmt32.from(amt & 31)
 }
 
 @verify.checkfree
@@ -278,29 +273,29 @@ pub pure fn kir_ty_for_width(w Int) KirTy {
 pub record P9Error {
     kind     P9ErrKind
     file     Text
-    line     Int
+    line     LineNo
     mnemonic Text
     message  Text
 }
 
 impl P9Error {
-    pub pure fn preproc(file Text, line Int, msg Text) P9Error {
+    pub pure fn preproc(file Text, line LineNo, msg Text) P9Error {
         P9Error { kind = P9ErrKind.PreprocError, file, line, mnemonic = "", message = msg }
     }
 
-    pub pure fn lex(file Text, line Int, msg Text) P9Error {
+    pub pure fn lex(file Text, line LineNo, msg Text) P9Error {
         P9Error { kind = P9ErrKind.LexError, file, line, mnemonic = "", message = msg }
     }
 
-    pub pure fn parse(file Text, line Int, msg Text) P9Error {
+    pub pure fn parse(file Text, line LineNo, msg Text) P9Error {
         P9Error { kind = P9ErrKind.ParseError, file, line, mnemonic = "", message = msg }
     }
 
-    pub pure fn abi(file Text, line Int, msg Text) P9Error {
+    pub pure fn abi(file Text, line LineNo, msg Text) P9Error {
         P9Error { kind = P9ErrKind.AbiError, file, line, mnemonic = "", message = msg }
     }
 
-    pub pure fn unsupported_op(file Text, line Int, mnemonic Text, detail Text) P9Error {
+    pub pure fn unsupported_op(file Text, line LineNo, mnemonic Text, detail Text) P9Error {
         P9Error {
             kind = P9ErrKind.UnsupportedOp,
             file,
@@ -310,7 +305,7 @@ impl P9Error {
         }
     }
 
-    pub pure fn lower(file Text, line Int, mnemonic Text, msg Text) P9Error {
+    pub pure fn lower(file Text, line LineNo, mnemonic Text, msg Text) P9Error {
         P9Error { kind = P9ErrKind.LowerError, file, line, mnemonic, message = msg }
     }
 
@@ -321,9 +316,9 @@ impl P9Error {
     pub pure fn format(self) Text {
         let kname = self.kind.name()
         if self.mnemonic.len() > 0 {
-            f"[{kname}] {self.file}:{self.line} ({self.mnemonic}): {self.message}"
+            f"[{kname}] {self.file}:{self.line.raw()} ({self.mnemonic}): {self.message}"
         } else {
-            f"[{kname}] {self.file}:{self.line}: {self.message}"
+            f"[{kname}] {self.file}:{self.line.raw()}: {self.message}"
         }
     }
 }
@@ -457,18 +452,18 @@ pub record AsmInst {
     mnemonic Text
     operands List[Operand]
     has_lock Bool // AMD64 `LOCK` prefix attached (inline or preceding line)
-    line     Int
+    line     LineNo
 }
 
 pub record AsmItem {
     kind  AsmItemKind
     label Text
     inst  AsmInst
-    line  Int
+    line  LineNo
 }
 
 impl AsmItem {
-    pub pure fn make_label(name Text, line Int) AsmItem {
+    pub pure fn make_label(name Text, line LineNo) AsmItem {
         AsmItem {
             kind = AsmItemKind.Label,
             label = name,
@@ -491,32 +486,32 @@ pub record TextDecl {
     raw_sym    Text
     is_local   Bool
     abi        GoAbi
-    flags      Int
+    flags      TextFlagMask
     frame_size Int
     arg_size   Int // -1 when omitted (e.g. `$0`)
     items      List[AsmItem]
-    line       Int
+    line       LineNo
 }
 
 pub record DataDecl {
     raw_sym   Text
     is_local  Bool
-    offset    Int
+    offset    DataOff
     width     Int
     val_kind  DataValKind
     int_val   Int
     str_val   Text
     sym_val   Text
     sym_off   Int
-    line      Int
+    line      LineNo
 }
 
 pub record GloblDecl {
     raw_sym  Text
     is_local Bool
-    flags    Int
+    flags    TextFlagMask
     size     Int
-    line     Int
+    line     LineNo
 }
 
 pub record AsmFile {

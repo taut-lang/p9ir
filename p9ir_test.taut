@@ -111,8 +111,8 @@ fn test_lexer_and_parser_real_plan9_constructs() {
     assert td.abi == GoAbi.AbiInternal
     assert td.frame_size == 0
     assert td.arg_size == 32
-    assert (td.flags & TF_NOSPLIT) != 0
-    assert (td.flags & TF_NOFRAME) != 0
+    assert td.flags.has(TF_NOSPLIT)
+    assert td.flags.has(TF_NOFRAME)
     assert len(td.items) == 10
 
     // Verify DATA/GLOBL packing produces exact little-endian bytes [1,2,3,4,5,6,7,8]
@@ -140,42 +140,43 @@ fn test_verified_bounds_and_symbol_sanitization() {
     assert (((d as Int) >> 5) & 31) == 15
     assert (((d as Int) >> 10) & 31) == 8
 
-    assert riscv64_gpr_index("ZERO") == 0
-    assert riscv64_gpr_index("A0") == 10
-    assert riscv64_gpr_index("g") == 27
-    assert riscv64_gpr_index("X31") == 31
-    assert riscv64_fp_index("FA0") == 10
-    assert arm32_gpr_index("R0") == 0
-    assert arm32_gpr_index("g") == 10
-    assert arm32_gpr_index("LR") == 14
-    assert arm32_gpr_index("PC") == 15
-    assert wasm_local_index("R0") == 0
-    assert wasm_local_index("SP") == 32
-    assert wasm_local_index("CTXT") == 33
+    assert riscv64_gpr_index("ZERO") == Riscv64GprId.from(0)
+    assert riscv64_gpr_index("A0") == Riscv64GprId.from(10)
+    assert riscv64_gpr_index("g") == Riscv64GprId.from(27)
+    assert riscv64_gpr_index("X31") == Riscv64GprId.from(31)
+    assert riscv64_fp_index("FA0") == Riscv64FpId.from(10)
+    assert arm32_gpr_index("R0") == Arm32GprId.from(0)
+    assert arm32_gpr_index("g") == Arm32GprId.from(10)
+    assert arm32_gpr_index("LR") == Arm32GprId.from(14)
+    assert arm32_gpr_index("PC") == Arm32GprId.from(15)
+    assert wasm_local_index("R0") == WasmLocalId.from(0)
+    assert wasm_local_index("SP") == WasmLocalId.from(32)
+    assert wasm_local_index("CTXT") == WasmLocalId.from(33)
 
-    assert arm64_gpr_index("R0") == 0
-    assert arm64_gpr_index("R30") == 30
-    assert arm64_gpr_index("LR") == 30
-    assert arm64_gpr_index("g") == 28
-    assert arm64_gpr_index("ZR") == 31
-    assert arm64_gpr_index("BAD") == -1
-    assert arm64_fp_index("F15") == 15
-    assert arm64_vec_index("V31") == 31
+    assert arm64_gpr_index("R0") == Arm64GprId.from(0)
+    assert arm64_gpr_index("R30") == Arm64GprId.from(30)
+    assert arm64_gpr_index("LR") == Arm64GprId.from(30)
+    assert arm64_gpr_index("g") == Arm64GprId.from(28)
+    assert arm64_gpr_index("ZR") == Arm64GprId.from(31)
+    assert arm64_gpr_index("ZR").is_zr()
+    assert !arm64_gpr_index("BAD").is_valid()
+    assert arm64_fp_index("F15") == Arm64FpId.from(15)
+    assert arm64_vec_index("V31") == Arm64VecId.from(31)
 
     let al = amd64_gpr_info("AL")
-    assert al.idx == 0 && al.width == 1 && !al.is_high8
+    assert al.idx == Amd64GprId.from(0) && al.width == 1 && !al.is_high8
     let ah = amd64_gpr_info("AH")
-    assert ah.idx == 0 && ah.width == 1 && ah.is_high8
+    assert ah.idx == Amd64GprId.from(0) && ah.width == 1 && ah.is_high8
     let r15l = amd64_gpr_info("R15L")
-    assert r15l.idx == 15 && r15l.width == 4
-    assert amd64_xmm_index("X12") == 12
+    assert r15l.idx == Amd64GprId.from(15) && r15l.width == 4
+    assert amd64_xmm_index("X12") == Amd64VecId.from(12)
 
-    assert clamp_shift64(67) == 3
-    assert clamp_shift32(35) == 3
-    assert fp_slot_valid(0, 8)
-    assert fp_slot_valid(32, 4)
-    assert !fp_slot_valid(-8, 8)
-    assert !fp_slot_valid(0, 3)
+    assert clamp_shift64(67) == ShiftAmt64.from(3)
+    assert clamp_shift32(35) == ShiftAmt32.from(3)
+    assert fp_slot_valid(FpOff.from(0), 8)
+    assert fp_slot_valid(FpOff.from(32), 4)
+    assert !fp_slot_valid(FpOff.from(-8), 8)
+    assert !fp_slot_valid(FpOff.from(0), 3)
 
     assert sanitize_kir_sym("·IndexByte", false, "") == "IndexByte"
     assert sanitize_kir_sym("·IndexByte", false, "bytealg") == "bytealg.IndexByte"
@@ -370,7 +371,7 @@ fn test_fail_closed_unsupported_op_for_crypto_and_avx() {
         Err(e) => {
             assert e.is_unsupported_op()
             assert e.mnemonic == "SM4E"
-            assert e.line == 3
+            assert e.line == LineNo.from(3)
             assert e.format().contains("UnsupportedOp")
         }
     }
@@ -387,7 +388,7 @@ fn test_fail_closed_unsupported_op_for_crypto_and_avx() {
         Err(e) => {
             assert e.is_unsupported_op()
             assert e.mnemonic == "TDPBF16PS"
-            assert e.line == 3
+            assert e.line == LineNo.from(3)
         }
     }
 }
@@ -416,7 +417,7 @@ fn test_opspec_single_source_5arch() {
     let sp_wasm = lookup_op_spec(Arch.Wasm, "I8x16Bitmask")
     assert sp_wasm.supported && sp_wasm.feature == FEAT_SIMD128
 
-    let packed = pack_op_spec_bits(3, 8, 4, 15, 0, 1)
+    let packed = pack_op_spec_bits(3, 8, FL_C, FL_ALL, 0, 1)
     assert ((packed as Int) & 31) == 3
     assert (((packed as Int) >> 5) & 31) == 8
     assert (((packed as Int) >> 10) & 15) == 4
@@ -1060,4 +1061,52 @@ fn test_p9verify_pr5_regressions() {
         }
         Err(_) => { assert false }
     }
+}
+
+@test
+fn test_distinct_nominal_types_and_bitmasks() {
+    // 1. KIR SSA IR & CFG IDs
+    let v_none = KirValId.none()
+    assert !v_none.is_valid()
+    let s0 = KirSlotId.from(4)
+    assert s0.is_valid()
+    assert s0.as_val() == KirValId.from(4)
+    assert !KirSlotId.none().is_valid()
+    let b0 = KirBlockId.entry()
+    assert b0.is_valid() && b0.raw() == 0
+    assert !KirBlockId.none().is_valid()
+    let pc0 = InstrIdx.zero()
+    assert pc0.next() == InstrIdx.from(1)
+    assert pc0.offset(5) == InstrIdx.from(5)
+
+    // 2. Per-architecture register IDs & AbiRegId explicit projections
+    assert AbiRegId.from_arm64(arm64_gpr_index("R7")) == AbiRegId.from(7)
+    assert AbiRegId.from_amd64(amd64_abi_internal_reg(1)) == AbiRegId.from(3)
+    assert AbiRegId.from_riscv64(riscv64_abi_internal_reg(0)) == AbiRegId.from(10)
+    assert AbiRegId.from_arm32(arm32_gpr_index("R12")) == AbiRegId.from(12)
+    assert AbiRegId.from_wasm(wasm_local_index("SP")) == AbiRegId.from(32)
+    assert arm64_sve_p_index("P7") == Arm64PredId.from(7)
+    assert amd64_k_index("K3") == Amd64KRegId.from(3)
+    assert amd64_x87_index("F5") == Amd64X87Id.from(5)
+    assert riscv64_vec_index("V16") == Riscv64VecId.from(16)
+    assert arm32_fp_index("F8") == Arm32FpId.from(8)
+
+    // 3. Offsets, source coordinates & typed bitmasks
+    let fp0 = FpOff.zero()
+    assert fp0.offset(16) == FpOff.from(16)
+    let d0 = DataOff.zero()
+    assert d0.offset(8) == DataOff.from(8)
+    assert LineNo.first().next() == LineNo.from(2)
+    assert ColNo.first().next() == ColNo.from(2)
+
+    let tf = TextFlagMask.empty().with(TF_NOSPLIT).with(TF_RODATA)
+    assert tf.has(TF_NOSPLIT)
+    assert tf.has(TF_RODATA)
+    assert !tf.has(TF_LOCAL)
+
+    let fl = FL_Z.with(FL_C)
+    assert fl.has(FL_Z) && fl.has(FL_C) && !fl.has(FL_V)
+
+    let feat = FEAT_ATOMICS.with(FEAT_SVE)
+    assert feat.has(FEAT_ATOMICS) && feat.has(FEAT_SVE) && !feat.has(FEAT_RVV)
 }

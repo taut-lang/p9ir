@@ -98,36 +98,36 @@ pub enum KirSemOp {
 }
 
 // Architectural condition-flag bitmask (`FL_*`, 4-bit field `0..15`)
-pub const FL_NONE Int = 0
-pub const FL_Z    Int = 1  // Zero flag (ZF / Z)
-pub const FL_N    Int = 2  // Negative / Sign flag (SF / N)
-pub const FL_C    Int = 4  // Carry / Borrow flag (CF / C)
-pub const FL_V    Int = 8  // Overflow flag (OF / V)
-pub const FL_ALL  Int = 15 // NZCV / ZSCO
+pub const FL_NONE CondFlagMask = CondFlagMask.from(0)
+pub const FL_Z    CondFlagMask = CondFlagMask.from(1)  // Zero flag (ZF / Z)
+pub const FL_N    CondFlagMask = CondFlagMask.from(2)  // Negative / Sign flag (SF / N)
+pub const FL_C    CondFlagMask = CondFlagMask.from(4)  // Carry / Borrow flag (CF / C)
+pub const FL_V    CondFlagMask = CondFlagMask.from(8)  // Overflow flag (OF / V)
+pub const FL_ALL  CondFlagMask = CondFlagMask.from(15) // NZCV / ZSCO
 
 // Hardware CPU feature gate bitmask (`FEAT_*`)
-pub const FEAT_BASE    Int = 0
-pub const FEAT_ATOMICS Int = 1   // ARM64 LSE / ARM32 LDREX / RV64 A / x86 LOCK
-pub const FEAT_FP      Int = 2   // FPU / VFP / SSE2 scalar / RV64 FD
-pub const FEAT_SIMD128 Int = 4   // NEON / SSE2-4.2 / Wasm SIMD128
-pub const FEAT_AVX2    Int = 8   // x86 AVX2 (256-bit)
-pub const FEAT_AVX512  Int = 16  // x86 AVX-512 (512-bit)
-pub const FEAT_BMI     Int = 32  // x86 BMI1/BMI2/ADX/POPCNT/LZCNT
-pub const FEAT_CRYPTO  Int = 64  // AES/SHA/PMULL/CRC32/SM3/SM4
-pub const FEAT_RVV     Int = 128 // RISC-V Vector 1.0 (VLA)
-pub const FEAT_ZBB     Int = 256 // RISC-V Bitmanip Zbb/Zba
-pub const FEAT_SVE     Int = 512 // ARM64 SVE / SVE2
+pub const FEAT_BASE    CpuFeatureMask = CpuFeatureMask.from(0)
+pub const FEAT_ATOMICS CpuFeatureMask = CpuFeatureMask.from(1)   // ARM64 LSE / ARM32 LDREX / RV64 A / x86 LOCK
+pub const FEAT_FP      CpuFeatureMask = CpuFeatureMask.from(2)   // FPU / VFP / SSE2 scalar / RV64 FD
+pub const FEAT_SIMD128 CpuFeatureMask = CpuFeatureMask.from(4)   // NEON / SSE2-4.2 / Wasm SIMD128
+pub const FEAT_AVX2    CpuFeatureMask = CpuFeatureMask.from(8)   // x86 AVX2 (256-bit)
+pub const FEAT_AVX512  CpuFeatureMask = CpuFeatureMask.from(16)  // x86 AVX-512 (512-bit)
+pub const FEAT_BMI     CpuFeatureMask = CpuFeatureMask.from(32)  // x86 BMI1/BMI2/ADX/POPCNT/LZCNT
+pub const FEAT_CRYPTO  CpuFeatureMask = CpuFeatureMask.from(64)  // AES/SHA/PMULL/CRC32/SM3/SM4
+pub const FEAT_RVV     CpuFeatureMask = CpuFeatureMask.from(128) // RISC-V Vector 1.0 (VLA)
+pub const FEAT_ZBB     CpuFeatureMask = CpuFeatureMask.from(256) // RISC-V Bitmanip Zbb/Zba
+pub const FEAT_SVE     CpuFeatureMask = CpuFeatureMask.from(512) // ARM64 SVE / SVE2
 
 /// Single-source metadata record returned by `lookup_op_spec(arch, mn)` (zero-RC pure POD!).
 pub record OpSpec {
     family        OpFamily
     sem_op        KirSemOp
-    width         Int  // primary byte width: 0, 1, 2, 4, 8, or 16
-    flags_read    Int  // FL_* bitmask
-    flags_written Int  // FL_* bitmask
-    feature       Int  // FEAT_* bitmask
+    width         Int            // primary byte width: 0, 1, 2, 4, 8, or 16
+    flags_read    CondFlagMask   // FL_* bitmask
+    flags_written CondFlagMask   // FL_* bitmask
+    feature       CpuFeatureMask // FEAT_* bitmask
     is_terminator Bool
-    supported     Bool // true iff lowered directly by this arch backend
+    supported     Bool           // true iff lowered directly by this arch backend
 }
 
 impl OpSpec {
@@ -135,9 +135,9 @@ impl OpSpec {
         family OpFamily,
         sem_op KirSemOp,
         width Int,
-        flags_read Int,
-        flags_written Int,
-        feature Int,
+        flags_read CondFlagMask,
+        flags_written CondFlagMask,
+        feature CpuFeatureMask,
         is_terminator Bool
     ) OpSpec {
         OpSpec {
@@ -152,7 +152,7 @@ impl OpSpec {
         }
     }
 
-    pub pure fn unsupported(family OpFamily, feature Int) OpSpec {
+    pub pure fn unsupported(family OpFamily, feature CpuFeatureMask) OpSpec {
         OpSpec {
             family,
             sem_op = KirSemOp.Nop,
@@ -171,15 +171,15 @@ impl OpSpec {
 pub pure fn pack_op_spec_bits(
     family_id Int where 0 <= self && self <= 31,
     width_bytes Int where 0 <= self && self <= 16,
-    flags_read Int where 0 <= self && self <= 15,
-    flags_written Int where 0 <= self && self <= 15,
+    flags_read CondFlagMask,
+    flags_written CondFlagMask,
     is_term Int where 0 <= self && self <= 1,
     is_supported Int where 0 <= self && self <= 1
 ) UInt32
     ensures ((result as Int) & 31) == family_id
     ensures (((result as Int) >> 5) & 31) == width_bytes
-    ensures (((result as Int) >> 10) & 15) == flags_read
-    ensures (((result as Int) >> 14) & 15) == flags_written
+    ensures (((result as Int) >> 10) & 15) == flags_read.raw()
+    ensures (((result as Int) >> 14) & 15) == flags_written.raw()
     ensures (((result as Int) >> 18) & 1) == is_term
     ensures (((result as Int) >> 19) & 1) == is_supported
 {
@@ -187,8 +187,8 @@ pub pure fn pack_op_spec_bits(
         31..20: 0,
         19: is_supported,
         18: is_term,
-        17..14: flags_written,
-        13..10: flags_read,
+        17..14: flags_written.raw(),
+        13..10: flags_read.raw(),
         9..5: width_bytes,
         4..0: family_id,
     )
@@ -463,7 +463,7 @@ pure fn lookup_amd64_spec(mn Text) OpSpec {
             OpSpec.make(OpFamily.Alu, KirSemOp.Add, 8, FL_NONE, FL_ALL, FEAT_BASE, false)
         }
         "ADCQ" | "ADCL" | "ADCW" | "ADCB" | "ADCXQ" | "ADCXL" | "ADOXQ" | "ADOXL" => {
-            OpSpec.make(OpFamily.Alu, KirSemOp.Add, 8, FL_C | FL_V, FL_ALL, FEAT_BASE, false)
+            OpSpec.make(OpFamily.Alu, KirSemOp.Add, 8, FL_C.with(FL_V), FL_ALL, FEAT_BASE, false)
         }
         "SUBQ" | "SUBL" | "SUBW" | "SUBB" | "DECQ" | "DECL" | "DECW" | "DECB" => {
             OpSpec.make(OpFamily.Alu, KirSemOp.Sub, 8, FL_NONE, FL_ALL, FEAT_BASE, false)
@@ -500,10 +500,10 @@ pure fn lookup_amd64_spec(mn Text) OpSpec {
         }
         "BSWAPQ" | "BSWAPL" => OpSpec.make(OpFamily.Bit, KirSemOp.Bswap, 8, FL_NONE, FL_NONE, FEAT_BASE, false)
         "BSFQ" | "BSFL" | "BSFW" | "TZCNTQ" | "TZCNTL" | "TZCNTW" => {
-            OpSpec.make(OpFamily.Bit, KirSemOp.Ctz, 8, FL_NONE, FL_Z | FL_C, FEAT_BMI, false)
+            OpSpec.make(OpFamily.Bit, KirSemOp.Ctz, 8, FL_NONE, FL_Z.with(FL_C), FEAT_BMI, false)
         }
         "BSRQ" | "BSRL" | "BSRW" | "LZCNTQ" | "LZCNTL" | "LZCNTW" => {
-            OpSpec.make(OpFamily.Bit, KirSemOp.Clz, 8, FL_NONE, FL_Z | FL_C, FEAT_BMI, false)
+            OpSpec.make(OpFamily.Bit, KirSemOp.Clz, 8, FL_NONE, FL_Z.with(FL_C), FEAT_BMI, false)
         }
         "POPCNTQ" | "POPCNTL" | "POPCNTW" => OpSpec.make(OpFamily.Bit, KirSemOp.Popcnt, 8, FL_NONE, FL_Z, FEAT_BMI, false)
 
@@ -799,9 +799,9 @@ pure fn lookup_arm32_spec(mn Text) OpSpec {
         "ADD" | "XTAB" | "XTABU" | "XTAH" | "XTAHU" => {
             OpSpec.make(OpFamily.Alu, KirSemOp.Add, 4, rfl, wfl, FEAT_BASE, false)
         }
-        "ADC" => OpSpec.make(OpFamily.Alu, KirSemOp.Add, 4, rfl | FL_C, wfl, FEAT_BASE, false)
+        "ADC" => OpSpec.make(OpFamily.Alu, KirSemOp.Add, 4, rfl.with(FL_C), wfl, FEAT_BASE, false)
         "SUB" | "RSB" => OpSpec.make(OpFamily.Alu, KirSemOp.Sub, 4, rfl, wfl, FEAT_BASE, false)
-        "SBC" | "RSC" => OpSpec.make(OpFamily.Alu, KirSemOp.Sub, 4, rfl | FL_C, wfl, FEAT_BASE, false)
+        "SBC" | "RSC" => OpSpec.make(OpFamily.Alu, KirSemOp.Sub, 4, rfl.with(FL_C), wfl, FEAT_BASE, false)
         "AND" => OpSpec.make(OpFamily.Alu, KirSemOp.And, 4, rfl, wfl, FEAT_BASE, false)
         "ORR" => OpSpec.make(OpFamily.Alu, KirSemOp.Or, 4, rfl, wfl, FEAT_BASE, false)
         "EOR" => OpSpec.make(OpFamily.Alu, KirSemOp.Xor, 4, rfl, wfl, FEAT_BASE, false)

@@ -28,7 +28,7 @@ impl Parser {
         if self.pos >= 0 && self.pos < len(self.toks) {
             self.toks[self.pos]
         } else {
-            P9Token { kind = P9TokKind.Eof, text = "", int_val = 0, line = 1, col = 1 }
+            P9Token.make(P9TokKind.Eof, "", 0, LineNo.first(), ColNo.first())
         }
     }
 
@@ -37,7 +37,7 @@ impl Parser {
         if idx >= 0 && idx < len(self.toks) {
             self.toks[idx]
         } else {
-            P9Token { kind = P9TokKind.Eof, text = "", int_val = 0, line = 1, col = 1 }
+            P9Token.make(P9TokKind.Eof, "", 0, LineNo.first(), ColNo.first())
         }
     }
 
@@ -781,7 +781,7 @@ impl Parser {
     // Top-Level Declarations: TEXT / DATA / GLOBL
     // =========================================================================
 
-    fn parse_text_decl(inout self, line Int) Result[TextDecl, P9Error] {
+    fn parse_text_decl(inout self, line LineNo) Result[TextDecl, P9Error] {
         let (sym, is_local, abi, _) = self.parse_sym_head()?
         discard self.expect(P9TokKind.LParen, "`(`")?
         let sb = self.expect(P9TokKind.Ident, "`SB`")?
@@ -791,9 +791,9 @@ impl Parser {
         discard self.expect(P9TokKind.RParen, "`)`")?
         discard self.expect(P9TokKind.Comma, "`,`")?
 
-        var flags = 0
+        var flags = TextFlagMask.empty()
         if self.peek().kind != P9TokKind.Dollar {
-            flags = self.parse_const_expr()?
+            flags = TextFlagMask.from(self.parse_const_expr()?)
             discard self.expect(P9TokKind.Comma, "`,`")?
         }
         discard self.expect(P9TokKind.Dollar, "`$frame`")?
@@ -902,8 +902,9 @@ impl Parser {
         })
     }
 
-    fn parse_data_decl(inout self, line Int) Result[DataDecl, P9Error] {
+    fn parse_data_decl(inout self, line LineNo) Result[DataDecl, P9Error] {
         let (sym, is_local, _, off) = self.parse_sym_head()?
+        let data_off = DataOff.from(off)
         discard self.expect(P9TokKind.LParen, "`(`")?
         discard self.expect(P9TokKind.Ident, "`SB`")?
         discard self.expect(P9TokKind.RParen, "`)`")?
@@ -918,7 +919,7 @@ impl Parser {
             return Ok(DataDecl {
                     raw_sym = sym,
                     is_local,
-                    offset = off,
+                    offset = data_off,
                     width,
                     val_kind = DataValKind.StrVal,
                     int_val = 0,
@@ -936,7 +937,7 @@ impl Parser {
             return Ok(DataDecl {
                     raw_sym = sym,
                     is_local,
-                    offset = off,
+                    offset = data_off,
                     width,
                     val_kind = DataValKind.SymRef,
                     int_val = 0,
@@ -951,7 +952,7 @@ impl Parser {
             return Ok(DataDecl {
                     raw_sym = sym,
                     is_local,
-                    offset = off,
+                    offset = data_off,
                     width,
                     val_kind = DataValKind.FloatVal,
                     int_val = 0,
@@ -967,7 +968,7 @@ impl Parser {
             return Ok(DataDecl {
                     raw_sym = sym,
                     is_local,
-                    offset = off,
+                    offset = data_off,
                     width,
                     val_kind = DataValKind.FloatVal,
                     int_val = 0,
@@ -981,7 +982,7 @@ impl Parser {
         Ok(DataDecl {
                 raw_sym = sym,
                 is_local,
-                offset = off,
+                offset = data_off,
                 width,
                 val_kind = DataValKind.IntVal,
                 int_val = iv,
@@ -992,15 +993,15 @@ impl Parser {
         })
     }
 
-    fn parse_globl_decl(inout self, line Int) Result[GloblDecl, P9Error] {
+    fn parse_globl_decl(inout self, line LineNo) Result[GloblDecl, P9Error] {
         let (sym, is_local, _, _) = self.parse_sym_head()?
         discard self.expect(P9TokKind.LParen, "`(`")?
         discard self.expect(P9TokKind.Ident, "`SB`")?
         discard self.expect(P9TokKind.RParen, "`)`")?
         discard self.expect(P9TokKind.Comma, "`,`")?
-        var flags = 0
+        var flags = TextFlagMask.empty()
         if self.peek().kind != P9TokKind.Dollar {
-            flags = self.parse_const_expr()?
+            flags = TextFlagMask.from(self.parse_const_expr()?)
             discard self.expect(P9TokKind.Comma, "`,`")?
         }
         discard self.expect(P9TokKind.Dollar, "`$size`")?
@@ -1063,18 +1064,18 @@ pure fn wrap_mul64(a Int, b Int) Int {
 
 pure fn lookup_known_const(name Text) Int {
     match name {
-        "NOPROF" => TF_NOPROF
-        "DUPOK" => TF_DUPOK
-        "NOSPLIT" => TF_NOSPLIT
-        "RODATA" => TF_RODATA
-        "NOPTR" => TF_NOPTR
-        "WRAPPER" => TF_WRAPPER
-        "NEEDCTXT" => TF_NEEDCTXT
-        "LOCAL" => TF_LOCAL
-        "REFLECTMETHOD" => TF_REFLECTMETHOD
-        "NOFRAME" => TF_NOFRAME
-        "TOPFRAME" => TF_TOPFRAME
-        "ABIWRAPPER" => TF_ABIWRAPPER
+        "NOPROF" => TF_NOPROF.raw()
+        "DUPOK" => TF_DUPOK.raw()
+        "NOSPLIT" => TF_NOSPLIT.raw()
+        "RODATA" => TF_RODATA.raw()
+        "NOPTR" => TF_NOPTR.raw()
+        "WRAPPER" => TF_WRAPPER.raw()
+        "NEEDCTXT" => TF_NEEDCTXT.raw()
+        "LOCAL" => TF_LOCAL.raw()
+        "REFLECTMETHOD" => TF_REFLECTMETHOD.raw()
+        "NOFRAME" => TF_NOFRAME.raw()
+        "TOPFRAME" => TF_TOPFRAME.raw()
+        "ABIWRAPPER" => TF_ABIWRAPPER.raw()
         "VL" => 16
         "PL" => 2
         _ => -1

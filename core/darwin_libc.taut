@@ -160,13 +160,13 @@ pub fn emit_darwin_tailcall_trampoline(
 
     var fb = KirFuncBuilder.new(
         tramp_kir_name,
-        td.is_local || ((td.flags & TF_LOCAL) != 0),
+        td.is_local || td.flags.has(TF_LOCAL),
         sig.param_tys,
         sig.ret_tys,
         "c",
         false,
     )
-    var args List[Int] = []
+    var args List[KirValId] = []
     var pi = 0
     while pi < len(sig.param_tys) {
         args.push(fb.param_val(pi))

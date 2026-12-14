@@ -1,0 +1,289 @@
+// core/ids.taut — Zero-Cost `@distinct` Nominal IDs, Register Indices, Offsets & Bitmasks
+//
+// Compile-time nominal separation across the entire 5-arch Plan 9 -> Kova KIR compiler:
+//   - KIR IR & CFG IDs (`KirValId`, `KirSlotId`, `KirBlockId`, `InstrIdx`) prevent swapping
+//     SSA value IDs, stack-slot pointers, basic block IDs, and PC instruction indices.
+//   - Per-architecture register IDs (`Arm64GprId`, `Amd64GprId`, `Riscv64GprId`, `Arm32GprId`,
+//     `WasmLocalId`, FP/Vec/Pred/Opmask/x87 classes, and `AbiRegId`) prevent cross-ISA or
+//     cross-class register index confusion, with static `where` bounds verified by L0/L1.
+//   - Frame/data byte offsets (`FpOff`, `DataOff`), source coordinates (`LineNo`, `ColNo`),
+//     and typed bitmasks (`TextFlagMask`, `CondFlagMask`, `CpuFeatureMask`) prevent mixing
+//     unrelated integer domains while compiling to raw zero-overhead 64-bit scalars.
+
+import std.verify
+
+// =========================================================================
+// 1. KIR SSA IR & Control-Flow IDs
+// =========================================================================
+
+/// Kova KIR SSA virtual register ID (`%v0`, `%v1`, ...; sentinel `-1` for void/none).
+@distinct @derive(Eq, Ord, Hash)
+pub type KirValId = Int
+
+impl KirValId {
+    pub pure fn none() KirValId { KirValId.from(-1) }
+    pub pure fn is_valid(self) Bool { self.raw() >= 0 }
+}
+
+/// Hoisted `stack_slot.ptr<as0>` pointer ID allocated in `bb0` (sentinel `-1` for none).
+/// Nominally distinct from `KirValId` so `store_slot_i64(slot, val)` can never swap args!
+@distinct @derive(Eq, Ord, Hash)
+pub type KirSlotId = Int
+
+impl KirSlotId {
+    pub pure fn none() KirSlotId { KirSlotId.from(-1) }
+    pub pure fn is_valid(self) Bool { self.raw() >= 0 }
+    /// Explicit projection of a hoisted stack-slot pointer into an SSA `ptr<as0>` value ID.
+    pub pure fn as_val(self) KirValId { KirValId.from(self.raw()) }
+}
+
+/// Kova KIR basic block ID (`bb0`, `bb1`, ...; sentinel `-1` for none).
+@distinct @derive(Eq, Ord, Hash)
+pub type KirBlockId = Int
+
+impl KirBlockId {
+    pub pure fn entry() KirBlockId { KirBlockId.from(0) }
+    pub pure fn none() KirBlockId { KirBlockId.from(-1) }
+    pub pure fn is_valid(self) Bool { self.raw() >= 0 }
+}
+
+/// Zero-based Plan 9 instruction index within a `TextDecl`'s flat instruction stream.
+@distinct @derive(Eq, Ord, Hash)
+pub type InstrIdx = Int
+
+impl InstrIdx {
+    pub pure fn zero() InstrIdx { InstrIdx.from(0) }
+    pub pure fn next(self) InstrIdx { InstrIdx.from(self.raw() + 1) }
+    pub pure fn offset(self, delta Int) InstrIdx { InstrIdx.from(self.raw() + delta) }
+}
+
+// =========================================================================
+// 2. Per-Architecture Register File IDs (Verified Range Bounds)
+// =========================================================================
+
+/// ARM64 GPR index (`R0..R30` => `0..30`, `ZR` => `31`, invalid => `-1`).
+@distinct @derive(Eq, Ord, Hash)
+pub type Arm64GprId = Int where self >= -1 && self <= 31
+
+impl Arm64GprId {
+    pub pure fn none() Arm64GprId { Arm64GprId.from(-1) }
+    pub pure fn is_valid(self) Bool { self.raw() >= 0 }
+    pub pure fn is_gp(self) Bool { self.raw() >= 0 && self.raw() <= 30 }
+    pub pure fn is_zr(self) Bool { self.raw() == 31 }
+}
+
+/// ARM64 scalar FP register index (`F0..F31` => `0..31`, invalid => `-1`).
+@distinct @derive(Eq, Ord, Hash)
+pub type Arm64FpId = Int where self >= -1 && self <= 31
+
+impl Arm64FpId {
+    pub pure fn none() Arm64FpId { Arm64FpId.from(-1) }
+    pub pure fn is_valid(self) Bool { self.raw() >= 0 }
+}
+
+/// ARM64 NEON / SVE vector register index (`V0..V31` / `Z0..Z31` => `0..31`, invalid => `-1`).
+@distinct @derive(Eq, Ord, Hash)
+pub type Arm64VecId = Int where self >= -1 && self <= 31
+
+impl Arm64VecId {
+    pub pure fn none() Arm64VecId { Arm64VecId.from(-1) }
+    pub pure fn is_valid(self) Bool { self.raw() >= 0 }
+}
+
+/// ARM64 SVE predicate register index (`P0..P15` => `0..15`, invalid => `-1`).
+@distinct @derive(Eq, Ord, Hash)
+pub type Arm64PredId = Int where self >= -1 && self <= 15
+
+impl Arm64PredId {
+    pub pure fn none() Arm64PredId { Arm64PredId.from(-1) }
+    pub pure fn is_valid(self) Bool { self.raw() >= 0 }
+}
+
+/// AMD64 / 386 GPR index (`AX..R15` => `0..15`, invalid => `-1`).
+@distinct @derive(Eq, Ord, Hash)
+pub type Amd64GprId = Int where self >= -1 && self <= 15
+
+impl Amd64GprId {
+    pub pure fn none() Amd64GprId { Amd64GprId.from(-1) }
+    pub pure fn is_valid(self) Bool { self.raw() >= 0 }
+}
+
+/// AMD64 XMM/YMM/ZMM vector register index (`0..31`, invalid => `-1`).
+@distinct @derive(Eq, Ord, Hash)
+pub type Amd64VecId = Int where self >= -1 && self <= 31
+
+impl Amd64VecId {
+    pub pure fn none() Amd64VecId { Amd64VecId.from(-1) }
+    pub pure fn is_valid(self) Bool { self.raw() >= 0 }
+    pub pure fn is_xmm16(self) Bool { self.raw() >= 0 && self.raw() < 16 }
+}
+
+/// AMD64 AVX-512 opmask register index (`K0..K7` => `0..7`, invalid => `-1`).
+@distinct @derive(Eq, Ord, Hash)
+pub type Amd64KRegId = Int where self >= -1 && self <= 7
+
+impl Amd64KRegId {
+    pub pure fn none() Amd64KRegId { Amd64KRegId.from(-1) }
+    pub pure fn is_valid(self) Bool { self.raw() >= 0 }
+}
+
+/// x87 FP stack / MMX register index (`F0..F7` / `ST0..ST7` / `M0..M7` => `0..7`, invalid => `-1`).
+@distinct @derive(Eq, Ord, Hash)
+pub type Amd64X87Id = Int where self >= -1 && self <= 7
+
+impl Amd64X87Id {
+    pub pure fn none() Amd64X87Id { Amd64X87Id.from(-1) }
+    pub pure fn is_valid(self) Bool { self.raw() >= 0 }
+}
+
+/// RISC-V64 GPR index (`X0..X31` => `0..31`, `ZERO` => `0`, invalid => `-1`).
+@distinct @derive(Eq, Ord, Hash)
+pub type Riscv64GprId = Int where self >= -1 && self <= 31
+
+impl Riscv64GprId {
+    pub pure fn none() Riscv64GprId { Riscv64GprId.from(-1) }
+    pub pure fn is_valid(self) Bool { self.raw() >= 0 }
+    pub pure fn is_zero(self) Bool { self.raw() == 0 }
+    pub pure fn is_nonzero(self) Bool { self.raw() > 0 }
+}
+
+/// RISC-V64 FP register index (`F0..F31` => `0..31`, invalid => `-1`).
+@distinct @derive(Eq, Ord, Hash)
+pub type Riscv64FpId = Int where self >= -1 && self <= 31
+
+impl Riscv64FpId {
+    pub pure fn none() Riscv64FpId { Riscv64FpId.from(-1) }
+    pub pure fn is_valid(self) Bool { self.raw() >= 0 }
+}
+
+/// RISC-V64 RVV vector register index (`V0..V31` => `0..31`, invalid => `-1`).
+@distinct @derive(Eq, Ord, Hash)
+pub type Riscv64VecId = Int where self >= -1 && self <= 31
+
+impl Riscv64VecId {
+    pub pure fn none() Riscv64VecId { Riscv64VecId.from(-1) }
+    pub pure fn is_valid(self) Bool { self.raw() >= 0 }
+}
+
+/// ARM32 (ARMv7) GPR index (`R0..R15` => `0..15`, invalid => `-1`).
+@distinct @derive(Eq, Ord, Hash)
+pub type Arm32GprId = Int where self >= -1 && self <= 15
+
+impl Arm32GprId {
+    pub pure fn none() Arm32GprId { Arm32GprId.from(-1) }
+    pub pure fn is_valid(self) Bool { self.raw() >= 0 }
+}
+
+/// ARM32 VFP register index (`F0..F15` => `0..15`, invalid => `-1`).
+@distinct @derive(Eq, Ord, Hash)
+pub type Arm32FpId = Int where self >= -1 && self <= 15
+
+impl Arm32FpId {
+    pub pure fn none() Arm32FpId { Arm32FpId.from(-1) }
+    pub pure fn is_valid(self) Bool { self.raw() >= 0 }
+}
+
+/// WebAssembly Plan 9 virtual local index (`0..40`, invalid => `-1`).
+@distinct @derive(Eq, Ord, Hash)
+pub type WasmLocalId = Int where self >= -1 && self <= 40
+
+impl WasmLocalId {
+    pub pure fn none() WasmLocalId { WasmLocalId.from(-1) }
+    pub pure fn is_valid(self) Bool { self.raw() >= 0 }
+}
+
+/// Cross-architecture Go ABIInternal register slot (`0..40`, or `-1` for stack-passed ABI0 slot).
+@distinct @derive(Eq, Ord, Hash)
+pub type AbiRegId = Int where self >= -1 && self <= 40
+
+impl AbiRegId {
+    pub pure fn none() AbiRegId { AbiRegId.from(-1) }
+    pub pure fn is_valid(self) Bool { self.raw() >= 0 }
+    pub pure fn from_arm64(r Arm64GprId) AbiRegId { AbiRegId.from(r.raw()) }
+    pub pure fn from_amd64(r Amd64GprId) AbiRegId { AbiRegId.from(r.raw()) }
+    pub pure fn from_riscv64(r Riscv64GprId) AbiRegId { AbiRegId.from(r.raw()) }
+    pub pure fn from_arm32(r Arm32GprId) AbiRegId { AbiRegId.from(r.raw()) }
+    pub pure fn from_wasm(r WasmLocalId) AbiRegId { AbiRegId.from(r.raw()) }
+}
+
+// =========================================================================
+// 3. Memory Offsets, Source Coordinates & Typed Bitmasks
+// =========================================================================
+
+/// Go ABI0 frame-pointer byte offset (`name+off(FP)`).
+@distinct @derive(Eq, Ord, Hash)
+pub type FpOff = Int
+
+impl FpOff {
+    pub pure fn zero() FpOff { FpOff.from(0) }
+    pub pure fn offset(self, delta Int) FpOff { FpOff.from(self.raw() + delta) }
+}
+
+/// `DATA` / `GLOBL` static symbol byte offset & relocation offset.
+@distinct @derive(Eq, Ord, Hash)
+pub type DataOff = Int
+
+impl DataOff {
+    pub pure fn zero() DataOff { DataOff.from(0) }
+    pub pure fn offset(self, delta Int) DataOff { DataOff.from(self.raw() + delta) }
+}
+
+/// One-based Plan 9 source line number (nominally distinct from widths, indices, and offsets).
+@distinct @derive(Eq, Ord, Hash)
+pub type LineNo = Int
+
+impl LineNo {
+    pub pure fn first() LineNo { LineNo.from(1) }
+    pub pure fn next(self) LineNo { LineNo.from(self.raw() + 1) }
+}
+
+/// One-based Plan 9 source column number.
+@distinct @derive(Eq, Ord, Hash)
+pub type ColNo = Int
+
+impl ColNo {
+    pub pure fn first() ColNo { ColNo.from(1) }
+    pub pure fn next(self) ColNo { ColNo.from(self.raw() + 1) }
+}
+
+/// Go `textflag.h` attribute bitmask (`NOSPLIT`, `NOFRAME`, `RODATA`, `NOPTR`, `LOCAL`, ...).
+@distinct @derive(Eq, Ord, Hash)
+pub type TextFlagMask = Int
+
+impl TextFlagMask {
+    pub pure fn empty() TextFlagMask { TextFlagMask.from(0) }
+    pub pure fn has(self, flag TextFlagMask) Bool { (self.raw() & flag.raw()) != 0 }
+    pub pure fn with(self, flag TextFlagMask) TextFlagMask {
+        TextFlagMask.from(self.raw() | flag.raw())
+    }
+}
+
+/// Architectural condition-flag bitmask (`FL_Z | FL_N | FL_C | FL_V`, 4-bit `0..15`).
+@distinct @derive(Eq, Ord, Hash)
+pub type CondFlagMask = Int where self >= 0 && self <= 15
+
+impl CondFlagMask {
+    pub pure fn has(self, flag CondFlagMask) Bool { (self.raw() & flag.raw()) != 0 }
+    pub pure fn with(self, flag CondFlagMask) CondFlagMask {
+        CondFlagMask.from((self.raw() | flag.raw()) & 15)
+    }
+}
+
+/// Hardware CPU feature gate bitmask (`FEAT_BASE`, `FEAT_ATOMICS`, ..., `FEAT_SVE`).
+@distinct @derive(Eq, Ord, Hash)
+pub type CpuFeatureMask = Int where self >= 0
+
+impl CpuFeatureMask {
+    pub pure fn has(self, feat CpuFeatureMask) Bool { (self.raw() & feat.raw()) != 0 }
+    pub pure fn with(self, feat CpuFeatureMask) CpuFeatureMask {
+        CpuFeatureMask.from(self.raw() | feat.raw())
+    }
+}
+
+/// Verified poison-free 64-bit shift count (`0..=63`).
+@distinct @derive(Eq, Ord, Hash)
+pub type ShiftAmt64 = Int where self >= 0 && self <= 63
+
+/// Verified poison-free 32-bit shift count (`0..=31`).
+@distinct @derive(Eq, Ord, Hash)
+pub type ShiftAmt32 = Int where self >= 0 && self <= 31
