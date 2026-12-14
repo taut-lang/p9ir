@@ -1,0 +1,344 @@
+// core/mod_asm_adapter.taut — Thin Adapter from `kova.mod_asm` (`D-68` Phase 2b) -> `p9ir` AST
+// Replaces 1,707 LOC of duplicated `core/lexer.taut` + `core/parser.taut` by consuming
+// Kova's single-source, Go-runtime-agnostic `parse_plan9_raw_module` lossless DTO directly.
+
+import kova.mod_asm as kasm
+
+pure fn arch_to_kova_asm_arch(arch Arch) kasm.AsmArch {
+    match arch {
+        Arch.Arm64 => kasm.AsmArch.AArch64
+        Arch.Amd64 => kasm.AsmArch.X86_64
+        Arch.X86_32 => kasm.AsmArch.X86_32
+        Arch.Riscv64 => kasm.AsmArch.Riscv64
+        Arch.Arm32 => kasm.AsmArch.Arm32
+        Arch.Wasm => kasm.AsmArch.Wasm
+    }
+}
+
+pure fn adapt_go_abi(tag Text) GoAbi {
+    match tag {
+        "ABIInternal" => GoAbi.AbiInternal
+        "ABI0" => GoAbi.Abi0
+        _ => GoAbi.Default
+    }
+}
+
+pure fn adapt_shift_kind(op Text) ShiftKind {
+    match op {
+        "<<" => ShiftKind.Lsl
+        ">>" => ShiftKind.Lsr
+        "->" => ShiftKind.Asr
+        "@>" => ShiftKind.Ror
+        "UXTB" => ShiftKind.Uxtb
+        "UXTH" => ShiftKind.Uxth
+        "UXTW" => ShiftKind.Uxtw
+        "UXTX" => ShiftKind.Uxtx
+        "SXTB" => ShiftKind.Sxtb
+        "SXTH" => ShiftKind.Sxth
+        "SXTW" => ShiftKind.Sxtw
+        "SXTX" => ShiftKind.Sxtx
+        _ => ShiftKind.NoShift
+    }
+}
+
+pure fn adapt_operand(op kasm.AsmOperand, arch Arch) Operand {
+    match op.kind {
+        kasm.AsmOpKind.Reg => Operand.make_reg(op.raw_reg)
+        kasm.AsmOpKind.Vec => {
+            var arr = op.sym_name
+            if arr.starts_with("/") && arr.len() > 1 {
+                arr = arr[1..arr.len()]
+            }
+            var o = Operand.empty(OperandKind.VecReg)
+            o.reg = op.raw_reg
+            o.arrange = arr
+            o.lane = op.vec_lane
+            o
+        }
+        kasm.AsmOpKind.RegShift => {
+            var o = Operand.empty(OperandKind.RegShift)
+            o.reg = op.raw_reg
+            o.reg2 = op.raw_reg2
+            o.shift_kind = adapt_shift_kind(op.sym_name)
+            o.imm = if op.raw_reg2.len() > 0 { 0 } else { op.imm_val }
+            o
+        }
+        kasm.AsmOpKind.Imm => Operand.make_imm(op.imm_val)
+        kasm.AsmOpKind.FloatImm => {
+            var o = Operand.empty(OperandKind.FloatImm)
+            o.reg = op.expr_text
+            o
+        }
+        kasm.AsmOpKind.SymAddr => {
+            let sym = if op.raw_reg.len() > 0 { op.raw_reg } else { op.sym_name }
+            Operand.make_sym_addr(sym, op.sym_local, op.imm_val, adapt_go_abi(op.sym_abi))
+        }
+        kasm.AsmOpKind.Sym => {
+            if op.raw_reg.len() > 0 {
+                var o = Operand.make_sym_ref(op.raw_reg, op.sym_local, op.imm_val, adapt_go_abi(op.sym_abi))
+                if op.raw_reg2.len() > 0 {
+                    o.reg2 = op.raw_reg2
+                    o.scale = if op.scale > 0 { op.scale } else { 1 }
+                }
+                o
+            } else {
+                Operand.make_label(op.sym_name)
+            }
+        }
+        kasm.AsmOpKind.FpSlot => Operand.make_fp(op.sym_name, op.imm_val)
+        kasm.AsmOpKind.SpSlot => Operand.make_sp(op.sym_name, op.imm_val)
+        kasm.AsmOpKind.FpAddr => Operand.make_fp_addr(op.sym_name, op.imm_val)
+        kasm.AsmOpKind.SpAddr => Operand.make_sp_addr(op.sym_name, op.imm_val)
+        kasm.AsmOpKind.Mem => {
+            let sc = if op.sym_name.len() > 0 {
+                1 << (op.scale & 3)
+            } else if op.scale > 0 {
+                op.scale
+            } else {
+                1
+            }
+            Operand.make_mem(op.raw_reg, op.imm_val, op.raw_reg2, sc)
+        }
+        kasm.AsmOpKind.MemAddr => {
+            var o = Operand.make_mem_addr(op.raw_reg, op.imm_val)
+            o.reg2 = op.raw_reg2
+            o.scale = if op.scale > 0 { op.scale } else { 1 }
+            o
+        }
+        kasm.AsmOpKind.PcRel => {
+            var o = Operand.empty(OperandKind.PcRel)
+            o.imm = op.imm_val
+            o
+        }
+        kasm.AsmOpKind.RegPair => {
+            var o = Operand.empty(OperandKind.RegPair)
+            o.reg = op.raw_reg
+            o.reg2 = op.raw_reg2
+            o
+        }
+        kasm.AsmOpKind.VecList => {
+            var o = Operand.empty(OperandKind.VecList)
+            o.vec_regs = op.vec_regs
+            o.vec_arrs = op.vec_arrs
+            o
+        }
+        kasm.AsmOpKind.RegList => {
+            var o = Operand.empty(OperandKind.RegList)
+            o.vec_regs = op.vec_regs
+            o
+        }
+        kasm.AsmOpKind.TlsMem => {
+            var o = Operand.make_tls_mem(op.raw_reg, op.imm_val)
+            o.reg2 = op.raw_reg2
+            o
+        }
+        _ => Operand.make_label(op.sym_name)
+    }
+}
+
+pure fn adapt_data_val_kind(vk Int) DataValKind {
+    if vk == kasm.P9_DATA_STR {
+        DataValKind.StrVal
+    } else if vk == kasm.P9_DATA_SYM {
+        DataValKind.SymRef
+    } else if vk == kasm.P9_DATA_FLOAT {
+        DataValKind.FloatVal
+    } else {
+        DataValKind.IntVal
+    }
+}
+
+/// Identifies standard Plan 9 register names across all 6 supported architectures via `kova.mod_asm`.
+pub pure fn is_likely_reg_name(s Text) Bool {
+    if s == "FP" || s == "SB" || s == "SP" || s == "PC" || s == "TLS" || s == "FS" || s == "GS" {
+        return true
+    }
+    let (ok_a64, _, _, _) = kasm.parse_plan9_a64_reg(s, 8)
+    if ok_a64 { return true }
+    let (ok_x64, _, _, _) = kasm.parse_plan9_x64_reg(s, 8)
+    if ok_x64 { return true }
+    let (ok_rv, _, _, _) = kasm.parse_plan9_rv64_reg(s)
+    if ok_rv { return true }
+    let (ok_a32, _, _, _) = kasm.parse_plan9_arm32_reg(s, 4)
+    if ok_a32 { return true }
+    let (ok_w, _, _, _) = kasm.parse_plan9_wasm_reg(s)
+    ok_w
+}
+
+/// Parse preprocessed Plan 9 assembly source for a specific target `Arch` via `kova.mod_asm`.
+pub fn parse_plan9_for_arch(file Text, src Text, arch Arch) Result[AsmFile, P9Error] {
+    let karch = arch_to_kova_asm_arch(arch)
+    // Pass SVE vector/predicate length constants (`VL=16`, `PL=2`) alongside Plan 9 textflags
+    let m = match kasm.parse_plan9_raw_module(src, karch, [("VL", "16"), ("PL", "2")]) {
+        Ok(v) => v
+        Err(e) => return Err(P9Error.parse(file, LineNo.first(), e))
+    }
+
+    var out = AsmFile.empty(file)
+
+    var di = 0
+    while di < len(m.p9_datas) {
+        let d = m.p9_datas[di]
+        out.datas.push(DataDecl {
+                raw_sym = d.raw_sym,
+                is_local = d.is_local,
+                offset = DataOff.from(d.offset),
+                width = d.width,
+                val_kind = adapt_data_val_kind(d.val_kind),
+                int_val = d.int_val,
+                str_val = d.str_val,
+                sym_val = d.sym_val,
+                sym_off = d.sym_off,
+                line = LineNo.from(if d.line > 0 { d.line } else { 1 }),
+        })
+        di += 1
+    }
+
+    var gi = 0
+    while gi < len(m.p9_globls) {
+        let g = m.p9_globls[gi]
+        out.globls.push(GloblDecl {
+                raw_sym = g.raw_sym,
+                is_local = g.is_local,
+                flags = TextFlagMask.from(g.flags),
+                size = g.size,
+                line = LineNo.from(if g.line > 0 { g.line } else { 1 }),
+        })
+        gi += 1
+    }
+
+    // Reconstruct per-TEXT `TextDecl` streams from `.text` section items
+    var has_cur = false
+    var cur_td = TextDecl {
+        raw_sym = "",
+        is_local = false,
+        abi = GoAbi.Default,
+        flags = TextFlagMask.empty(),
+        frame_size = 0,
+        arg_size = -1,
+        items = [],
+        line = LineNo.first(),
+    }
+    var skip_entry_label = false
+
+    if len(m.sections) > 0 {
+        let items = m.sections[0].items
+        var ii = 0
+        while ii < len(items) {
+            let it = items[ii]
+            let ln = LineNo.from(if it.line > 0 { it.line } else { 1 })
+            match it.kind {
+                kasm.AsmItemKind.TextHeader => {
+                    if has_cur {
+                        out.texts.push(cur_td)
+                    }
+                    let tidx = it.align_bytes
+                    if tidx >= 0 && tidx < len(m.p9_texts) {
+                        let tm = m.p9_texts[tidx]
+                        cur_td = TextDecl {
+                            raw_sym = tm.raw_sym,
+                            is_local = tm.is_local,
+                            abi = adapt_go_abi(tm.abi_tag),
+                            flags = TextFlagMask.from(tm.flags),
+                            frame_size = tm.frame_size,
+                            arg_size = tm.arg_size,
+                            items = [],
+                            line = LineNo.from(if tm.line > 0 { tm.line } else { 1 }),
+                        }
+                        has_cur = true
+                        skip_entry_label = true
+                    }
+                }
+                kasm.AsmItemKind.Label => {
+                    if skip_entry_label {
+                        skip_entry_label = false
+                    } else if has_cur {
+                        cur_td.items.push(AsmItem.make_label(it.label_name, ln))
+                    }
+                }
+                kasm.AsmItemKind.Inst => {
+                    if has_cur {
+                        let ins = it.inst
+                        let pref = ins.prefix
+                        if pref == "REP" || pref == "REPN" || pref == "REPE" || pref == "REPNE" {
+                            cur_td.items.push(AsmItem.make_inst(AsmInst {
+                                        mnemonic = pref,
+                                        operands = [],
+                                        has_lock = false,
+                                        line = ln,
+                            }))
+                        }
+                        var ops List[Operand] = []
+                        var oi = 0
+                        while oi < len(ins.ops) {
+                            ops.push(adapt_operand(ins.ops[oi], arch))
+                            oi += 1
+                        }
+                        let mn = if ins.raw_mnemonic.len() > 0 { ins.raw_mnemonic } else { ins.mnemonic }
+                        cur_td.items.push(AsmItem.make_inst(AsmInst {
+                                    mnemonic = mn,
+                                    operands = ops,
+                                    has_lock = ins.has_lock,
+                                    line = ln,
+                        }))
+                    }
+                }
+                kasm.AsmItemKind.Align => {
+                    if has_cur {
+                        cur_td.items.push(AsmItem.make_inst(AsmInst {
+                                    mnemonic = "PCALIGN",
+                                    operands = [Operand.make_imm(it.align_bytes)],
+                                    has_lock = false,
+                                    line = ln,
+                        }))
+                    }
+                }
+                kasm.AsmItemKind.FuncData => {
+                    if has_cur {
+                        cur_td.items.push(AsmItem.make_inst(AsmInst {
+                                    mnemonic = "FUNCDATA",
+                                    operands = [
+                                        Operand.make_imm(it.align_bytes),
+                                        Operand.make_sym_ref(it.label_name, false, it.sym_addend, GoAbi.Default),
+                                    ],
+                                    has_lock = false,
+                                    line = ln,
+                        }))
+                    }
+                }
+                kasm.AsmItemKind.PcData => {
+                    if has_cur {
+                        cur_td.items.push(AsmItem.make_inst(AsmInst {
+                                    mnemonic = "PCDATA",
+                                    operands = [Operand.make_imm(it.align_bytes), Operand.make_imm(it.sym_addend)],
+                                    has_lock = false,
+                                    line = ln,
+                        }))
+                    }
+                }
+                kasm.AsmItemKind.NoLocalPtrs => {
+                    if has_cur {
+                        cur_td.items.push(AsmItem.make_inst(AsmInst {
+                                    mnemonic = "NO_LOCAL_POINTERS",
+                                    operands = [],
+                                    has_lock = false,
+                                    line = ln,
+                        }))
+                    }
+                }
+                _ => {}
+            }
+            ii += 1
+        }
+    }
+    if has_cur {
+        out.texts.push(cur_td)
+    }
+
+    Ok(out)
+}
+
+/// Parse preprocessed Plan 9 assembly source into an `AsmFile` AST (defaults to ARM64 syntax).
+pub fn parse_plan9(file Text, src Text) Result[AsmFile, P9Error] {
+    parse_plan9_for_arch(file, src, Arch.Arm64)
+}

@@ -15,8 +15,7 @@ Designed as both a standalone CLI (`p9ir translate`, `p9ir check`, `p9ir scan`) 
   ┌──────────────────────────┐
   │ core/                    │  Shared front-end & single-source metadata (separate .tautmeta!)
   │  ├─ preproc.taut         │   //go:build, #include (textflag/funcdata/go_tls/abi_*/go_asm.h), ## pasting
-  │  ├─ lexer.taut           │   UTF-8 Go symbols (`·`, `∕`), wrapping 64-bit & C99 hex float (`0x...p0`) literals
-  │  ├─ parser.taut          │   Multi-dot suffixes, scaled index `off(R1)(R2*s)`/`R3<<2(R12)`, `0(TLS)`/`FS:`/`GS:`
+  │  ├─ mod_asm_adapter.taut │   Thin lossless adapter over `kova.mod_asm` (`D-68` single-source Plan 9 parser)
   │  ├─ ast.taut             │   6-target `Arch` AST & `@verify.checkfree` bit packers
   │  ├─ opspec.taut          │   Single-source declarative `OpSpec` table (family, width, flags, features)
   │  ├─ format.taut          │   Format-level `(opcode, operand-shape)` descriptor (`MOVD(Mem,Reg)`, etc.)
