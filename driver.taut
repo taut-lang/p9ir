@@ -17,39 +17,39 @@ import arch.wasm
 pub const P9IR_VERSION Text = "0.4.0"
 
 pub record TranslateConfig {
-    arch          Arch
-    module_name   Text
-    pkg_prefix    Text
-    preproc       PreprocConfig
-    sigs          collections.Map[Text, FuncSig]
-    expand_non_tv Bool // true => expand CLZ/CTZ/POPCNT/BITREV/UMULH to pure BV for `kova verify-equiv`
-    darwin_libc   Bool // true => lower `JMP/BL libc_*` directly to Kova `tailcall`/`call` against libSystem
+    pub arch          Arch
+    pub module_name   Text
+    pub pkg_prefix    Text
+    pub preproc       PreprocConfig
+    pub sigs          collections.Map[Text, FuncSig]
+    pub expand_non_tv Bool // true => expand CLZ/CTZ/POPCNT/BITREV/UMULH to pure BV for `kova verify-equiv`
+    pub darwin_libc   Bool // true => lower `JMP/BL libc_*` directly to Kova `tailcall`/`call` against libSystem
 }
 
 pub record TranslateResult {
-    kir                Text
-    funcs              List[Text]
-    data_blobs         List[Text]
-    externs            List[Text]
-    inst_count         Int
-    darwin_trampolines Int
-    build_exprs        List[Text]
-    build_match        Bool
+    pub kir                Text
+    pub funcs              List[Text]
+    pub data_blobs         List[Text]
+    pub externs            List[Text]
+    pub inst_count         Int
+    pub darwin_trampolines Int
+    pub build_exprs        List[Text]
+    pub build_match        Bool
 }
 
 pub record ScanFileReport {
-    file_name         Text
-    arch              Arch
-    parsed            Bool
-    translated        Bool
-    text_count        Int
-    total_insts       Int
-    supported_insts   Int
-    unique_mnemonics  List[Text]
-    unsupported_mns   List[Text]
-    unique_formats    List[Text]
-    supported_formats List[Text]
-    error_msg         Text
+    pub file_name         Text
+    pub arch              Arch
+    pub parsed            Bool
+    pub translated        Bool
+    pub text_count        Int
+    pub total_insts       Int
+    pub supported_insts   Int
+    pub unique_mnemonics  List[Text]
+    pub unsupported_mns   List[Text]
+    pub unique_formats    List[Text]
+    pub supported_formats List[Text]
+    pub error_msg         Text
 }
 
 impl TranslateConfig {

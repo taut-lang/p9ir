@@ -10,19 +10,19 @@ import std.collections
 import std.text
 
 pub record KirExternDecl {
-    name        Text
-    param_tys   List[KirTy]
-    ret_tys     List[KirTy]
-    cc          Text
-    is_variadic Bool
+    pub name        Text
+    pub param_tys   List[KirTy]
+    pub ret_tys     List[KirTy]
+    pub cc          Text
+    pub is_variadic Bool
 }
 
 pub record KirBlock {
-    id        KirBlockId
-    label     Text
-    lines     List[Text]
-    term_line Text
-    succs     List[KirBlockId]
+    pub id        KirBlockId
+    pub label     Text
+    pub lines     List[Text]
+    pub term_line Text
+    pub succs     List[KirBlockId]
 }
 
 pub record KirFuncBuilder {
@@ -35,8 +35,8 @@ pub record KirFuncBuilder {
     next_val           Int
     hoisted_slot_lines List[Text]
     blocks             List[KirBlock]
-    cur_bb             KirBlockId
-    inst_count         Int
+    pub cur_bb         KirBlockId
+    pub inst_count     Int
 }
 
 impl KirFuncBuilder {
@@ -1190,18 +1190,18 @@ impl KirFuncBuilder {
 // =========================================================================
 
 pub record KirModuleBuilder {
-    name          Text
-    data_blobs    List[KirDataBlob]
-    blob_seen     collections.Set[Text]
-    ext_data_refs List[Text]
-    ext_data_seen collections.Set[Text]
-    externs       List[KirExternDecl]
-    extern_seen   collections.Set[Text]
-    func_names    List[Text]
-    func_texts    List[Text]
-    defined_seen  collections.Set[Text]
-    total_insts   Int
-    trampolines   Int
+    name             Text
+    data_blobs       List[KirDataBlob]
+    blob_seen        collections.Set[Text]
+    ext_data_refs    List[Text]
+    ext_data_seen    collections.Set[Text]
+    pub externs      List[KirExternDecl]
+    extern_seen      collections.Set[Text]
+    pub func_names   List[Text]
+    func_texts       List[Text]
+    pub defined_seen collections.Set[Text]
+    pub total_insts  Int
+    pub trampolines  Int
 }
 
 impl KirModuleBuilder {

@@ -50,11 +50,11 @@ pub enum P9TokKind {
 }
 
 pub record P9Token {
-    kind    P9TokKind
-    text    Text
-    int_val Int
-    line    LineNo
-    col     ColNo
+    pub kind    P9TokKind
+    pub text    Text
+    pub int_val Int
+    pub line    LineNo
+    pub col     ColNo
 }
 
 impl P9Token {

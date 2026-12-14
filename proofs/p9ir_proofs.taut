@@ -34,7 +34,7 @@ pub type FpOff = Int where 0 <= self && self <= P9_MAX_FP_FRAME
 pub type DataOff = Int where 0 <= self && self <= P9_MAX_DATA_BLOB
 
 @distinct @derive(Eq, Ord, Hash)
-pub type ByteWidth = Int where self == 1 || self == 2 || self == 4 || self == 8
+pub type ByteWidth = Int where 1 <= self && self <= 8 && (self == 1 || self == 2 || self == 4 || self == 8)
 
 @distinct @derive(Eq, Ord, Hash)
 pub type Shift64 = Int where 0 <= self && self <= 63

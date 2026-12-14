@@ -174,9 +174,9 @@ pub pure fn is_arm64_sp(name Text) Bool {
 }
 
 pub record Amd64RegInfo {
-    idx      Amd64GprId // 0..15 or -1 if invalid
-    width    Int        // 1, 2, 4, or 8 bytes
-    is_high8 Bool       // true for AH/BH/CH/DH
+    pub idx      Amd64GprId // 0..15 or -1 if invalid
+    pub width    Int        // 1, 2, 4, or 8 bytes
+    pub is_high8 Bool       // true for AH/BH/CH/DH
 }
 
 /// AMD64 GPR index & sub-register width (`AX`=0, `CX`=1, `DX`=2, `BX`=3, `SP`=4, `BP`=5, `SI`=6, `DI`=7, `R8..R15`=8..15).
@@ -547,11 +547,11 @@ pub pure fn abi_slot_tys_match(a List[AbiSlot], b List[AbiSlot]) Bool {
 
 /// Shared lowering context passed from the root driver to every per-architecture backend.
 pub record LowerContext {
-    file_name     Text
-    pkg_prefix    Text
-    expand_non_tv Bool
-    darwin_libc   Bool
-    known_sigs    collections.Map[Text, FuncSig]
+    pub file_name     Text
+    pub pkg_prefix    Text
+    pub expand_non_tv Bool
+    pub darwin_libc   Bool
+    pub known_sigs    collections.Map[Text, FuncSig]
 }
 
 /// Verify ABI0 FP offset lies within `[0, MAX_FP_OFFSET]` and does not overflow frame bounds.
@@ -571,20 +571,20 @@ pub pure fn fp_slot_valid(offset FpOff, size Int) Bool
 // =========================================================================
 
 pub record AbiSlot {
-    name    Text
-    offset  FpOff    // ABI0 byte offset from FP (0, 8, 16, ...)
-    ty      KirTy
-    size    Int      // byte width (1, 2, 4, 8)
-    is_ret  Bool
-    reg_idx AbiRegId // ABIInternal register index (>= 0) or -1 for stack
+    pub name    Text
+    pub offset  FpOff    // ABI0 byte offset from FP (0, 8, 16, ...)
+    pub ty      KirTy
+    pub size    Int      // byte width (1, 2, 4, 8)
+    pub is_ret  Bool
+    pub reg_idx AbiRegId // ABIInternal register index (>= 0) or -1 for stack
 }
 
 pub record FuncSig {
-    name   Text
-    abi    GoAbi
-    params List[AbiSlot]
-    rets   List[AbiSlot]
-    cc     Text // "c" or "fast"
+    pub name   Text
+    pub abi    GoAbi
+    pub params List[AbiSlot]
+    pub rets   List[AbiSlot]
+    pub cc     Text // "c" or "fast"
 }
 
 impl FuncSig {
@@ -1014,19 +1014,19 @@ pure fn sort_slots_by_offset(m collections.Map[FpOff, AbiSlot]) List[AbiSlot] {
 // =========================================================================
 
 pub record KirDataReloc {
-    offset     DataOff
-    target_sym Text
+    pub offset     DataOff
+    pub target_sym Text
 }
 
 pub record KirDataBlob {
-    name      Text
-    is_rodata Bool
-    is_bss    Bool
-    is_local  Bool
-    align     Int
-    bytes     Bytes
-    bss_size  Int
-    relocs    List[KirDataReloc]
+    pub name      Text
+    pub is_rodata Bool
+    pub is_bss    Bool
+    pub is_local  Bool
+    pub align     Int
+    pub bytes     Bytes
+    pub bss_size  Int
+    pub relocs    List[KirDataReloc]
 }
 
 /// Assemble all `GLOBL` and `DATA` directives from `file` into Kova KIR data/bss blobs.

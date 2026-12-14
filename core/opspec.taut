@@ -120,14 +120,14 @@ pub const FEAT_SVE     CpuFeatureMask = CpuFeatureMask.from(512) // ARM64 SVE / 
 
 /// Single-source metadata record returned by `lookup_op_spec(arch, mn)` (zero-RC pure POD!).
 pub record OpSpec {
-    family        OpFamily
-    sem_op        KirSemOp
-    width         Int            // primary byte width: 0, 1, 2, 4, 8, or 16
-    flags_read    CondFlagMask   // FL_* bitmask
-    flags_written CondFlagMask   // FL_* bitmask
-    feature       CpuFeatureMask // FEAT_* bitmask
-    is_terminator Bool
-    supported     Bool           // true iff lowered directly by this arch backend
+    pub family        OpFamily
+    pub sem_op        KirSemOp
+    pub width         Int            // primary byte width: 0, 1, 2, 4, 8, or 16
+    pub flags_read    CondFlagMask   // FL_* bitmask
+    pub flags_written CondFlagMask   // FL_* bitmask
+    pub feature       CpuFeatureMask // FEAT_* bitmask
+    pub is_terminator Bool
+    pub supported     Bool           // true iff lowered directly by this arch backend
 }
 
 impl OpSpec {
