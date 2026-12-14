@@ -165,7 +165,7 @@ impl Translator {
     /// Translate raw Go Plan 9 `.s` source text directly to verified Kova KIR v0.1.
     pub fn translate_source(self, file_name Text, src Text) Result[TranslateResult, P9Error] {
         let pp = preprocess(file_name, src, self.cfg.preproc)?
-        var asm = parse_plan9(file_name, pp.source)?
+        var asm = parse_plan9_for_arch(file_name, pp.source, self.cfg.arch)?
         asm.build_tags = pp.build_exprs
         let res = self.translate_ast(asm)?
         Ok(TranslateResult {
@@ -343,7 +343,7 @@ pub fn scan_asm_source(arch Arch, file_name Text, src Text) ScanFileReport {
             }
         }
     }
-    let asm = match parse_plan9(file_name, pp.source) {
+    let asm = match parse_plan9_for_arch(file_name, pp.source, arch) {
         Ok(v) => v
         Err(e) => {
             return ScanFileReport {

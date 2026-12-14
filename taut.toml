@@ -1,4 +1,8 @@
 [package]
 name = "p9ir"
 version = "0.4.0"
+taut = "0.6"
 min_taut_version = "0.6.1"
+
+[dependencies]
+kova = { git = "https://github.com/taut-lang/kova.git", rev = "1ecfd44d1d92d7c478457c3f45ac02fa84cbc9c2" }
