@@ -11,11 +11,11 @@
 import std.text
 
 pub record DarwinLibcSig {
-    plan9_sym   Text
-    c_sym       Text
-    param_tys   List[KirTy]
-    ret_tys     List[KirTy]
-    is_variadic Bool
+    pub plan9_sym   Text
+    pub c_sym       Text
+    pub param_tys   List[KirTy]
+    pub ret_tys     List[KirTy]
+    pub is_variadic Bool
 }
 
 /// Map a Go Darwin `libc_*` Plan 9 symbol name to its native `libSystem.B.dylib` C symbol & signature.

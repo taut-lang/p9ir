@@ -11,9 +11,9 @@
 import std.text
 
 pub record ExclusiveTracker {
-    addr_slot   KirSlotId // hoisted i64 stack_slot storing reserved address
-    val_slot    KirSlotId // hoisted i64 stack_slot storing loaded reservation value (low word for pair)
-    val_hi_slot KirSlotId // hoisted i64 stack_slot storing high 32-bit word for ARM32 LDREXD/STREXD
+    pub addr_slot KirSlotId // hoisted i64 stack_slot storing reserved address
+    val_slot      KirSlotId // hoisted i64 stack_slot storing loaded reservation value (low word for pair)
+    val_hi_slot   KirSlotId // hoisted i64 stack_slot storing high 32-bit word for ARM32 LDREXD/STREXD
 }
 
 impl ExclusiveTracker {

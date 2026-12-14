@@ -15,10 +15,10 @@ import std.text
 pub const MAX_MACRO_EXPANSION_DEPTH Int = 32
 
 pub record MacroDef {
-    name        Text
-    is_func     Bool
-    params      List[Text]
-    body        Text
+    pub name    Text
+    pub is_func Bool
+    pub params  List[Text]
+    pub body    Text
 }
 
 pub record PreprocConfig {
@@ -29,9 +29,9 @@ pub record PreprocConfig {
 }
 
 pub record PreprocOutput {
-    source      Text
-    build_exprs List[Text]
-    build_match Bool
+    pub source      Text
+    pub build_exprs List[Text]
+    pub build_match Bool
 }
 
 impl PreprocConfig {

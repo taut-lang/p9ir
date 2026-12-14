@@ -271,11 +271,11 @@ pub pure fn kir_ty_for_width(w Int) KirTy {
 // =========================================================================
 
 pub record P9Error {
-    kind     P9ErrKind
-    file     Text
-    line     LineNo
-    mnemonic Text
-    message  Text
+    pub kind     P9ErrKind
+    pub file     Text
+    pub line     LineNo
+    pub mnemonic Text
+    pub message  Text
 }
 
 impl P9Error {
@@ -328,18 +328,18 @@ impl P9Error {
 // =========================================================================
 
 pub record Operand {
-    kind       OperandKind
-    reg        Text       // primary register, base reg, symbol name, label, or float raw
-    reg2       Text       // second reg (RegPair), index reg (Mem), or shift reg
-    arrange    Text       // VecReg arrangement: "B16", "S4", "D2", "D", "B8", etc.
-    lane       Int        // VecReg lane index >= 0, or -1 if whole vector
-    shift_kind ShiftKind  // RegShift shift/extend kind
-    imm        Int        // Imm value, Mem/Sym/Fp/Sp/PcRel offset, or RegShift imm amount
-    scale      Int        // Mem index scale (1, 2, 4, 8), default 1
-    is_local   Bool       // `<>` static/file-local symbol marker
-    abi        GoAbi      // `<ABI0>` / `<ABIInternal>` tag on SymRef/SymAddr
-    vec_regs   List[Text] // VecList register names e.g. ["V1", "V2"]
-    vec_arrs   List[Text] // VecList arrangements e.g. ["B16", "B16"]
+    pub kind       OperandKind
+    pub reg        Text       // primary register, base reg, symbol name, label, or float raw
+    pub reg2       Text       // second reg (RegPair), index reg (Mem), or shift reg
+    pub arrange    Text       // VecReg arrangement: "B16", "S4", "D2", "D", "B8", etc.
+    pub lane       Int        // VecReg lane index >= 0, or -1 if whole vector
+    pub shift_kind ShiftKind  // RegShift shift/extend kind
+    pub imm        Int        // Imm value, Mem/Sym/Fp/Sp/PcRel offset, or RegShift imm amount
+    pub scale      Int        // Mem index scale (1, 2, 4, 8), default 1
+    pub is_local   Bool       // `<>` static/file-local symbol marker
+    pub abi        GoAbi      // `<ABI0>` / `<ABIInternal>` tag on SymRef/SymAddr
+    pub vec_regs   List[Text] // VecList register names e.g. ["V1", "V2"]
+    pub vec_arrs   List[Text] // VecList arrangements e.g. ["B16", "B16"]
 }
 
 impl Operand {
@@ -449,17 +449,17 @@ impl Operand {
 }
 
 pub record AsmInst {
-    mnemonic Text
-    operands List[Operand]
-    has_lock Bool // AMD64 `LOCK` prefix attached (inline or preceding line)
-    line     LineNo
+    pub mnemonic Text
+    pub operands List[Operand]
+    pub has_lock Bool // AMD64 `LOCK` prefix attached (inline or preceding line)
+    pub line     LineNo
 }
 
 pub record AsmItem {
-    kind  AsmItemKind
-    label Text
-    inst  AsmInst
-    line  LineNo
+    pub kind  AsmItemKind
+    pub label Text
+    pub inst  AsmInst
+    pub line  LineNo
 }
 
 impl AsmItem {
@@ -483,43 +483,43 @@ impl AsmItem {
 }
 
 pub record TextDecl {
-    raw_sym    Text
-    is_local   Bool
-    abi        GoAbi
-    flags      TextFlagMask
-    frame_size Int
-    arg_size   Int // -1 when omitted (e.g. `$0`)
-    items      List[AsmItem]
-    line       LineNo
+    pub raw_sym    Text
+    pub is_local   Bool
+    pub abi        GoAbi
+    pub flags      TextFlagMask
+    pub frame_size Int
+    pub arg_size   Int // -1 when omitted (e.g. `$0`)
+    pub items      List[AsmItem]
+    pub line       LineNo
 }
 
 pub record DataDecl {
-    raw_sym   Text
-    is_local  Bool
-    offset    DataOff
-    width     Int
-    val_kind  DataValKind
-    int_val   Int
-    str_val   Text
-    sym_val   Text
-    sym_off   Int
-    line      LineNo
+    pub raw_sym   Text
+    pub is_local  Bool
+    pub offset    DataOff
+    pub width     Int
+    pub val_kind  DataValKind
+    pub int_val   Int
+    pub str_val   Text
+    pub sym_val   Text
+    pub sym_off   Int
+    pub line      LineNo
 }
 
 pub record GloblDecl {
-    raw_sym  Text
-    is_local Bool
-    flags    TextFlagMask
-    size     Int
-    line     LineNo
+    pub raw_sym  Text
+    pub is_local Bool
+    pub flags    TextFlagMask
+    pub size     Int
+    pub line     LineNo
 }
 
 pub record AsmFile {
-    file_name  Text
-    build_tags List[Text]
-    texts      List[TextDecl]
-    datas      List[DataDecl]
-    globls     List[GloblDecl]
+    pub file_name  Text
+    pub build_tags List[Text]
+    pub texts      List[TextDecl]
+    pub datas      List[DataDecl]
+    pub globls     List[GloblDecl]
 }
 
 impl AsmFile {
