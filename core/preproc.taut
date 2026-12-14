@@ -353,7 +353,7 @@ pure fn strip_comments_and_collect_build(
                 i += 1
             }
             if !closed {
-                return Err(P9Error.preproc(file, start_line, "unterminated block comment `/*`"))
+                return Err(P9Error.preproc(file, LineNo.from(start_line), "unterminated block comment `/*`"))
             }
             tb.push(" ")
         } else {
@@ -374,7 +374,7 @@ pure fn strip_comments_and_collect_build(
 // Split source into logical lines, joining trailing `\` continuations and recording physical line count.
 record LogicalLine {
     text       Text
-    line_num   Int
+    line_num   LineNo
     extra_nls  Int
 }
 
@@ -417,7 +417,7 @@ pure fn split_logical_lines(src Text) List[LogicalLine] {
         if !any_char && i >= n {
             break
         }
-        out.push(LogicalLine { text = tb.finish(), line_num = start_line, extra_nls = extra })
+        out.push(LogicalLine { text = tb.finish(), line_num = LineNo.from(start_line), extra_nls = extra })
         if i >= n { break }
     }
     out
@@ -739,7 +739,7 @@ pure fn substitute_macro_params(body Text, params List[Text], args List[Text]) T
 // Expand macros in a single line (bounded recursion depth to fail closed on cycles).
 pure fn expand_macros_line(
     file Text,
-    line_num Int,
+    line_num LineNo,
     line_text Text,
     defs collections.Map[Text, MacroDef],
     depth Int
@@ -922,7 +922,7 @@ pure fn preprocess_internal(
     include_depth Int
 ) Result[Text, P9Error] {
     if include_depth > 16 {
-        return Err(P9Error.preproc(file, 1, "nested #include exceeded max depth"))
+        return Err(P9Error.preproc(file, LineNo.first(), "nested #include exceeded max depth"))
     }
     let stripped = strip_comments_and_collect_build(file, src, build_exprs)?
     let lines = split_logical_lines(stripped)
@@ -1057,7 +1057,7 @@ pure fn preprocess_internal(
     }
 
     if len(if_stack) != 0 {
-        return Err(P9Error.preproc(file, len(lines), "unterminated #if/#ifdef/#ifndef block"))
+        return Err(P9Error.preproc(file, LineNo.from(len(lines)), "unterminated #if/#ifdef/#ifndef block"))
     }
     Ok(tb.finish())
 }

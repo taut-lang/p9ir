@@ -35,21 +35,21 @@ impl Arm64Lower {
         }
     }
 
-    fn read_pred(inout self, name Text) Int {
+    fn read_pred(inout self, name Text) core.KirValId {
         self.ensure_sve_preds()
         let idx = core.arm64_sve_p_index(name)
-        if idx >= 0 && idx < 16 {
-            return self.fb.load_slot_i64(self.pred_slots[idx])
+        if idx.is_valid() {
+            return self.fb.load_slot_i64(self.pred_slots[idx.raw()])
         }
         self.fb.const_i64(65535)
     }
 
-    fn write_pred(inout self, name Text, mask Int, set_flags Bool) {
+    fn write_pred(inout self, name Text, mask core.KirValId, set_flags Bool) {
         self.ensure_sve_preds()
         let m16 = self.fb.and_i64(mask, self.fb.const_i64(65535))
         let idx = core.arm64_sve_p_index(name)
-        if idx >= 0 && idx < 16 {
-            self.fb.store_slot_i64(self.pred_slots[idx], m16)
+        if idx.is_valid() {
+            self.fb.store_slot_i64(self.pred_slots[idx.raw()], m16)
         }
         if set_flags {
             let z0 = self.fb.const_i64(0)
@@ -65,20 +65,20 @@ impl Arm64Lower {
         }
     }
 
-    fn read_zreg(inout self, name Text) (Int, Int) {
+    fn read_zreg(inout self, name Text) (core.KirValId, core.KirValId) {
         let idx = core.arm64_sve_z_index(name)
-        if idx >= 0 && idx < 32 {
-            return (self.fb.load_slot_i64(self.vec_lo[idx]), self.fb.load_slot_i64(self.vec_hi[idx]))
+        if idx.is_valid() {
+            return (self.fb.load_slot_i64(self.vec_lo[idx.raw()]), self.fb.load_slot_i64(self.vec_hi[idx.raw()]))
         }
         let z0 = self.fb.const_i64(0)
         (z0, z0)
     }
 
-    fn write_zreg(inout self, name Text, lo Int, hi Int) {
+    fn write_zreg(inout self, name Text, lo core.KirValId, hi core.KirValId) {
         let idx = core.arm64_sve_z_index(name)
-        if idx >= 0 && idx < 32 {
-            self.fb.store_slot_i64(self.vec_lo[idx], lo)
-            self.fb.store_slot_i64(self.vec_hi[idx], hi)
+        if idx.is_valid() {
+            self.fb.store_slot_i64(self.vec_lo[idx.raw()], lo)
+            self.fb.store_slot_i64(self.vec_hi[idx.raw()], hi)
         }
     }
 
@@ -101,7 +101,7 @@ impl Arm64Lower {
     }
 
     // Expand 16-bit byte-predicate mask `pm` into 128-bit bitmask `(mlo, mhi)` at element width `ew` (1/2/4/8)
-    fn sve_pred_to_bitmask(inout self, pm Int, ew Int) (Int, Int) {
+    fn sve_pred_to_bitmask(inout self, pm core.KirValId, ew Int) (core.KirValId, core.KirValId) {
         let z0 = self.fb.const_i64(0)
         let c1 = self.fb.const_i64(1)
         let m_lane = if ew == 8 { -1 } else if ew == 4 { 4294967295 } else if ew == 2 { 65535 } else { 255 }
@@ -128,14 +128,14 @@ impl Arm64Lower {
     // Apply merging (`P/M`) or zeroing (`P/Z`) predicate blend to `(new_lo, new_hi)` over `(old_lo, old_hi)`
     fn sve_apply_pred(
         inout self,
-        pm Int,
+        pm core.KirValId,
         ew Int,
         zeroing Bool,
-        old_lo Int,
-        old_hi Int,
-        new_lo Int,
-        new_hi Int
-    ) (Int, Int) {
+        old_lo core.KirValId,
+        old_hi core.KirValId,
+        new_lo core.KirValId,
+        new_hi core.KirValId
+    ) (core.KirValId, core.KirValId) {
         let (mlo, mhi) = self.sve_pred_to_bitmask(pm, ew)
         if zeroing {
             return (self.fb.and_i64(new_lo, mlo), self.fb.and_i64(new_hi, mhi))
@@ -146,12 +146,12 @@ impl Arm64Lower {
     }
 
     // Find optional predicate operand in `ops`; returns `(has_pred, pred_mask, is_zeroing)`
-    fn sve_find_pred(inout self, ops List[core.Operand]) (Bool, Int, Bool) {
+    fn sve_find_pred(inout self, ops List[core.Operand]) (Bool, core.KirValId, Bool) {
         var i = 0
         while i < len(ops) {
             let op = ops[i]
             if (op.kind == core.OperandKind.Reg || op.kind == core.OperandKind.VecReg)
-                && core.arm64_sve_p_index(op.reg) >= 0
+                && core.arm64_sve_p_index(op.reg).is_valid()
             {
                 let pm = self.read_pred(op.reg)
                 let is_z = op.arrange == "Z"
@@ -164,7 +164,7 @@ impl Arm64Lower {
 
     // Packed lane-wise binary integer op on a 64-bit half at width `ew` (`1`/`2`/`4`/`8`)
     // `kind`: 0=add, 1=sub, 2=mul, 3=smax, 4=smin, 5=umax, 6=umin, 7=lsl, 8=lsr, 9=asr
-    fn sve_lane_bin64(inout self, a Int, b Int, ew Int, kind Int) Int {
+    fn sve_lane_bin64(inout self, a core.KirValId, b core.KirValId, ew Int, kind Int) core.KirValId {
         if ew == 8 {
             return match kind {
                 0 => self.fb.add_i64(a, b)
@@ -213,7 +213,7 @@ impl Arm64Lower {
     }
 
     // SVE2 bit-deposit (`ZBDEP`) / bit-extract (`ZBEXT`) on a 64-bit word (exact 64-step or mask loop!)
-    fn sve_bdep_bext_64(inout self, src Int, mask Int, is_bext Bool) Int {
+    fn sve_bdep_bext_64(inout self, src core.KirValId, mask core.KirValId, is_bext Bool) core.KirValId {
         let acc = self.fb.alloc_slot(8, 8)
         let s_sl = self.fb.alloc_slot(8, 8)
         let m_sl = self.fb.alloc_slot(8, 8)
@@ -421,7 +421,7 @@ impl Arm64Lower {
             if nops >= 2 {
                 let pn = self.read_pred(ops[0].reg)
                 let pg = if nops >= 3
-                    && core.arm64_sve_p_index(ops[1].reg) >= 0 { self.read_pred(ops[1].reg) } else { self.fb.const_i64(65535) }
+                    && core.arm64_sve_p_index(ops[1].reg).is_valid() { self.read_pred(ops[1].reg) } else { self.fb.const_i64(65535) }
                 let cnt = self.fb.popcnt64(self.fb.and_i64(pn, pg))
                 let dst = ops[nops - 1]
                 if dst.kind == core.OperandKind.Reg {
@@ -667,15 +667,15 @@ impl Arm64Lower {
             var src_op = ops[0]
             var oi = 0
             while oi < nops - 1 {
-                if core.arm64_sve_p_index(ops[oi].reg) < 0 {
+                if !core.arm64_sve_p_index(ops[oi].reg).is_valid() {
                     src_op = ops[oi]
                     break
                 }
                 oi += 1
             }
-            var slo = 0
-            var shi = 0
-            if core.arm64_sve_z_index(src_op.reg) >= 0 {
+            var slo = core.KirValId.none()
+            var shi = core.KirValId.none()
+            if core.arm64_sve_z_index(src_op.reg).is_valid() {
                 let zv = self.read_zreg(src_op.reg)
                 slo = zv.0
                 shi = zv.1
@@ -710,14 +710,14 @@ impl Arm64Lower {
             var data_ops List[core.Operand] = []
             var oi = 0
             while oi < nops - 1 {
-                if core.arm64_sve_p_index(ops[oi].reg) < 0 {
+                if !core.arm64_sve_p_index(ops[oi].reg).is_valid() {
                     data_ops.push(ops[oi])
                 }
                 oi += 1
             }
             let op0 = if len(data_ops) >= 1 { data_ops[0] } else { dst }
-            var a_lo = 0
-            var a_hi = 0
+            var a_lo = core.KirValId.none()
+            var a_hi = core.KirValId.none()
             if op0.kind == core.OperandKind.Imm {
                 let c = self.fb.const_i64(op0.imm)
                 a_lo = c
@@ -729,13 +729,13 @@ impl Arm64Lower {
             }
             var b_lo = dlo
             var b_hi = dhi
-            if len(data_ops) >= 2 && core.arm64_sve_z_index(data_ops[1].reg) >= 0 {
+            if len(data_ops) >= 2 && core.arm64_sve_z_index(data_ops[1].reg).is_valid() {
                 let bv = self.read_zreg(data_ops[1].reg)
                 b_lo = bv.0
                 b_hi = bv.1
             }
-            var nlo = 0
-            var nhi = 0
+            var nlo = core.KirValId.none()
+            var nhi = core.KirValId.none()
             if mn == "ZAND" {
                 nlo = self.fb.and_i64(b_lo, a_lo)
                 nhi = self.fb.and_i64(b_hi, a_hi)
@@ -784,7 +784,7 @@ impl Arm64Lower {
             var src_op = ops[0]
             var oi = 0
             while oi < nops - 1 {
-                if core.arm64_sve_p_index(ops[oi].reg) < 0 {
+                if !core.arm64_sve_p_index(ops[oi].reg).is_valid() {
                     src_op = ops[oi]
                     break
                 }
@@ -792,8 +792,8 @@ impl Arm64Lower {
             }
             let (slo, shi) = self.read_zreg(src_op.reg)
             let z0 = self.fb.const_i64(0)
-            var nlo = 0
-            var nhi = 0
+            var nlo = core.KirValId.none()
+            var nhi = core.KirValId.none()
             if mn == "ZNOT" {
                 nlo = self.fb.not_i64(slo)
                 nhi = self.fb.not_i64(shi)
@@ -892,8 +892,8 @@ impl Arm64Lower {
             if nops >= 3 {
                 let ew = self.sve_elem_bytes(ops, mn)
                 let (has_p, pm, _) = self.sve_find_pred(ops)
-                var a_lo = 0
-                var a_hi = 0
+                var a_lo = core.KirValId.none()
+                var a_hi = core.KirValId.none()
                 if ops[0].kind == core.OperandKind.Imm {
                     let c = self.fb.const_i64(ops[0].imm)
                     a_lo = c
@@ -945,13 +945,13 @@ impl Arm64Lower {
             let (alo, ahi) = self.read_zreg(ops[0].reg)
             var blo = dlo
             var bhi = dhi
-            if nops >= 3 && core.arm64_sve_z_index(ops[1].reg) >= 0 {
+            if nops >= 3 && core.arm64_sve_z_index(ops[1].reg).is_valid() {
                 let bv = self.read_zreg(ops[1].reg)
                 blo = bv.0
                 bhi = bv.1
             }
-            var nlo = 0
-            var nhi = 0
+            var nlo = core.KirValId.none()
+            var nhi = core.KirValId.none()
             if mn == "ZFADD" {
                 nlo = self.fb.fp_binop_f64("fadd", blo, alo)
                 nhi = self.fb.fp_binop_f64("fadd", bhi, ahi)
@@ -1015,15 +1015,15 @@ impl Arm64Lower {
             let dst = ops[nops - 1]
             let dst_z = core.arm64_sve_z_index(dst.reg)
             let sym = f"__p9ir_sve_{mn}"
-            var args List[Int] = []
+            var args List[core.KirValId] = []
             var oi = 0
             while oi < nops {
                 let op = ops[oi]
                 if op.kind == core.OperandKind.Imm {
                     args.push(self.fb.const_i64(op.imm))
-                } else if core.arm64_sve_p_index(op.reg) >= 0 {
+                } else if core.arm64_sve_p_index(op.reg).is_valid() {
                     args.push(self.read_pred(op.reg))
-                } else if core.arm64_sve_z_index(op.reg) >= 0 {
+                } else if core.arm64_sve_z_index(op.reg).is_valid() {
                     let (lo, hi) = self.read_zreg(op.reg)
                     args.push(lo)
                     args.push(hi)
@@ -1032,9 +1032,9 @@ impl Arm64Lower {
                 }
                 oi += 1
             }
-            if dst_z >= 0 {
+            if dst_z.is_valid() {
                 let scratch = self.fb.alloc_slot(16, 8)
-                var cargs List[Int] = [self.fb.bitcast("i64", scratch)]
+                var cargs List[core.KirValId] = [self.fb.slot_to_i64(scratch)]
                 var ptys List[core.KirTy] = [core.KirTy.I64]
                 var ai = 0
                 while ai < len(args) {
@@ -1044,7 +1044,7 @@ impl Arm64Lower {
                 }
                 mb.add_extern(core.KirExternDecl { name = sym, param_tys = ptys, ret_tys = [], cc = "c", is_variadic = false })
                 discard self.fb.emit_call(core.KirTy.Void, sym, cargs)
-                let lo = self.fb.load_mem_ptr(scratch, 8, false)
+                let lo = self.fb.load_mem_ptr(scratch.as_val(), 8, false)
                 let hi = self.fb.load_mem_ptr(self.fb.ptr_add_imm(scratch, 8), 8, false)
                 self.write_zreg(dst.reg, lo, hi)
                 return Ok(true)

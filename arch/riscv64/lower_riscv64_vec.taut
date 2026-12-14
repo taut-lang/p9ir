@@ -8,7 +8,7 @@
 import core.*
 
 impl Riscv64Lower {
-    fn lower_rvv_ext(inout self, mn Text, raw_mn Text, ops List[Operand], line Int) Result[Bool, P9Error] {
+    fn lower_rvv_ext(inout self, mn Text, raw_mn Text, ops List[Operand], line LineNo) Result[Bool, P9Error] {
         let nops = len(ops)
         if mn == "VLSSEG4E32V" || mn == "VLSSEG8E32V" {
             if nops != 3 || ops[2].kind != OperandKind.Reg {
@@ -17,7 +17,7 @@ impl Riscv64Lower {
             let nf = if mn == "VLSSEG8E32V" { 8 } else { 4 }
             let base = self.eval_mem_addr(ops[0], line, raw_mn)?
             let stride = self.eval_scalar(ops[1], line, raw_mn)?
-            let vd_base = riscv64_vec_index(ops[2].reg)
+            let vd_base = riscv64_vec_index(ops[2].reg).raw()
             if vd_base < 0 || vd_base + nf > 32 {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, f"invalid VLSSEG destination `{ops[2].reg}`"))
             }
@@ -51,8 +51,8 @@ impl Riscv64Lower {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "VMV*RV requires Vs, Vd"))
             }
             let cnt = match mn { "VMV1RV" => 1, "VMV2RV" => 2, "VMV4RV" => 4, _ => 8 }
-            let vs = riscv64_vec_index(ops[0].reg)
-            let vd = riscv64_vec_index(ops[1].reg)
+            let vs = riscv64_vec_index(ops[0].reg).raw()
+            let vd = riscv64_vec_index(ops[1].reg).raw()
             if vs < 0 || vd < 0 || vs + cnt > 32 || vd + cnt > 32 {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "VMV*RV register group out of range"))
             }

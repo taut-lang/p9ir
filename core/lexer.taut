@@ -53,8 +53,14 @@ pub record P9Token {
     kind    P9TokKind
     text    Text
     int_val Int
-    line    Int
-    col     Int
+    line    LineNo
+    col     ColNo
+}
+
+impl P9Token {
+    pub pure fn make(kind P9TokKind, text Text, int_val Int, line LineNo, col ColNo) P9Token {
+        P9Token { kind, text, int_val, line, col }
+    }
 }
 
 @mem.no_cow
@@ -113,7 +119,7 @@ pure fn parse_uint_radix(s Text, start Int, radix Int) Int {
     acc
 }
 
-pure fn decode_escaped_string(file Text, line Int, raw Text) Result[Text, P9Error] {
+pure fn decode_escaped_string(file Text, line LineNo, raw Text) Result[Text, P9Error] {
     let tb = text.TextBuilder.new()
     let n = raw.len()
     var i = 0
@@ -196,79 +202,79 @@ pub pure fn lex_plan9(file Text, src Text) Result[List[P9Token], P9Error] {
             continue
         }
         if b == 10 {
-            toks.push(P9Token { kind = P9TokKind.Newline, text = "\n", int_val = 0, line, col })
+            toks.push(P9Token.make(P9TokKind.Newline, "\n", 0, LineNo.from(line), ColNo.from(col)))
             i += 1
             line += 1
             col = 1
             continue
         }
         if b == 59 {
-            toks.push(P9Token { kind = P9TokKind.Semi, text = ";", int_val = 0, line, col })
+            toks.push(P9Token.make(P9TokKind.Semi, ";", 0, LineNo.from(line), ColNo.from(col)))
             i += 1
             col += 1
             continue
         }
         if b == 36 {
-            toks.push(P9Token { kind = P9TokKind.Dollar, text = "$", int_val = 0, line, col })
+            toks.push(P9Token.make(P9TokKind.Dollar, "$", 0, LineNo.from(line), ColNo.from(col)))
             i += 1
             col += 1
             continue
         }
         if b == 40 {
-            toks.push(P9Token { kind = P9TokKind.LParen, text = "(", int_val = 0, line, col })
+            toks.push(P9Token.make(P9TokKind.LParen, "(", 0, LineNo.from(line), ColNo.from(col)))
             i += 1
             col += 1
             continue
         }
         if b == 41 {
-            toks.push(P9Token { kind = P9TokKind.RParen, text = ")", int_val = 0, line, col })
+            toks.push(P9Token.make(P9TokKind.RParen, ")", 0, LineNo.from(line), ColNo.from(col)))
             i += 1
             col += 1
             continue
         }
         if b == 91 {
-            toks.push(P9Token { kind = P9TokKind.LBrack, text = "[", int_val = 0, line, col })
+            toks.push(P9Token.make(P9TokKind.LBrack, "[", 0, LineNo.from(line), ColNo.from(col)))
             i += 1
             col += 1
             continue
         }
         if b == 93 {
-            toks.push(P9Token { kind = P9TokKind.RBrack, text = "]", int_val = 0, line, col })
+            toks.push(P9Token.make(P9TokKind.RBrack, "]", 0, LineNo.from(line), ColNo.from(col)))
             i += 1
             col += 1
             continue
         }
         if b == 44 {
-            toks.push(P9Token { kind = P9TokKind.Comma, text = ",", int_val = 0, line, col })
+            toks.push(P9Token.make(P9TokKind.Comma, ",", 0, LineNo.from(line), ColNo.from(col)))
             i += 1
             col += 1
             continue
         }
         if b == 58 {
-            toks.push(P9Token { kind = P9TokKind.Colon, text = ":", int_val = 0, line, col })
+            toks.push(P9Token.make(P9TokKind.Colon, ":", 0, LineNo.from(line), ColNo.from(col)))
             i += 1
             col += 1
             continue
         }
         if b == 46 {
-            toks.push(P9Token { kind = P9TokKind.Dot, text = ".", int_val = 0, line, col })
+            toks.push(P9Token.make(P9TokKind.Dot, ".", 0, LineNo.from(line), ColNo.from(col)))
             i += 1
             col += 1
             continue
         }
         if b == 43 {
-            toks.push(P9Token { kind = P9TokKind.Plus, text = "+", int_val = 0, line, col })
+            toks.push(P9Token.make(P9TokKind.Plus, "+", 0, LineNo.from(line), ColNo.from(col)))
             i += 1
             col += 1
             continue
         }
         if b == 45 {
             if i + 1 < n && (src.byte_at(i + 1) as Int) == 62 {
-                toks.push(P9Token { kind = P9TokKind.Asr, text = "->", int_val = 0, line, col })
+                toks.push(P9Token.make(P9TokKind.Asr, "->", 0, LineNo.from(line), ColNo.from(col)))
                 i += 2
                 col += 2
             } else {
-                toks.push(P9Token { kind = P9TokKind.Minus, text = "-", int_val = 0, line, col })
+                toks.push(P9Token.make(P9TokKind.Minus, "-", 0, LineNo.from(line), ColNo.from(col)))
                 i += 1
                 col += 1
             }
@@ -276,24 +282,24 @@ pub pure fn lex_plan9(file Text, src Text) Result[List[P9Token], P9Error] {
         }
         if b == 64 {
             if i + 1 < n && (src.byte_at(i + 1) as Int) == 62 {
-                toks.push(P9Token { kind = P9TokKind.Ror, text = "@>", int_val = 0, line, col })
+                toks.push(P9Token.make(P9TokKind.Ror, "@>", 0, LineNo.from(line), ColNo.from(col)))
                 i += 2
                 col += 2
                 continue
             }
-            return Err(P9Error.lex(file, line, "unexpected '@' (expected '@>' rotate operator)"))
+            return Err(P9Error.lex(file, LineNo.from(line), "unexpected '@' (expected '@>' rotate operator)"))
         }
         if b == 60 {
             if i + 1 < n && (src.byte_at(i + 1) as Int) == 62 {
-                toks.push(P9Token { kind = P9TokKind.LocalSym, text = "<>", int_val = 0, line, col })
+                toks.push(P9Token.make(P9TokKind.LocalSym, "<>", 0, LineNo.from(line), ColNo.from(col)))
                 i += 2
                 col += 2
             } else if i + 1 < n && (src.byte_at(i + 1) as Int) == 60 {
-                toks.push(P9Token { kind = P9TokKind.Shl, text = "<<", int_val = 0, line, col })
+                toks.push(P9Token.make(P9TokKind.Shl, "<<", 0, LineNo.from(line), ColNo.from(col)))
                 i += 2
                 col += 2
             } else {
-                toks.push(P9Token { kind = P9TokKind.LAngle, text = "<", int_val = 0, line, col })
+                toks.push(P9Token.make(P9TokKind.LAngle, "<", 0, LineNo.from(line), ColNo.from(col)))
                 i += 1
                 col += 1
             }
@@ -301,54 +307,54 @@ pub pure fn lex_plan9(file Text, src Text) Result[List[P9Token], P9Error] {
         }
         if b == 62 {
             if i + 1 < n && (src.byte_at(i + 1) as Int) == 62 {
-                toks.push(P9Token { kind = P9TokKind.Shr, text = ">>", int_val = 0, line, col })
+                toks.push(P9Token.make(P9TokKind.Shr, ">>", 0, LineNo.from(line), ColNo.from(col)))
                 i += 2
                 col += 2
             } else {
-                toks.push(P9Token { kind = P9TokKind.RAngle, text = ">", int_val = 0, line, col })
+                toks.push(P9Token.make(P9TokKind.RAngle, ">", 0, LineNo.from(line), ColNo.from(col)))
                 i += 1
                 col += 1
             }
             continue
         }
         if b == 42 {
-            toks.push(P9Token { kind = P9TokKind.Star, text = "*", int_val = 0, line, col })
+            toks.push(P9Token.make(P9TokKind.Star, "*", 0, LineNo.from(line), ColNo.from(col)))
             i += 1
             col += 1
             continue
         }
         if b == 47 {
-            toks.push(P9Token { kind = P9TokKind.Slash, text = "/", int_val = 0, line, col })
+            toks.push(P9Token.make(P9TokKind.Slash, "/", 0, LineNo.from(line), ColNo.from(col)))
             i += 1
             col += 1
             continue
         }
         if b == 37 {
-            toks.push(P9Token { kind = P9TokKind.Percent, text = "%", int_val = 0, line, col })
+            toks.push(P9Token.make(P9TokKind.Percent, "%", 0, LineNo.from(line), ColNo.from(col)))
             i += 1
             col += 1
             continue
         }
         if b == 124 {
-            toks.push(P9Token { kind = P9TokKind.Pipe, text = "|", int_val = 0, line, col })
+            toks.push(P9Token.make(P9TokKind.Pipe, "|", 0, LineNo.from(line), ColNo.from(col)))
             i += 1
             col += 1
             continue
         }
         if b == 38 {
-            toks.push(P9Token { kind = P9TokKind.Amp, text = "&", int_val = 0, line, col })
+            toks.push(P9Token.make(P9TokKind.Amp, "&", 0, LineNo.from(line), ColNo.from(col)))
             i += 1
             col += 1
             continue
         }
         if b == 94 {
-            toks.push(P9Token { kind = P9TokKind.Caret, text = "^", int_val = 0, line, col })
+            toks.push(P9Token.make(P9TokKind.Caret, "^", 0, LineNo.from(line), ColNo.from(col)))
             i += 1
             col += 1
             continue
         }
         if b == 126 {
-            toks.push(P9Token { kind = P9TokKind.Tilde, text = "~", int_val = 0, line, col })
+            toks.push(P9Token.make(P9TokKind.Tilde, "~", 0, LineNo.from(line), ColNo.from(col)))
             i += 1
             col += 1
             continue
@@ -364,7 +370,7 @@ pub pure fn lex_plan9(file Text, src Text) Result[List[P9Token], P9Error] {
             while i < n {
                 let c = src.byte_at(i) as Int
                 if c == 10 {
-                    return Err(P9Error.lex(file, line, "unterminated string literal"))
+                    return Err(P9Error.lex(file, LineNo.from(line), "unterminated string literal"))
                 }
                 if c == 92 && i + 1 < n {
                     i += 2
@@ -378,12 +384,12 @@ pub pure fn lex_plan9(file Text, src Text) Result[List[P9Token], P9Error] {
                 }
             }
             if !closed {
-                return Err(P9Error.lex(file, line, "unterminated string literal"))
+                return Err(P9Error.lex(file, LineNo.from(line), "unterminated string literal"))
             }
-            let decoded = decode_escaped_string(file, line, src[st..i])?
+            let decoded = decode_escaped_string(file, LineNo.from(line), src[st..i])?
             i += 1
             col += 1
-            toks.push(P9Token { kind = P9TokKind.StrLit, text = decoded, int_val = 0, line, col = start_col })
+            toks.push(P9Token.make(P9TokKind.StrLit, decoded, 0, LineNo.from(line), ColNo.from(start_col)))
             continue
         }
 
@@ -393,7 +399,7 @@ pub pure fn lex_plan9(file Text, src Text) Result[List[P9Token], P9Error] {
             i += 1
             col += 1
             if i >= n {
-                return Err(P9Error.lex(file, line, "unterminated char literal"))
+                return Err(P9Error.lex(file, LineNo.from(line), "unterminated char literal"))
             }
             var ch_val = 0
             if (src.byte_at(i) as Int) == 92 && i + 1 < n {
@@ -413,11 +419,11 @@ pub pure fn lex_plan9(file Text, src Text) Result[List[P9Token], P9Error] {
                 col += 1
             }
             if i >= n || (src.byte_at(i) as Int) != 39 {
-                return Err(P9Error.lex(file, line, "expected closing quote for char literal"))
+                return Err(P9Error.lex(file, LineNo.from(line), "expected closing quote for char literal"))
             }
             i += 1
             col += 1
-            toks.push(P9Token { kind = P9TokKind.IntLit, text = Text.from_int(ch_val), int_val = ch_val, line, col = start_col })
+            toks.push(P9Token.make(P9TokKind.IntLit, Text.from_int(ch_val), ch_val, LineNo.from(line), ColNo.from(start_col)))
             continue
         }
 
@@ -460,10 +466,10 @@ pub pure fn lex_plan9(file Text, src Text) Result[List[P9Token], P9Error] {
                     }
                     let txt = src[st..i]
                     if is_hex_float {
-                        toks.push(P9Token { kind = P9TokKind.FloatLit, text = txt, int_val = 0, line, col = start_col })
+                        toks.push(P9Token.make(P9TokKind.FloatLit, txt, 0, LineNo.from(line), ColNo.from(start_col)))
                     } else {
                         let iv = parse_uint_radix(txt, 2, 16)
-                        toks.push(P9Token { kind = P9TokKind.IntLit, text = txt, int_val = iv, line, col = start_col })
+                        toks.push(P9Token.make(P9TokKind.IntLit, txt, iv, LineNo.from(line), ColNo.from(start_col)))
                     }
                     continue
                 }
@@ -481,7 +487,7 @@ pub pure fn lex_plan9(file Text, src Text) Result[List[P9Token], P9Error] {
                     }
                     let txt = src[st..i]
                     let iv = parse_uint_radix(txt, 2, 2)
-                    toks.push(P9Token { kind = P9TokKind.IntLit, text = txt, int_val = iv, line, col = start_col })
+                    toks.push(P9Token.make(P9TokKind.IntLit, txt, iv, LineNo.from(line), ColNo.from(start_col)))
                     continue
                 }
             }
@@ -514,14 +520,14 @@ pub pure fn lex_plan9(file Text, src Text) Result[List[P9Token], P9Error] {
             }
             let txt = src[st..i]
             if is_float {
-                toks.push(P9Token { kind = P9TokKind.FloatLit, text = txt, int_val = 0, line, col = start_col })
+                toks.push(P9Token.make(P9TokKind.FloatLit, txt, 0, LineNo.from(line), ColNo.from(start_col)))
             } else {
                 let iv = if txt.len() > 1 && (txt.byte_at(0) as Int) == 48 {
                     parse_uint_radix(txt, 1, 8)
                 } else {
                     parse_uint_radix(txt, 0, 10)
                 }
-                toks.push(P9Token { kind = P9TokKind.IntLit, text = txt, int_val = iv, line, col = start_col })
+                toks.push(P9Token.make(P9TokKind.IntLit, txt, iv, LineNo.from(line), ColNo.from(start_col)))
             }
             continue
         }
@@ -535,13 +541,13 @@ pub pure fn lex_plan9(file Text, src Text) Result[List[P9Token], P9Error] {
                 col += 1
             }
             let txt = src[st..i]
-            toks.push(P9Token { kind = P9TokKind.Ident, text = txt, int_val = 0, line, col = start_col })
+            toks.push(P9Token.make(P9TokKind.Ident, txt, 0, LineNo.from(line), ColNo.from(start_col)))
             continue
         }
 
-        return Err(P9Error.lex(file, line, f"unexpected byte {b} at column {col}"))
+        return Err(P9Error.lex(file, LineNo.from(line), f"unexpected byte {b} at column {col}"))
     }
 
-    toks.push(P9Token { kind = P9TokKind.Eof, text = "", int_val = 0, line, col })
+    toks.push(P9Token.make(P9TokKind.Eof, "", 0, LineNo.from(line), ColNo.from(col)))
     Ok(toks)
 }

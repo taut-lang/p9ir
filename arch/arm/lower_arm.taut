@@ -74,23 +74,23 @@ record Arm32Lower {
     td           TextDecl
     sig          FuncSig
     fb           KirFuncBuilder
-    gpr_slots    List[Int] // 16 slots (R0..R15)
-    fp_slots     List[Int] // 16 slots (F0..F15)
-    tls_slot     Int
-    fp_frame_ptr Int
-    flag_n       Int
-    flag_z       Int
-    flag_c       Int
-    flag_v       Int
+    gpr_slots    List[KirSlotId] // 16 slots (R0..R15)
+    fp_slots     List[KirSlotId] // 16 slots (F0..F15)
+    tls_slot     KirSlotId
+    fp_frame_ptr KirSlotId
+    flag_n       KirSlotId
+    flag_z       KirSlotId
+    flag_c       KirSlotId
+    flag_v       KirSlotId
     excl         ExclusiveTracker
-    label_to_bb  collections.Map[Text, Int]
-    inst_to_bb   collections.Map[Int, Int]
+    label_to_bb  collections.Map[Text, KirBlockId]
+    inst_to_bb   collections.Map[InstrIdx, KirBlockId]
     insts        List[AsmInst]
     data_refs    List[Text]
 }
 
 impl Arm32Lower {
-    fn read_gpr(inout self, name Text, line Int, mn Text) Result[Int, P9Error] {
+    fn read_gpr(inout self, name Text, line LineNo, mn Text) Result[KirValId, P9Error] {
         if name == "CPSR" {
             let n = self.fb.shl_i64_imm(self.fb.load_slot_i64(self.flag_n), 31)
             let z = self.fb.shl_i64_imm(self.fb.load_slot_i64(self.flag_z), 30)
@@ -102,13 +102,13 @@ impl Arm32Lower {
             return Ok(self.fb.const_i64(0))
         }
         let idx = arm32_gpr_index(name)
-        if idx >= 0 && idx < 16 {
-            return Ok(self.fb.load_slot_i64(self.gpr_slots[idx]))
+        if idx.is_valid() {
+            return Ok(self.fb.load_slot_i64(self.gpr_slots[idx.raw()]))
         }
         Err(P9Error.lower(self.ctx.file_name, line, mn, f"unknown ARM32 GPR `{name}`"))
     }
 
-    fn write_gpr(inout self, name Text, val Int, line Int, mn Text) Result[Bool, P9Error] {
+    fn write_gpr(inout self, name Text, val KirValId, line LineNo, mn Text) Result[Bool, P9Error] {
         if name == "CPSR" {
             let c1 = self.fb.const_i64(1)
             self.fb.store_slot_i64(self.flag_n, self.fb.and_i64(self.fb.lshr_i64_imm(val, 31), c1))
@@ -121,25 +121,25 @@ impl Arm32Lower {
             return Ok(true)
         }
         let idx = arm32_gpr_index(name)
-        if idx >= 0 && idx < 16 {
-            self.fb.store_slot_i64(self.gpr_slots[idx], val)
+        if idx.is_valid() {
+            self.fb.store_slot_i64(self.gpr_slots[idx.raw()], val)
             return Ok(true)
         }
         Err(P9Error.lower(self.ctx.file_name, line, mn, f"unknown ARM32 dest GPR `{name}`"))
     }
 
-    fn read_fp(inout self, name Text, line Int, mn Text) Result[Int, P9Error] {
+    fn read_fp(inout self, name Text, line LineNo, mn Text) Result[KirValId, P9Error] {
         let idx = arm32_fp_index(name)
-        if idx >= 0 && idx < 16 {
-            return Ok(self.fb.load_slot_i64(self.fp_slots[idx]))
+        if idx.is_valid() {
+            return Ok(self.fb.load_slot_i64(self.fp_slots[idx.raw()]))
         }
         Err(P9Error.lower(self.ctx.file_name, line, mn, f"unknown ARM32 VFP reg `{name}`"))
     }
 
-    fn write_fp(inout self, name Text, val Int, line Int, mn Text) Result[Bool, P9Error] {
+    fn write_fp(inout self, name Text, val KirValId, line LineNo, mn Text) Result[Bool, P9Error] {
         let idx = arm32_fp_index(name)
-        if idx >= 0 && idx < 16 {
-            self.fb.store_slot_i64(self.fp_slots[idx], val)
+        if idx.is_valid() {
+            self.fb.store_slot_i64(self.fp_slots[idx.raw()], val)
             return Ok(true)
         }
         Err(P9Error.lower(self.ctx.file_name, line, mn, f"unknown ARM32 dest VFP reg `{name}`"))
@@ -151,7 +151,14 @@ impl Arm32Lower {
             || op.kind == OperandKind.TlsMem
     }
 
-    fn eval_mem_addr(inout self, op Operand, post_inc Bool, pre_inc Bool, line Int, mn Text) Result[Int, P9Error] {
+    fn eval_mem_addr(
+        inout self,
+        op Operand,
+        post_inc Bool,
+        pre_inc Bool,
+        line LineNo,
+        mn Text
+    ) Result[KirValId, P9Error] {
         match op.kind {
             OperandKind.Mem => {
                 let base = self.read_gpr(op.reg, line, mn)?
@@ -182,7 +189,7 @@ impl Arm32Lower {
                 Ok(addr)
             }
             OperandKind.FpSlot => {
-                if self.fp_frame_ptr < 0 {
+                if !self.fp_frame_ptr.is_valid() {
                     return Err(P9Error.lower(self.ctx.file_name, line, mn, f"FP slot `{op.reg}+{op.imm}(FP)` used without ABI0 frame"))
                 }
                 let p = self.fb.ptr_add_imm(self.fp_frame_ptr, op.imm)
@@ -210,7 +217,7 @@ impl Arm32Lower {
     // (0 for LSL/LSR, sign-bit fill for ASR; ROR rotates mod 32).
     // When `update_c` is true (`.S` move/logical/shift/TST/TEQ), updates `flag_c`
     // with the exact ARMv7 shifter carry-out (preserving `flag_c` when `amt8 == 0`).
-    fn arm32_shift_sat_c(inout self, base Int, amt Int, kind ShiftKind, update_c Bool) Int {
+    fn arm32_shift_sat_c(inout self, base KirValId, amt KirValId, kind ShiftKind, update_c Bool) KirValId {
         let z0 = self.fb.const_i64(0)
         let c1 = self.fb.const_i64(1)
         let c32 = self.fb.const_i64(32)
@@ -262,11 +269,11 @@ impl Arm32Lower {
         out
     }
 
-    fn eval_scalar32(inout self, op Operand, line Int, mn Text) Result[Int, P9Error] {
+    fn eval_scalar32(inout self, op Operand, line LineNo, mn Text) Result[KirValId, P9Error] {
         self.eval_scalar32_c(op, false, line, mn)
     }
 
-    fn eval_scalar32_c(inout self, op Operand, update_c Bool, line Int, mn Text) Result[Int, P9Error] {
+    fn eval_scalar32_c(inout self, op Operand, update_c Bool, line LineNo, mn Text) Result[KirValId, P9Error] {
         match op.kind {
             OperandKind.Imm => Ok(self.fb.zext32_i64(self.fb.const_i64(op.imm)))
             OperandKind.Reg => Ok(self.fb.zext32_i64(self.read_gpr(op.reg, line, mn)?))
@@ -280,7 +287,7 @@ impl Arm32Lower {
                 Ok(self.arm32_shift_sat_c(base, amt, op.shift_kind, update_c))
             }
             OperandKind.FpAddr => {
-                if self.fp_frame_ptr < 0 {
+                if !self.fp_frame_ptr.is_valid() {
                     return Err(P9Error.lower(self.ctx.file_name, line, mn, f"FP addr `{op.reg}+{op.imm}(FP)` used without ABI0 frame"))
                 }
                 let p = self.fb.ptr_add_imm(self.fp_frame_ptr, op.imm)
@@ -308,14 +315,14 @@ impl Arm32Lower {
     // ARMv7 32-Bit NZCV Flag Helpers
     // =========================================================================
 
-    fn set_flags_logic32(inout self, res32 Int) {
+    fn set_flags_logic32(inout self, res32 KirValId) {
         let s = self.fb.sext32_i64(res32)
         let z0 = self.fb.const_i64(0)
         self.fb.store_slot_i64(self.flag_z, self.fb.i1_to_i64(self.fb.icmp("eq", s, z0)))
         self.fb.store_slot_i64(self.flag_n, self.fb.i1_to_i64(self.fb.icmp("slt", s, z0)))
     }
 
-    fn set_flags_add32(inout self, lhs_in Int, rhs_in Int, use_c Bool, update_flags Bool) Int {
+    fn set_flags_add32(inout self, lhs_in KirValId, rhs_in KirValId, use_c Bool, update_flags Bool) KirValId {
         let a = self.fb.zext32_i64(lhs_in)
         let b = self.fb.zext32_i64(rhs_in)
         let z0 = self.fb.const_i64(0)
@@ -336,7 +343,7 @@ impl Arm32Lower {
         res
     }
 
-    fn set_flags_sub32(inout self, lhs_in Int, rhs_in Int, use_c Bool, update_flags Bool) Int {
+    fn set_flags_sub32(inout self, lhs_in KirValId, rhs_in KirValId, use_c Bool, update_flags Bool) KirValId {
         // ARM32 `C = 1` means NO borrow; borrow = 1 - C
         let a = self.fb.zext32_i64(lhs_in)
         let b = self.fb.zext32_i64(rhs_in)
@@ -360,7 +367,7 @@ impl Arm32Lower {
         res
     }
 
-    fn eval_cond(inout self, cond Text, line Int, mn Text) Result[Int, P9Error] {
+    fn eval_cond(inout self, cond Text, line LineNo, mn Text) Result[KirValId, P9Error] {
         let z0 = self.fb.const_i64(0)
         let c1 = self.fb.const_i64(1)
         match cond {
@@ -399,7 +406,7 @@ impl Arm32Lower {
         }
     }
 
-    fn resolve_branch_bb(self, op Operand, cur_idx Int, line Int, mn Text) Result[Int, P9Error] {
+    fn resolve_branch_bb(self, op Operand, cur_idx InstrIdx, line LineNo, mn Text) Result[KirBlockId, P9Error] {
         match op.kind {
             OperandKind.LabelRef | OperandKind.Reg => {
                 match self.label_to_bb.get(op.reg) {
@@ -408,7 +415,7 @@ impl Arm32Lower {
                 }
             }
             OperandKind.PcRel => {
-                let target_idx = cur_idx + op.imm
+                let target_idx = cur_idx.offset(op.imm)
                 match self.inst_to_bb.get(target_idx) {
                     Some(bb) => Ok(bb)
                     None => Err(P9Error.lower(self.ctx.file_name, line, mn, f"PC-relative target `{op.imm}(PC)` out of range"))
@@ -418,20 +425,20 @@ impl Arm32Lower {
         }
     }
 
-    fn get_fallthrough_bb(self, cur_idx Int) Int {
-        match self.inst_to_bb.get(cur_idx + 1) {
+    fn get_fallthrough_bb(self, cur_idx InstrIdx) KirBlockId {
+        match self.inst_to_bb.get(cur_idx.next()) {
             Some(bb) => bb
             None => self.fb.cur_bb
         }
     }
 
     fn emit_epilogue_ret(inout self) {
-        var rvals List[Int] = []
+        var rvals List[KirValId] = []
         if self.sig.abi == GoAbi.Abi0 {
             var ri = 0
             while ri < len(self.sig.rets) {
                 let rs = self.sig.rets[ri]
-                let p = self.fb.ptr_add_imm(self.fp_frame_ptr, rs.offset)
+                let p = self.fb.fp_ptr_add(self.fp_frame_ptr, rs.offset)
                 let raw = self.fb.load_mem_ptr(p, rs.size, false)
                 rvals.push(self.fb.coerce_i64_to_ty(raw, rs.ty))
                 ri += 1
@@ -444,7 +451,7 @@ impl Arm32Lower {
                     let bits = self.fb.load_slot_i64(self.fp_slots[ri])
                     rvals.push(self.fb.coerce_i64_to_ty(bits, rs.ty))
                 } else {
-                    let ridx = if rs.reg_idx >= 0 && rs.reg_idx < 16 { rs.reg_idx } else { ri }
+                    let ridx = if rs.reg_idx.is_valid() && rs.reg_idx.raw() < 16 { rs.reg_idx.raw() } else { ri }
                     let raw = self.fb.load_slot_i64(self.gpr_slots[ridx])
                     rvals.push(self.fb.coerce_i64_to_ty(raw, rs.ty))
                 }
@@ -458,7 +465,7 @@ impl Arm32Lower {
     // Conditional-Execution Wrapper & Core ARM32 Instruction Lowering
     // =========================================================================
 
-    fn lower_inst(inout self, idx Int, ins AsmInst, inout mb KirModuleBuilder) Result[Bool, P9Error] {
+    fn lower_inst(inout self, idx InstrIdx, ins AsmInst, inout mb KirModuleBuilder) Result[Bool, P9Error] {
         let raw_mn = ins.mnemonic
         let mods = parse_arm32_mods(raw_mn)
         let base = mods.base
@@ -474,8 +481,8 @@ impl Arm32Lower {
         // Predicated non-branch instruction (e.g. `MOVW.EQ $0, R0`, `ADD.NE $1, R1`, `RET.EQ`, `MOVW.EQ.P`)
         if mods.cond.len() > 0 && mods.cond != "AL" {
             let c_i1 = self.eval_cond(mods.cond, line, raw_mn)?
-            let then_bb = self.fb.new_block(f"cond_then_{idx}")
-            let skip_bb = self.fb.new_block(f"cond_skip_{idx}")
+            let then_bb = self.fb.new_block(f"cond_then_{idx.raw()}")
+            let skip_bb = self.fb.new_block(f"cond_skip_{idx.raw()}")
             self.fb.emit_br(c_i1, then_bb, skip_bb)
             self.fb.switch_to(then_bb)
             discard self.lower_inst_uncond(idx, ins, mods, mb)?
@@ -491,7 +498,7 @@ impl Arm32Lower {
 
     fn lower_inst_uncond(
         inout self,
-        idx Int,
+        idx InstrIdx,
         ins AsmInst,
         mods Arm32Mods,
         inout mb KirModuleBuilder
@@ -914,7 +921,7 @@ impl Arm32Lower {
             if nops != 2 || ops[1].kind != OperandKind.Reg {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "LDREXD requires (addr), Rn"))
             }
-            let ridx = arm32_gpr_index(ops[1].reg)
+            let ridx = arm32_gpr_index(ops[1].reg).raw()
             if ridx < 0 || ridx >= 15 {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, f"LDREXD invalid reg pair `{ops[1].reg}`"))
             }
@@ -928,7 +935,7 @@ impl Arm32Lower {
             if nops != 3 || ops[0].kind != OperandKind.Reg || ops[2].kind != OperandKind.Reg {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "STREXD requires Rn, (addr), status"))
             }
-            let ridx = arm32_gpr_index(ops[0].reg)
+            let ridx = arm32_gpr_index(ops[0].reg).raw()
             if ridx < 0 || ridx >= 15 {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, f"STREXD invalid reg pair `{ops[0].reg}`"))
             }
@@ -944,8 +951,8 @@ impl Arm32Lower {
         if base == "MOVD" || base == "MOVF" {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "VFP MOV requires 2 operands")) }
             let w = if base == "MOVF" { 4 } else { 8 }
-            let src_fp = ops[0].kind == OperandKind.Reg && arm32_fp_index(ops[0].reg) >= 0
-            let dst_fp = ops[1].kind == OperandKind.Reg && arm32_fp_index(ops[1].reg) >= 0
+            let src_fp = ops[0].kind == OperandKind.Reg && arm32_fp_index(ops[0].reg).is_valid()
+            let dst_fp = ops[1].kind == OperandKind.Reg && arm32_fp_index(ops[1].reg).is_valid()
             if src_fp && dst_fp {
                 let v = self.read_fp(ops[0].reg, line, raw_mn)?
                 discard self.write_fp(ops[1].reg, v, line, raw_mn)?
@@ -1030,12 +1037,12 @@ impl Arm32Lower {
         let callee_sym = sanitize_kir_sym(target.reg, target.is_local, self.ctx.pkg_prefix)
         match self.ctx.known_sigs.get(callee_sym) {
             Some(csig) => {
-                var cargs List[Int] = []
+                var cargs List[KirValId] = []
                 if csig.abi == GoAbi.Abi0 && self.sig.abi == GoAbi.Abi0 && len(csig.params) == len(self.sig.params) {
                     var pi = 0
                     while pi < len(csig.params) {
                         let ps = csig.params[pi]
-                        let p = self.fb.ptr_add_imm(self.fp_frame_ptr, ps.offset)
+                        let p = self.fb.fp_ptr_add(self.fp_frame_ptr, ps.offset)
                         let raw = self.fb.load_mem_ptr(p, ps.size, false)
                         cargs.push(self.fb.coerce_i64_to_ty(raw, ps.ty))
                         pi += 1
@@ -1043,8 +1050,8 @@ impl Arm32Lower {
                 } else {
                     var pi = 0
                     while pi < len(csig.params) {
-                        let ridx = if csig.params[pi].reg_idx >= 0
-                            && csig.params[pi].reg_idx < 16 { csig.params[pi].reg_idx } else { pi }
+                        let ridx = if csig.params[pi].reg_idx.is_valid()
+                            && csig.params[pi].reg_idx.raw() < 16 { csig.params[pi].reg_idx.raw() } else { pi }
                         let raw = self.fb.load_slot_i64(self.gpr_slots[ridx])
                         cargs.push(self.fb.coerce_i64_to_ty(raw, csig.params[pi].ty))
                         pi += 1
@@ -1055,11 +1062,11 @@ impl Arm32Lower {
                 } else {
                     let rty = if len(csig.rets) > 0 { csig.rets[0].ty } else { KirTy.Void }
                     let r = self.fb.emit_call(rty, callee_sym, cargs)
-                    if r >= 0 {
+                    if r.is_valid() {
                         let v64 = self.fb.coerce_ty_to_i64(r, rty)
                         self.fb.store_slot_i64(self.gpr_slots[0], v64)
                         if self.sig.abi == GoAbi.Abi0 && len(self.sig.rets) > 0 {
-                            let rp = self.fb.ptr_add_imm(self.fp_frame_ptr, self.sig.rets[0].offset)
+                            let rp = self.fb.fp_ptr_add(self.fp_frame_ptr, self.sig.rets[0].offset)
                             self.fb.store_mem_ptr(rp, v64, self.sig.rets[0].size)
                         }
                     }
@@ -1070,16 +1077,16 @@ impl Arm32Lower {
             None => {
                 var ptys List[KirTy] = []
                 var rtys List[KirTy] = []
-                var cargs List[Int] = []
+                var cargs List[KirValId] = []
                 var pi = 0
                 while pi < len(self.sig.params) {
                     ptys.push(self.sig.params[pi].ty)
                     let raw = if self.sig.abi == GoAbi.Abi0 {
-                        let p = self.fb.ptr_add_imm(self.fp_frame_ptr, self.sig.params[pi].offset)
+                        let p = self.fb.fp_ptr_add(self.fp_frame_ptr, self.sig.params[pi].offset)
                         self.fb.load_mem_ptr(p, self.sig.params[pi].size, false)
                     } else {
-                        let ridx = if self.sig.params[pi].reg_idx >= 0
-                            && self.sig.params[pi].reg_idx < 16 { self.sig.params[pi].reg_idx } else { pi }
+                        let ridx = if self.sig.params[pi].reg_idx.is_valid()
+                            && self.sig.params[pi].reg_idx.raw() < 16 { self.sig.params[pi].reg_idx.raw() } else { pi }
                         self.fb.load_slot_i64(self.gpr_slots[ridx])
                     }
                     cargs.push(self.fb.coerce_i64_to_ty(raw, self.sig.params[pi].ty))
@@ -1097,7 +1104,7 @@ impl Arm32Lower {
         }
     }
 
-    fn lower_call(inout self, target Operand, inout mb KirModuleBuilder, line Int, mn Text) Result[Bool, P9Error] {
+    fn lower_call(inout self, target Operand, inout mb KirModuleBuilder, line LineNo, mn Text) Result[Bool, P9Error] {
         if target.kind == OperandKind.Mem && target.imm == 0 && target.reg2.len() == 0 {
             let fn_addr = self.read_gpr(target.reg, line, mn)?
             let a0 = self.fb.load_slot_i64(self.gpr_slots[0])
@@ -1112,18 +1119,18 @@ impl Arm32Lower {
         let callee_sym = sanitize_kir_sym(target.reg, target.is_local, self.ctx.pkg_prefix)
         match self.ctx.known_sigs.get(callee_sym) {
             Some(csig) => {
-                var cargs List[Int] = []
+                var cargs List[KirValId] = []
                 var pi = 0
                 while pi < len(csig.params) {
-                    let ridx = if csig.params[pi].reg_idx >= 0
-                        && csig.params[pi].reg_idx < 16 { csig.params[pi].reg_idx } else { pi }
+                    let ridx = if csig.params[pi].reg_idx.is_valid()
+                        && csig.params[pi].reg_idx.raw() < 16 { csig.params[pi].reg_idx.raw() } else { pi }
                     let raw = self.fb.load_slot_i64(self.gpr_slots[ridx])
                     cargs.push(self.fb.coerce_i64_to_ty(raw, csig.params[pi].ty))
                     pi += 1
                 }
                 let rty = if len(csig.rets) > 0 { csig.rets[0].ty } else { KirTy.Void }
                 let r = self.fb.emit_call(rty, callee_sym, cargs)
-                if r >= 0 {
+                if r.is_valid() {
                     self.fb.store_slot_i64(self.gpr_slots[0], self.fb.coerce_ty_to_i64(r, rty))
                 }
                 Ok(true)
@@ -1160,20 +1167,20 @@ pub fn lower_arm32_func(
 
     var fb = KirFuncBuilder.new(
         sig.name,
-        td.is_local || ((td.flags & TF_LOCAL) != 0),
+        td.is_local || td.flags.has(TF_LOCAL),
         ptys,
         rtys,
         sig.cc,
         ctx.expand_non_tv,
     )
 
-    var gpr_slots List[Int] = []
+    var gpr_slots List[KirSlotId] = []
     var g = 0
     while g < 16 {
         gpr_slots.push(fb.alloc_slot(8, 8))
         g += 1
     }
-    var fp_slots List[Int] = []
+    var fp_slots List[KirSlotId] = []
     var f = 0
     while f < 16 {
         fp_slots.push(fb.alloc_slot(8, 8))
@@ -1190,14 +1197,14 @@ pub fn lower_arm32_func(
     let flag_v = fb.alloc_slot(8, 8)
     let excl = ExclusiveTracker.init(fb)
 
-    var fp_frame_ptr = -1
+    var fp_frame_ptr = KirSlotId.none()
     if sig.abi == GoAbi.Abi0 {
         fp_frame_ptr = fb.alloc_slot(sig.fp_frame_bytes(), 8)
     }
 
     let sp_top_ptr = fb.ptr_add_imm(raw_sp_buf, local_sz - 16)
     fb.store_slot_i64(gpr_slots[13], fb.bitcast("i64", sp_top_ptr))
-    fb.store_slot_i64(tls_slot, fb.bitcast("i64", raw_tls_buf))
+    fb.store_slot_i64(tls_slot, fb.slot_to_i64(raw_tls_buf))
     let z0 = fb.const_i64(0)
     fb.store_slot_i64(flag_n, z0)
     fb.store_slot_i64(flag_z, z0)
@@ -1209,7 +1216,7 @@ pub fn lower_arm32_func(
         while pi < len(sig.params) {
             let ps = sig.params[pi]
             let pval = fb.coerce_ty_to_i64(fb.param_val(pi), ps.ty)
-            let addr_p = fb.ptr_add_imm(fp_frame_ptr, ps.offset)
+            let addr_p = fb.fp_ptr_add(fp_frame_ptr, ps.offset)
             fb.store_mem_ptr(addr_p, pval, ps.size)
             pi += 1
         }
@@ -1221,7 +1228,7 @@ pub fn lower_arm32_func(
             if ps.ty == KirTy.F64 || ps.ty == KirTy.F32 {
                 fb.store_slot_i64(fp_slots[pi], pval)
             } else {
-                let ridx = if ps.reg_idx >= 0 && ps.reg_idx < 16 { ps.reg_idx } else { pi }
+                let ridx = if ps.reg_idx.is_valid() && ps.reg_idx.raw() < 16 { ps.reg_idx.raw() } else { pi }
                 fb.store_slot_i64(gpr_slots[ridx], pval)
             }
             pi += 1
@@ -1229,14 +1236,14 @@ pub fn lower_arm32_func(
     }
 
     var insts List[AsmInst] = []
-    var label_to_inst = collections.Map[Text, Int].new()
-    var block_starts = collections.Set[Int].new()
+    var label_to_inst = collections.Map[Text, InstrIdx].new()
+    var block_starts = collections.Set[InstrIdx].new()
 
     var ii = 0
     while ii < len(td.items) {
         let it = td.items[ii]
         if it.kind == AsmItemKind.Label {
-            let cur_i = len(insts)
+            let cur_i = InstrIdx.from(len(insts))
             label_to_inst.set(it.label, cur_i)
             block_starts.insert(cur_i)
         } else {
@@ -1256,12 +1263,12 @@ pub fn lower_arm32_func(
         let is_br = mods.base == "B" || mods.base == "JMP" || mods.base == "BX" || mods.base == "RET"
             || (mods.base.starts_with("B") && mods.base.len() == 3 && is_arm32_cond(mods.base[1..3]))
         if is_br {
-            if k + 1 <= ninst { block_starts.insert(k + 1) }
+            if k + 1 <= ninst { block_starts.insert(InstrIdx.from(k + 1)) }
             var oi = 0
             while oi < len(ins.operands) {
                 if ins.operands[oi].kind == OperandKind.PcRel {
                     let tgt = k + ins.operands[oi].imm
-                    if tgt >= 0 && tgt <= ninst { block_starts.insert(tgt) }
+                    if tgt >= 0 && tgt <= ninst { block_starts.insert(InstrIdx.from(tgt)) }
                 }
                 oi += 1
             }
@@ -1269,16 +1276,17 @@ pub fn lower_arm32_func(
         k += 1
     }
 
-    var inst_to_bb = collections.Map[Int, Int].new()
-    var label_to_bb = collections.Map[Text, Int].new()
+    var inst_to_bb = collections.Map[InstrIdx, KirBlockId].new()
+    var label_to_bb = collections.Map[Text, KirBlockId].new()
     let first_bb = fb.new_block("body_0")
-    inst_to_bb.set(0, first_bb)
+    inst_to_bb.set(InstrIdx.zero(), first_bb)
     fb.emit_jmp(first_bb)
 
     k = 1
     while k <= ninst {
-        if block_starts.contains(k) {
-            inst_to_bb.set(k, fb.new_block(f"i_{k}"))
+        let ki = InstrIdx.from(k)
+        if block_starts.contains(ki) {
+            inst_to_bb.set(ki, fb.new_block(f"i_{k}"))
         }
         k += 1
     }
@@ -1321,8 +1329,9 @@ pub fn lower_arm32_func(
     st.fb.switch_to(first_bb)
     k = 0
     while k < ninst {
+        let ki = InstrIdx.from(k)
         if k > 0 {
-            match st.inst_to_bb.get(k) {
+            match st.inst_to_bb.get(ki) {
                 Some(new_bb) => {
                     if !st.fb.cur_terminated() { st.fb.emit_jmp(new_bb) }
                     st.fb.switch_to(new_bb)
@@ -1331,11 +1340,11 @@ pub fn lower_arm32_func(
             }
         }
         let ins_k = st.insts[k]
-        discard st.lower_inst(k, ins_k, mb)?
+        discard st.lower_inst(ki, ins_k, mb)?
         k += 1
     }
 
-    match st.inst_to_bb.get(ninst) {
+    match st.inst_to_bb.get(InstrIdx.from(ninst)) {
         Some(end_bb) => {
             if !st.fb.cur_terminated() { st.fb.emit_jmp(end_bb) }
             st.fb.switch_to(end_bb)

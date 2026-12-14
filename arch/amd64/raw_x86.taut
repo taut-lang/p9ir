@@ -67,7 +67,7 @@ pure fn x86_vec_name(idx Int, vec_len Int) Text {
     if vec_len == 512 { f"Z{i}" } else if vec_len == 256 { f"Y{i}" } else { f"X{i}" }
 }
 
-pure fn mk_x86_inst(mn Text, ops List[Operand], line Int, has_lock Bool) AsmInst {
+pure fn mk_x86_inst(mn Text, ops List[Operand], line LineNo, has_lock Bool) AsmInst {
     AsmInst { mnemonic = mn, operands = ops, line, has_lock }
 }
 
@@ -83,7 +83,7 @@ pure fn decode_modrm_reg_only(bytes List[Int], pos Int, rex_r Int, rex_b Int) (B
 
 /// Decode a coalesced byte stream into a list of canonical Plan 9 `AsmInst` nodes.
 /// Returns `None` if any instruction in the byte stream is unrecognized (fail-closed -> `asm_word`).
-pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line Int) Option[List[AsmInst]] {
+pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Option[List[AsmInst]] {
     var out List[AsmInst] = []
     let n = len(bytes)
     var pos = 0

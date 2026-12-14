@@ -88,12 +88,12 @@ pure fn raw_bitlen7(v Int) Int {
     n
 }
 
-pure fn mk_inst(mn Text, ops List[core.Operand], line Int) Option[core.AsmInst] {
+pure fn mk_inst(mn Text, ops List[core.Operand], line core.LineNo) Option[core.AsmInst] {
     Some(core.AsmInst { mnemonic = mn, operands = ops, line, has_lock = false })
 }
 
 /// Decode a raw 32-bit little-endian AArch64 `WORD` into a canonical Plan 9 `AsmInst`.
-pub pure fn decode_arm64_raw_word(raw_w Int, line Int) Option[core.AsmInst] {
+pub pure fn decode_arm64_raw_word(raw_w Int, line core.LineNo) Option[core.AsmInst] {
     let w = raw_w & 4294967295
     let d = w & 31
     let n = (w >> 5) & 31
