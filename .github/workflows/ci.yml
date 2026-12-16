@@ -19,25 +19,157 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Setup Taut & Kova Toolchain (taut-kit shared action)
+        id: toolchain
+        uses: taut-lang/taut-kit/.github/actions/setup-taut-kova@5591da0322742b9e5dda761d01e8cb300992d8d1
+
       - name: Restore Taut incremental verification & build cache
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/taut-cache
-          key: taut-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('taut.toml') }}-${{ github.sha }}
+          key: taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_sha_short }}-${{ hashFiles('taut.toml') }}-${{ github.sha }}
           restore-keys: |
-            taut-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('taut.toml') }}-
-            taut-cache-v1-${{ runner.os }}-${{ runner.arch }}-
+            taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_sha_short }}-${{ hashFiles('taut.toml') }}-
+            taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_sha_short }}-
 
-      - name: Setup Taut & Kova Toolchain (taut-kit shared action)
-        uses: taut-lang/taut-kit/.github/actions/setup-taut-kova@3b6bcd7ee007671fafa01ce2fe7fb4e50c5da166
+      - name: Policy & OOP / D-54 / D-76 Anti-Backsliding Lint Gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          BAD_LANG=$(find . -not -path './.git/*' -not -path './build/*' \( -name '*.c' -o -name '*.cpp' -o -name '*.py' \))
+          if [ -n "$BAD_LANG" ]; then
+            echo "ERROR: non-Taut source/script files are forbidden in p9ir:"
+            echo "$BAD_LANG"
+            exit 1
+          fi
+          if grep -rn '@distinct' --include='*.taut' . >/dev/null 2>&1; then
+            echo "ERROR: SYN001 redundant @distinct attribute detected (D-54: type is nominal by default):"
+            grep -rn '@distinct' --include='*.taut' .
+            exit 1
+          fi
+          RETIRED_OVF="--strict-""overflow"
+          if grep -rn --include='*.taut' --include='*.md' --include='*.yml' --exclude-dir=.git --exclude-dir=build -e "$RETIRED_OVF" .; then
+            echo "ERROR: SYN002 retired flag detected (D-08 checked overflow is always enabled)"
+            exit 1
+          fi
+          TAUT_PROD_FILES=()
+          while IFS= read -r f; do
+            case "$f" in *_test.taut) continue ;; esac
+            TAUT_PROD_FILES+=("$f")
+          done < <(find . -name '*.taut' -not -path './.git/*' -not -path './build/*' | sort)
+          OOP_VIOLATIONS=$(awk '
+            function pkg(path) {
+              if (index(path, "/") == 0) return "."
+              sub(/\/[^\/]+$/, "", path)
+              return path
+            }
+            function to_snake(name,    i, ch, prev, nxt, out) {
+              out = ""
+              for (i = 1; i <= length(name); i++) {
+                ch = substr(name, i, 1)
+                if (ch ~ /[A-Z]/) {
+                  if (i > 1) {
+                    prev = substr(name, i - 1, 1)
+                    nxt = (i < length(name)) ? substr(name, i + 1, 1) : ""
+                    if ((prev ~ /[a-z0-9]/) || (nxt ~ /[a-z]/)) out = out "_"
+                  }
+                  out = out tolower(ch)
+                } else {
+                  out = out ch
+                }
+              }
+              return out
+            }
+            FNR == 1 { fi++; cur_pkg = pkg(FILENAME); depth = 0; collecting = 0; sig = ""; fn_line = 0 }
+            fi <= n {
+              if ($0 ~ /^[[:space:]]*impl[[:space:]]+/) {
+                t = $0
+                sub(/^[[:space:]]*impl[[:space:]]+/, "", t)
+                if (t ~ /[[:space:]]for[[:space:]]+/) sub(/.*[[:space:]]for[[:space:]]+/, "", t)
+                sub(/[[:space:]]*\{.*/, "", t)
+                sub(/\[.*/, "", t)
+                sub(/.*\./, "", t)
+                sub(/[^A-Za-z0-9_].*/, "", t)
+                if (t != "") {
+                  impl_types[cur_pkg SUBSEP t] = 1
+                  snake_types[cur_pkg SUBSEP to_snake(t)] = t
+                }
+              }
+              next
+            }
+            {
+              if (collecting) {
+                sig = sig " " $0
+                if (index(sig, ")") > 0) {
+                  collecting = 0
+                  check_sig(sig, fn_line)
+                }
+              } else if (depth == 0 && $0 ~ /^(pub(\(pkg\))?[[:space:]]+)?(pure[[:space:]]+)?fn[[:space:]]+[a-zA-Z0-9_]+(\[[^]]*\])?\(/) {
+                fn_line = FNR
+                sig = $0
+                if (index(sig, ")") > 0) {
+                  check_sig(sig, fn_line)
+                } else {
+                  collecting = 1
+                }
+              }
+              line = $0
+              sub(/\/\/.*/, "", line)
+              gsub(/"([^"\\]|\\.)*"/, "\"\"", line)
+              o = gsub(/\{/, "{", line)
+              c = gsub(/\}/, "}", line)
+              depth += o - c
+              if (depth < 0) depth = 0
+            }
+            function check_sig(s, ln,    fname, stem, p, ty) {
+              fname = s
+              sub(/^(pub(\(pkg\))?[[:space:]]+)?(pure[[:space:]]+)?fn[[:space:]]+/, "", fname)
+              sub(/(\[[^]]*\])?\(.*/, "", fname)
+              if (fname ~ /_new$/ && length(fname) > 4) {
+                stem = substr(fname, 1, length(fname) - 4)
+                if ((cur_pkg SUBSEP stem) in snake_types) {
+                  print FILENAME ":" ln ": OOP001 procedural constructor `" fname "` duplicates `impl " snake_types[cur_pkg SUBSEP stem] "`"
+                }
+              }
+              if (fname ~ /^new_/ && length(fname) > 4) {
+                stem = substr(fname, 5)
+                if ((cur_pkg SUBSEP stem) in snake_types) {
+                  print FILENAME ":" ln ": OOP001 procedural constructor `" fname "` duplicates `impl " snake_types[cur_pkg SUBSEP stem] "`"
+                }
+              }
+              p = s
+              sub(/^[^(]*\(/, "", p)
+              sub(/[,)].*/, "", p)
+              sub(/^[[:space:]]*(inout[[:space:]]+)?[a-zA-Z0-9_]+[[:space:]]+/, "", p)
+              sub(/\[.*/, "", p)
+              sub(/.*\./, "", p)
+              sub(/[^A-Za-z0-9_].*/, "", p)
+              ty = p
+              if (ty != "" && ((cur_pkg SUBSEP ty) in impl_types)) {
+                print FILENAME ":" ln ": OOP002 procedural fn `" fname "` takes same-package impl type `" ty "` — move into `impl " ty "`"
+              }
+            }
+          ' n="${#TAUT_PROD_FILES[@]}" "${TAUT_PROD_FILES[@]}" "${TAUT_PROD_FILES[@]}")
+          if [ -n "$OOP_VIOLATIONS" ]; then
+            echo "ERROR: OOP style violations detected:"
+            echo "$OOP_VIOLATIONS"
+            exit 1
+          fi
+          echo "POLICY & OOP LINT GATE PASS: 0 .c/.cpp/.py, 0 @distinct, 0 retired flags, 0 OOP001/OOP002 violations across ${#TAUT_PROD_FILES[@]} files"
 
       - name: Format check & static formal verification (`taut fmt`, `taut check`)
         run: |
+          set -euo pipefail
           z3 --version
           taut fmt --check .
-          taut check .
-          taut check cmd/p9ir
-          taut check proofs/p9ir_proofs.taut --strict-overflow
+          for target in "." "cmd/p9ir" "proofs/p9ir_proofs.taut"; do
+            OUT=$(taut check --warn-redundant-checks --trust-report "$target" 2>&1)
+            echo "$OUT"
+            if echo "$OUT" | grep -E "warning\[W045[1234]\]" >/dev/null 2>&1; then
+              echo "ERROR: deprecated/redundant warning detected in $target" >&2
+              exit 1
+            fi
+          done
 
       - name: Pure-Taut unit test suite (LLVM AOT live=0 + Kova native + Cranelift JIT live=0)
         run: |

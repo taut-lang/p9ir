@@ -8,7 +8,7 @@
 //   5. Exact `supported` status & terminator property (used directly by lowering AND `p9ir scan`!)
 //
 // Eliminates duplicate `effects.go` tables: lowering, flag-liveness, feature gates, and
-// GOROOT mnemonic coverage auditing all read the exact same `lookup_op_spec(arch, mn)`.
+// GOROOT mnemonic coverage auditing all read the exact same `OpSpec.lookup(arch, mn)`.
 
 import std.ffi
 import std.text
@@ -118,7 +118,7 @@ pub const FEAT_RVV     CpuFeatureMask = CpuFeatureMask.from(128) // RISC-V Vecto
 pub const FEAT_ZBB     CpuFeatureMask = CpuFeatureMask.from(256) // RISC-V Bitmanip Zbb/Zba
 pub const FEAT_SVE     CpuFeatureMask = CpuFeatureMask.from(512) // ARM64 SVE / SVE2
 
-/// Single-source metadata record returned by `lookup_op_spec(arch, mn)` (zero-RC pure POD!).
+/// Single-source metadata record returned by `OpSpec.lookup(arch, mn)` (zero-RC pure POD!).
 pub record OpSpec {
     pub family        OpFamily
     pub sem_op        KirSemOp
@@ -176,12 +176,12 @@ pub pure fn pack_op_spec_bits(
     is_term Int where 0 <= self && self <= 1,
     is_supported Int where 0 <= self && self <= 1
 ) UInt32
-    ensures ((result as Int) & 31) == family_id
-    ensures (((result as Int) >> 5) & 31) == width_bytes
-    ensures (((result as Int) >> 10) & 15) == flags_read.raw()
-    ensures (((result as Int) >> 14) & 15) == flags_written.raw()
-    ensures (((result as Int) >> 18) & 1) == is_term
-    ensures (((result as Int) >> 19) & 1) == is_supported
+    ensures (result.as(Int) & 31) == family_id
+    ensures ((result.as(Int) >> 5) & 31) == width_bytes
+    ensures ((result.as(Int) >> 10) & 15) == flags_read.raw()
+    ensures ((result.as(Int) >> 14) & 15) == flags_written.raw()
+    ensures ((result.as(Int) >> 18) & 1) == is_term
+    ensures ((result.as(Int) >> 19) & 1) == is_supported
 {
     pack_bits[UInt32](
         31..20: 0,
@@ -199,7 +199,7 @@ pub pure fn strip_mnemonic_suffixes(mn Text) Text {
     let n = mn.len()
     var i = 0
     while i < n {
-        if (mn.byte_at(i) as Int) == 46 {
+        if mn.byte_at(i) == 46 {
             return mn[0..i]
         }
         i += 1
@@ -211,13 +211,15 @@ pub pure fn strip_mnemonic_suffixes(mn Text) Text {
 // 2. Per-Architecture Single-Source OpSpec Tables
 // =========================================================================
 
-pub pure fn lookup_op_spec(arch Arch, mn Text) OpSpec {
-    match arch {
-        Arch.Arm64 => lookup_arm64_spec(mn)
-        Arch.Amd64 | Arch.X86_32 => lookup_amd64_spec(mn)
-        Arch.Riscv64 => lookup_riscv64_spec(mn)
-        Arch.Arm32 => lookup_arm32_spec(mn)
-        Arch.Wasm => lookup_wasm_spec(mn)
+impl OpSpec {
+    pub pure fn lookup(arch Arch, mn Text) OpSpec {
+        match arch {
+            Arch.Arm64 => lookup_arm64_spec(mn)
+            Arch.Amd64 | Arch.X86_32 => lookup_amd64_spec(mn)
+            Arch.Riscv64 => lookup_riscv64_spec(mn)
+            Arch.Arm32 => lookup_arm32_spec(mn)
+            Arch.Wasm => lookup_wasm_spec(mn)
+        }
     }
 }
 
@@ -367,53 +369,55 @@ pure fn lookup_arm64_spec(mn Text) OpSpec {
         }
         // Unimplemented future/reserved ops stay fail-closed
         "SM4E" | "SM4EKEY" | "SM3SS1" | "SVADD" => OpSpec.unsupported(OpFamily.Crypto, FEAT_CRYPTO)
-        _ => lookup_arm64_sve_spec(base)
+        _ => OpSpec.lookup_arm64_sve(base)
     }
 }
 
-/// Declarative ARM64 SVE / SVE2 / SVE2.2 / FP8 OpSpec matcher (matching `cpunion/p9ir` `sve_table.go`).
-pub pure fn lookup_arm64_sve_spec(base Text) OpSpec {
-    match base {
-        // SVE scalar VL/PL & loop termination
-        "ADDVL" | "ADDPL" | "RDVL" | "CNTB" | "CNTH" | "CNTW" | "CNTD"
-            | "INCB" | "INCH" | "INCW" | "INCD" | "DECB" | "DECH" | "DECW" | "DECD"
-            | "SQINCB" | "SQINCH" | "SQINCW" | "SQINCD" | "SQDECB" | "SQDECH" | "SQDECW" | "SQDECD"
-            | "UQINCB" | "UQINCH" | "UQINCW" | "UQINCD" | "UQDECB" | "UQDECH" | "UQDECW" | "UQDECD"
-            | "CTERMEQ" | "CTERMEQW" | "CTERMNE" | "CTERMNEW" | "SETFFR" => {
-            OpSpec.make(OpFamily.Alu, KirSemOp.Add, 8, FL_NONE, FL_NONE, FEAT_SVE, false)
-        }
-        // SVE predicate ops (both `P*` Plan 9 prefixed and unprefixed aliases)
-        "PTRUE" | "PPTRUE" | "PFALSE" | "PPFALSE" | "PTEST" | "PPTEST"
-            | "PAND" | "PANDS" | "PBIC" | "PBICS" | "PEOR" | "PEORS"
-            | "PNAND" | "PNANDS" | "PNOR" | "PNORS" | "PORN" | "PORNS" | "PORR" | "PORRS"
-            | "PBRKA" | "PBRKAS" | "PBRKB" | "PBRKBS" | "PBRKN" | "PBRKNS"
-            | "PBRKPA" | "PBRKPAS" | "PBRKPB" | "PBRKPBS"
-            | "PCNTP" | "CNTP" | "PINCP" | "PDECP" | "PSQINCP" | "PSQINCPW" | "PSQDECP" | "PSQDECPW"
-            | "PUQINCP" | "PUQINCPW" | "PUQDECP" | "PUQDECPW"
-            | "PPFIRST" | "PFIRST" | "PPNEXT" | "PNEXT" | "PSEL" | "PPEXT"
-            | "PZIP1" | "PZIP2" | "PUZP1" | "PUZP2" | "PTRN1" | "PTRN2" | "PREV"
-            | "PPUNPKLO" | "PPUNPKHI" | "PLDR" | "PSTR" | "PRDFFR" | "PRDFFRS" | "PWRFFR"
-            | "PPRFB" | "PPRFH" | "PPRFW" | "PPRFD"
-            | "PWHILELO" | "PWHILELOW" | "PWHILELT" | "PWHILELTW" | "PWHILELE" | "PWHILELEW"
-            | "PWHILELS" | "PWHILELSW" | "PWHILEHI" | "PWHILEHIW" | "PWHILEHS" | "PWHILEHSW"
-            | "PWHILEGE" | "PWHILEGEW" | "PWHILEGT" | "PWHILEGTW" | "PWHILERW" | "PWHILEWR"
-            | "WHILELO" | "WHILELT" | "WHILELE" | "WHILELS" | "WHILEHI" | "WHILEHS" | "WHILEGE" | "WHILEGT" => {
-            OpSpec.make(OpFamily.Bit, KirSemOp.VecOp, 8, FL_NONE, FL_ALL, FEAT_SVE, false)
-        }
-        // Unprefixed SVE vector aliases
-        "LD1B" | "LD1H" | "LD1W" | "LD1D" | "LD1SB" | "LD1SH" | "LD1SW"
-            | "ST1B" | "ST1H" | "ST1W" | "ST1D"
-            | "LD2B" | "LD2H" | "LD2W" | "LD2D" | "LD3B" | "LD3H" | "LD3W" | "LD3D" | "LD4B" | "LD4H" | "LD4W" | "LD4D"
-            | "ST2B" | "ST2H" | "ST2W" | "ST2D" | "ST3B" | "ST3H" | "ST3W" | "ST3D" | "ST4B" | "ST4H" | "ST4W" | "ST4D"
-            | "DUP" | "INDEX" | "COMPACT" | "SPLICE" | "SEL" | "BDEP" | "BEXT" | "BGRP" => {
-            OpSpec.make(OpFamily.VecBin, KirSemOp.VecOp, 16, FL_NONE, FL_NONE, FEAT_SVE, false)
-        }
-        _ => {
-            // Plan 9 `Z`-prefixed SVE/SVE2/SVE2.2/FP8 vector instructions (270+ entries)
-            if base.len() >= 4 && base.starts_with("Z") {
-                return OpSpec.make(OpFamily.VecBin, KirSemOp.VecOp, 16, FL_NONE, FL_NONE, FEAT_SVE, false)
+impl OpSpec {
+    /// Declarative ARM64 SVE / SVE2 / SVE2.2 / FP8 OpSpec matcher (matching `cpunion/p9ir` `sve_table.go`).
+    pub pure fn lookup_arm64_sve(base Text) OpSpec {
+        match base {
+            // SVE scalar VL/PL & loop termination
+            "ADDVL" | "ADDPL" | "RDVL" | "CNTB" | "CNTH" | "CNTW" | "CNTD"
+                | "INCB" | "INCH" | "INCW" | "INCD" | "DECB" | "DECH" | "DECW" | "DECD"
+                | "SQINCB" | "SQINCH" | "SQINCW" | "SQINCD" | "SQDECB" | "SQDECH" | "SQDECW" | "SQDECD"
+                | "UQINCB" | "UQINCH" | "UQINCW" | "UQINCD" | "UQDECB" | "UQDECH" | "UQDECW" | "UQDECD"
+                | "CTERMEQ" | "CTERMEQW" | "CTERMNE" | "CTERMNEW" | "SETFFR" => {
+                OpSpec.make(OpFamily.Alu, KirSemOp.Add, 8, FL_NONE, FL_NONE, FEAT_SVE, false)
             }
-            OpSpec.unsupported(OpFamily.Unknown, FEAT_BASE)
+            // SVE predicate ops (both `P*` Plan 9 prefixed and unprefixed aliases)
+            "PTRUE" | "PPTRUE" | "PFALSE" | "PPFALSE" | "PTEST" | "PPTEST"
+                | "PAND" | "PANDS" | "PBIC" | "PBICS" | "PEOR" | "PEORS"
+                | "PNAND" | "PNANDS" | "PNOR" | "PNORS" | "PORN" | "PORNS" | "PORR" | "PORRS"
+                | "PBRKA" | "PBRKAS" | "PBRKB" | "PBRKBS" | "PBRKN" | "PBRKNS"
+                | "PBRKPA" | "PBRKPAS" | "PBRKPB" | "PBRKPBS"
+                | "PCNTP" | "CNTP" | "PINCP" | "PDECP" | "PSQINCP" | "PSQINCPW" | "PSQDECP" | "PSQDECPW"
+                | "PUQINCP" | "PUQINCPW" | "PUQDECP" | "PUQDECPW"
+                | "PPFIRST" | "PFIRST" | "PPNEXT" | "PNEXT" | "PSEL" | "PPEXT"
+                | "PZIP1" | "PZIP2" | "PUZP1" | "PUZP2" | "PTRN1" | "PTRN2" | "PREV"
+                | "PPUNPKLO" | "PPUNPKHI" | "PLDR" | "PSTR" | "PRDFFR" | "PRDFFRS" | "PWRFFR"
+                | "PPRFB" | "PPRFH" | "PPRFW" | "PPRFD"
+                | "PWHILELO" | "PWHILELOW" | "PWHILELT" | "PWHILELTW" | "PWHILELE" | "PWHILELEW"
+                | "PWHILELS" | "PWHILELSW" | "PWHILEHI" | "PWHILEHIW" | "PWHILEHS" | "PWHILEHSW"
+                | "PWHILEGE" | "PWHILEGEW" | "PWHILEGT" | "PWHILEGTW" | "PWHILERW" | "PWHILEWR"
+                | "WHILELO" | "WHILELT" | "WHILELE" | "WHILELS" | "WHILEHI" | "WHILEHS" | "WHILEGE" | "WHILEGT" => {
+                OpSpec.make(OpFamily.Bit, KirSemOp.VecOp, 8, FL_NONE, FL_ALL, FEAT_SVE, false)
+            }
+            // Unprefixed SVE vector aliases
+            "LD1B" | "LD1H" | "LD1W" | "LD1D" | "LD1SB" | "LD1SH" | "LD1SW"
+                | "ST1B" | "ST1H" | "ST1W" | "ST1D"
+                | "LD2B" | "LD2H" | "LD2W" | "LD2D" | "LD3B" | "LD3H" | "LD3W" | "LD3D" | "LD4B" | "LD4H" | "LD4W" | "LD4D"
+                | "ST2B" | "ST2H" | "ST2W" | "ST2D" | "ST3B" | "ST3H" | "ST3W" | "ST3D" | "ST4B" | "ST4H" | "ST4W" | "ST4D"
+                | "DUP" | "INDEX" | "COMPACT" | "SPLICE" | "SEL" | "BDEP" | "BEXT" | "BGRP" => {
+                OpSpec.make(OpFamily.VecBin, KirSemOp.VecOp, 16, FL_NONE, FL_NONE, FEAT_SVE, false)
+            }
+            _ => {
+                // Plan 9 `Z`-prefixed SVE/SVE2/SVE2.2/FP8 vector instructions (270+ entries)
+                if base.len() >= 4 && base.starts_with("Z") {
+                    return OpSpec.make(OpFamily.VecBin, KirSemOp.VecOp, 16, FL_NONE, FL_NONE, FEAT_SVE, false)
+                }
+                OpSpec.unsupported(OpFamily.Unknown, FEAT_BASE)
+            }
         }
     }
 }
@@ -929,17 +933,19 @@ pure fn lookup_wasm_spec(mn Text) OpSpec {
         "Call" | "CALL" | "CallImport" | "CallIndirect" | "CALLNORESUME" | "CallNoResume" => {
             OpSpec.make(OpFamily.Call, KirSemOp.Call, 0, FL_NONE, FL_NONE, FEAT_BASE, false)
         }
-        _ => lookup_wasm_simd_spec(mn)
+        _ => OpSpec.lookup_wasm_simd(mn)
     }
 }
 
-/// Complete 14-shape Wasm SIMD128 + Relaxed-SIMD OpSpec matcher (matching `cpunion/p9ir` `simd_shapes.go`).
-pub pure fn lookup_wasm_simd_spec(mn Text) OpSpec {
-    if mn.starts_with("V128") || mn.starts_with("I8x16") || mn.starts_with("I16x8")
-        || mn.starts_with("I32x4") || mn.starts_with("I64x2")
-        || mn.starts_with("F32x4") || mn.starts_with("F64x2")
-    {
-        return OpSpec.make(OpFamily.VecBin, KirSemOp.VecOp, 16, FL_NONE, FL_NONE, FEAT_SIMD128, false)
+impl OpSpec {
+    /// Complete 14-shape Wasm SIMD128 + Relaxed-SIMD OpSpec matcher (matching `cpunion/p9ir` `simd_shapes.go`).
+    pub pure fn lookup_wasm_simd(mn Text) OpSpec {
+        if mn.starts_with("V128") || mn.starts_with("I8x16") || mn.starts_with("I16x8")
+            || mn.starts_with("I32x4") || mn.starts_with("I64x2")
+            || mn.starts_with("F32x4") || mn.starts_with("F64x2")
+        {
+            return OpSpec.make(OpFamily.VecBin, KirSemOp.VecOp, 16, FL_NONE, FL_NONE, FEAT_SIMD128, false)
+        }
+        OpSpec.unsupported(OpFamily.Unknown, FEAT_BASE)
     }
-    OpSpec.unsupported(OpFamily.Unknown, FEAT_BASE)
 }

@@ -6,6 +6,7 @@
 //   -> Single-Source `OpSpec` Coverage Scanner (`scan_asm_source`)
 
 import std.collections
+import std.core as ops
 import std.text
 import core.*
 import arch.arm64
@@ -53,6 +54,10 @@ pub record ScanFileReport {
 }
 
 impl TranslateConfig {
+    pub pure fn default() TranslateConfig {
+        TranslateConfig.arm64("module")
+    }
+
     pub pure fn arm64(module_name Text) TranslateConfig {
         TranslateConfig {
             arch = Arch.Arm64,
@@ -153,6 +158,8 @@ impl TranslateConfig {
     }
 }
 
+impl ops.Default for TranslateConfig {}
+
 pub record Translator {
     cfg TranslateConfig
 }
@@ -164,8 +171,8 @@ impl Translator {
 
     /// Translate raw Go Plan 9 `.s` source text directly to verified Kova KIR v0.1.
     pub fn translate_source(self, file_name Text, src Text) Result[TranslateResult, P9Error] {
-        let pp = preprocess(file_name, src, self.cfg.preproc)?
-        var asm = parse_plan9_for_arch(file_name, pp.source, self.cfg.arch)?
+        let pp = self.cfg.preproc.preprocess(file_name, src)?
+        var asm = AsmFile.parse_plan9_for_arch(file_name, pp.source, self.cfg.arch)?
         asm.build_tags = pp.build_exprs
         let res = self.translate_ast(asm)?
         Ok(TranslateResult {
@@ -185,7 +192,7 @@ impl Translator {
         var mb = KirModuleBuilder.new(self.cfg.module_name)
 
         // 1. Assemble DATA / GLOBL tables into Kova KIR data/bss blobs
-        let blobs = assemble_data_blobs(asm, self.cfg.pkg_prefix)?
+        let blobs = asm.assemble_data_blobs(self.cfg.pkg_prefix)?
         var blob_names List[Text] = []
         var bi = 0
         while bi < len(blobs) {
@@ -224,7 +231,7 @@ impl Translator {
                             rets = bare_sig.rets,
                             cc = bare_sig.cc,
                         }
-                        None => infer_func_sig(td, self.cfg.arch, sname)
+                        None => td.infer_sig(self.cfg.arch, sname)
                     }
                 }
             }
@@ -278,9 +285,9 @@ impl Translator {
             let sig = resolved_sigs[ti]
 
             if self.cfg.darwin_libc {
-                match detect_darwin_tailcall_trampoline(td) {
+                match td.detect_darwin_trampoline() {
                     Some(dsig) => {
-                        emit_darwin_tailcall_trampoline(mb, td, sig.name, dsig)
+                        mb.emit_darwin_tailcall_trampoline(td, sig.name, dsig)
                         ti += 1
                         continue
                     }
@@ -289,12 +296,12 @@ impl Translator {
             }
 
             match self.cfg.arch {
-                Arch.Arm64 => { discard arm64.lower_arm64_func(lctx, td, sig, mb)? }
-                Arch.Amd64 => { discard amd64.lower_amd64_func(lctx, td, sig, mb)? }
-                Arch.X86_32 => { discard amd64.lower_386_func(lctx, td, sig, mb)? }
-                Arch.Riscv64 => { discard riscv64.lower_riscv64_func(lctx, td, sig, mb)? }
-                Arch.Arm32 => { discard arm.lower_arm32_func(lctx, td, sig, mb)? }
-                Arch.Wasm => { discard wasm.lower_wasm_func(lctx, td, sig, mb)? }
+                Arch.Arm64 => { discard arm64.Arm64Lower.lower_func(lctx, td, sig, mb)? }
+                Arch.Amd64 => { discard amd64.Amd64Lower.lower_amd64(lctx, td, sig, mb)? }
+                Arch.X86_32 => { discard amd64.Amd64Lower.lower_386(lctx, td, sig, mb)? }
+                Arch.Riscv64 => { discard riscv64.Riscv64Lower.lower_func(lctx, td, sig, mb)? }
+                Arch.Arm32 => { discard arm.Arm32Lower.lower_func(lctx, td, sig, mb)? }
+                Arch.Wasm => { discard wasm.WasmLower.lower_func(lctx, td, sig, mb)? }
             }
             ti += 1
         }
@@ -319,118 +326,145 @@ impl Translator {
                 build_match = true,
         })
     }
+
+    /// Convenience associated translators for all 6 supported Go Plan 9 targets.
+    pub fn translate_arm64(name Text, src Text) Result[TranslateResult, P9Error] {
+        Translator.new(TranslateConfig.arm64(name)).translate_source(f"{name}.s", src)
+    }
+
+    pub fn translate_amd64(name Text, src Text) Result[TranslateResult, P9Error] {
+        Translator.new(TranslateConfig.amd64(name)).translate_source(f"{name}.s", src)
+    }
+
+    pub fn translate_386(name Text, src Text) Result[TranslateResult, P9Error] {
+        Translator.new(TranslateConfig.x86_32(name)).translate_source(f"{name}.s", src)
+    }
+
+    pub fn translate_riscv64(name Text, src Text) Result[TranslateResult, P9Error] {
+        Translator.new(TranslateConfig.riscv64(name)).translate_source(f"{name}.s", src)
+    }
+
+    pub fn translate_arm32(name Text, src Text) Result[TranslateResult, P9Error] {
+        Translator.new(TranslateConfig.arm32(name)).translate_source(f"{name}.s", src)
+    }
+
+    pub fn translate_wasm(name Text, src Text) Result[TranslateResult, P9Error] {
+        Translator.new(TranslateConfig.wasm(name)).translate_source(f"{name}.s", src)
+    }
 }
 
-/// Audit a single `.s` source file for parse, `OpSpec` mnemonic coverage, and full KIR lowering.
-pub fn scan_asm_source(arch Arch, file_name Text, src Text) ScanFileReport {
-    let cfg = TranslateConfig.for_arch(arch, file_name)
-    let pp = match preprocess(file_name, src, cfg.preproc) {
-        Ok(v) => v
-        Err(e) => {
-            return ScanFileReport {
-                file_name,
-                arch,
-                parsed = false,
-                translated = false,
-                text_count = 0,
-                total_insts = 0,
-                supported_insts = 0,
-                unique_mnemonics = [],
-                unsupported_mns = [],
-                unique_formats = [],
-                supported_formats = [],
-                error_msg = e.format(),
+impl ScanFileReport {
+    /// Audit a single `.s` source file for parse, `OpSpec` mnemonic coverage, and full KIR lowering.
+    pub fn scan(arch Arch, file_name Text, src Text) ScanFileReport {
+        let cfg = TranslateConfig.for_arch(arch, file_name)
+        let pp = match cfg.preproc.preprocess(file_name, src) {
+            Ok(v) => v
+            Err(e) => {
+                return ScanFileReport {
+                    file_name,
+                    arch,
+                    parsed = false,
+                    translated = false,
+                    text_count = 0,
+                    total_insts = 0,
+                    supported_insts = 0,
+                    unique_mnemonics = [],
+                    unsupported_mns = [],
+                    unique_formats = [],
+                    supported_formats = [],
+                    error_msg = e.format(),
+                }
             }
         }
-    }
-    let asm = match parse_plan9_for_arch(file_name, pp.source, arch) {
-        Ok(v) => v
-        Err(e) => {
-            return ScanFileReport {
-                file_name,
-                arch,
-                parsed = false,
-                translated = false,
-                text_count = 0,
-                total_insts = 0,
-                supported_insts = 0,
-                unique_mnemonics = [],
-                unsupported_mns = [],
-                unique_formats = [],
-                supported_formats = [],
-                error_msg = e.format(),
+        let asm = match AsmFile.parse_plan9_for_arch(file_name, pp.source, arch) {
+            Ok(v) => v
+            Err(e) => {
+                return ScanFileReport {
+                    file_name,
+                    arch,
+                    parsed = false,
+                    translated = false,
+                    text_count = 0,
+                    total_insts = 0,
+                    supported_insts = 0,
+                    unique_mnemonics = [],
+                    unsupported_mns = [],
+                    unique_formats = [],
+                    supported_formats = [],
+                    error_msg = e.format(),
+                }
             }
         }
-    }
 
-    var seen_mn = collections.Set[Text].new()
-    var unsup_seen = collections.Set[Text].new()
-    var seen_fmt = collections.Set[Text].new()
-    var supp_fmt_seen = collections.Set[Text].new()
-    var unique_mns List[Text] = []
-    var unsup_mns List[Text] = []
-    var unique_fmts List[Text] = []
-    var supp_fmts List[Text] = []
-    var total_insts = 0
-    var supported_insts = 0
+        var seen_mn = collections.Set[Text].new()
+        var unsup_seen = collections.Set[Text].new()
+        var seen_fmt = collections.Set[Text].new()
+        var supp_fmt_seen = collections.Set[Text].new()
+        var unique_mns List[Text] = []
+        var unsup_mns List[Text] = []
+        var unique_fmts List[Text] = []
+        var supp_fmts List[Text] = []
+        var total_insts = 0
+        var supported_insts = 0
 
-    var ti = 0
-    while ti < len(asm.texts) {
-        let items = asm.texts[ti].items
-        var ii = 0
-        while ii < len(items) {
-            let it = items[ii]
-            if it.kind == AsmItemKind.Inst {
-                let mn = it.inst.mnemonic
-                let base_mn = strip_mnemonic_suffixes(mn)
-                let fmt = describe_inst_form(arch, it.inst)
-                total_insts += 1
-                let spec = lookup_op_spec(arch, mn)
-                if !seen_mn.contains(base_mn) {
-                    seen_mn.insert(base_mn)
-                    unique_mns.push(base_mn)
-                }
-                if !seen_fmt.contains(fmt) {
-                    seen_fmt.insert(fmt)
-                    unique_fmts.push(fmt)
-                }
-                if spec.supported {
-                    supported_insts += 1
-                    if !supp_fmt_seen.contains(fmt) {
-                        supp_fmt_seen.insert(fmt)
-                        supp_fmts.push(fmt)
+        var ti = 0
+        while ti < len(asm.texts) {
+            let items = asm.texts[ti].items
+            var ii = 0
+            while ii < len(items) {
+                let it = items[ii]
+                if it.kind == AsmItemKind.Inst {
+                    let mn = it.inst.mnemonic
+                    let base_mn = strip_mnemonic_suffixes(mn)
+                    let fmt = it.inst.describe_form(arch)
+                    total_insts += 1
+                    let spec = OpSpec.lookup(arch, mn)
+                    if !seen_mn.contains(base_mn) {
+                        seen_mn.insert(base_mn)
+                        unique_mns.push(base_mn)
                     }
-                } else {
-                    if !unsup_seen.contains(base_mn) {
-                        unsup_seen.insert(base_mn)
-                        unsup_mns.push(base_mn)
+                    if !seen_fmt.contains(fmt) {
+                        seen_fmt.insert(fmt)
+                        unique_fmts.push(fmt)
+                    }
+                    if spec.supported {
+                        supported_insts += 1
+                        if !supp_fmt_seen.contains(fmt) {
+                            supp_fmt_seen.insert(fmt)
+                            supp_fmts.push(fmt)
+                        }
+                    } else {
+                        if !unsup_seen.contains(base_mn) {
+                            unsup_seen.insert(base_mn)
+                            unsup_mns.push(base_mn)
+                        }
                     }
                 }
+                ii += 1
             }
-            ii += 1
+            ti += 1
         }
-        ti += 1
-    }
 
-    let tr = Translator.new(cfg)
-    let (translated, err_msg) = match tr.translate_ast(asm) {
-        Ok(_) => (true, "")
-        Err(e) => (false, e.format())
-    }
+        let tr = Translator.new(cfg)
+        let (translated, err_msg) = match tr.translate_ast(asm) {
+            Ok(_) => (true, "")
+            Err(e) => (false, e.format())
+        }
 
-    ScanFileReport {
-        file_name,
-        arch,
-        parsed = true,
-        translated,
-        text_count = len(asm.texts),
-        total_insts,
-        supported_insts,
-        unique_mnemonics = unique_mns,
-        unsupported_mns = unsup_mns,
-        unique_formats = unique_fmts,
-        supported_formats = supp_fmts,
-        error_msg = err_msg,
+        ScanFileReport {
+            file_name,
+            arch,
+            parsed = true,
+            translated,
+            text_count = len(asm.texts),
+            total_insts,
+            supported_insts,
+            unique_mnemonics = unique_mns,
+            unsupported_mns = unsup_mns,
+            unique_formats = unique_fmts,
+            supported_formats = supp_fmts,
+            error_msg = err_msg,
+        }
     }
 }
 
@@ -464,29 +498,4 @@ pure fn single_tailjump_target(td TextDecl) Option[(Text, Bool)] {
         i += 1
     }
     if count == 1 && sym.len() > 0 { Some((sym, is_loc)) } else { None }
-}
-
-/// Convenience helpers for all 6 supported Go Plan 9 targets.
-pub fn translate_arm64(name Text, src Text) Result[TranslateResult, P9Error] {
-    Translator.new(TranslateConfig.arm64(name)).translate_source(f"{name}.s", src)
-}
-
-pub fn translate_amd64(name Text, src Text) Result[TranslateResult, P9Error] {
-    Translator.new(TranslateConfig.amd64(name)).translate_source(f"{name}.s", src)
-}
-
-pub fn translate_386(name Text, src Text) Result[TranslateResult, P9Error] {
-    Translator.new(TranslateConfig.x86_32(name)).translate_source(f"{name}.s", src)
-}
-
-pub fn translate_riscv64(name Text, src Text) Result[TranslateResult, P9Error] {
-    Translator.new(TranslateConfig.riscv64(name)).translate_source(f"{name}.s", src)
-}
-
-pub fn translate_arm32(name Text, src Text) Result[TranslateResult, P9Error] {
-    Translator.new(TranslateConfig.arm32(name)).translate_source(f"{name}.s", src)
-}
-
-pub fn translate_wasm(name Text, src Text) Result[TranslateResult, P9Error] {
-    Translator.new(TranslateConfig.wasm(name)).translate_source(f"{name}.s", src)
 }

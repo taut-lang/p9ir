@@ -88,7 +88,10 @@ impl ExclusiveTracker {
         hi32 KirValId
     ) KirValId {
         let exp64 = fb.load_slot_i64(self.val_slot)
-        let desired64 = fb.or_i64(fb.zext32_i64(lo32), fb.shl_i64_imm(fb.zext32_i64(hi32), 32))
+        let v_e0 = fb.zext32_i64(lo32)
+        let v_e1 = fb.zext32_i64(hi32)
+        let v_e2 = fb.shl_i64_imm(v_e1, 32)
+        let desired64 = fb.or_i64(v_e0, v_e2)
         let old64 = fb.atomic_cas_i64(addr_i64, exp64, desired64, 8, "acq_rel")
         let failed = fb.icmp("ne", old64, exp64)
         fb.i1_to_i64(failed)

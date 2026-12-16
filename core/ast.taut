@@ -4,6 +4,7 @@
 // `.s` assembly targeting all 5+ architectures (ARM64, AMD64, 386, RISC-V64, ARM32, Wasm),
 // with `@verify.checkfree` bounds & bit-packing invariants checked statically.
 
+import std.core.{Display, TryFrom}
 import std.ffi
 import std.text
 import std.verify
@@ -23,38 +24,51 @@ pub enum Arch {
     Wasm = 5
 }
 
-@verify.checkfree
-pub pure fn arch_word_bytes(arch Arch) Int
-    ensures result == 4 || result == 8
-{
-    match arch {
-        Arch.X86_32 | Arch.Arm32 => 4
-        _ => 8
+impl Arch {
+    @verify.checkfree
+    pub pure fn word_bytes(self) Int
+        ensures result == 4 || result == 8
+    {
+        match self {
+            Arch.X86_32 | Arch.Arm32 => 4
+            _ => 8
+        }
+    }
+
+    pub pure fn goarch_name(self) Text {
+        match self {
+            Arch.Arm64 => "arm64"
+            Arch.Amd64 => "amd64"
+            Arch.X86_32 => "386"
+            Arch.Riscv64 => "riscv64"
+            Arch.Arm32 => "arm"
+            Arch.Wasm => "wasm"
+        }
+    }
+
+    pub pure fn display(self) Text {
+        self.goarch_name()
+    }
+
+    pub pure fn parse(name Text) Option[Arch] {
+        match name {
+            "arm64" | "aarch64" => Some(Arch.Arm64)
+            "amd64" | "x86_64" | "x64" => Some(Arch.Amd64)
+            "386" | "i386" | "x86" | "x86_32" => Some(Arch.X86_32)
+            "riscv64" | "rv64" => Some(Arch.Riscv64)
+            "arm" | "arm32" | "armv7" => Some(Arch.Arm32)
+            "wasm" | "wasm32" => Some(Arch.Wasm)
+            _ => None
+        }
+    }
+
+    pub pure fn try_from(val Text) Option[Arch] {
+        Arch.parse(val)
     }
 }
 
-pub pure fn arch_goarch_name(arch Arch) Text {
-    match arch {
-        Arch.Arm64 => "arm64"
-        Arch.Amd64 => "amd64"
-        Arch.X86_32 => "386"
-        Arch.Riscv64 => "riscv64"
-        Arch.Arm32 => "arm"
-        Arch.Wasm => "wasm"
-    }
-}
-
-pub pure fn parse_arch_name(name Text) Option[Arch] {
-    match name {
-        "arm64" | "aarch64" => Some(Arch.Arm64)
-        "amd64" | "x86_64" | "x64" => Some(Arch.Amd64)
-        "386" | "i386" | "x86" | "x86_32" => Some(Arch.X86_32)
-        "riscv64" | "rv64" => Some(Arch.Riscv64)
-        "arm" | "arm32" | "armv7" => Some(Arch.Arm32)
-        "wasm" | "wasm32" => Some(Arch.Wasm)
-        _ => None
-    }
-}
+impl Display for Arch {}
+impl TryFrom[Text] for Arch {}
 
 @ffi.repr(UInt8)
 @derive(FromRepr, Name)
@@ -175,7 +189,7 @@ pub const MAX_DATA_SIZE    Int = 1048576
 // 2. Formally Verified Bit-Packing & Bounds Helpers (`@verify.checkfree`)
 // =========================================================================
 
-pub type DataWidth = Int where self == 1 || self == 2 || self == 4 || self == 8
+pub alias DataWidth = Int where self == 1 || self == 2 || self == 4 || self == 8
 
 @verify.checkfree
 pub pure fn pack_reg_descriptor(
@@ -184,10 +198,10 @@ pub pure fn pack_reg_descriptor(
     reg_num Int where 0 <= self && self <= 31,
     byte_width Int where 0 <= self && self <= 16
 ) UInt32
-    ensures ((result as Int) & 7) == arch_id
-    ensures (((result as Int) >> 3) & 3) == reg_class
-    ensures (((result as Int) >> 5) & 31) == reg_num
-    ensures (((result as Int) >> 10) & 31) == byte_width
+    ensures (result.as(Int) & 7) == arch_id
+    ensures ((result.as(Int) >> 3) & 3) == reg_class
+    ensures ((result.as(Int) >> 5) & 31) == reg_num
+    ensures ((result.as(Int) >> 10) & 31) == byte_width
 {
     pack_bits[UInt32](
         31..15: 0,
@@ -199,72 +213,66 @@ pub pure fn pack_reg_descriptor(
 }
 
 @verify.checkfree
-pub pure fn clamp_shift64(amt Int) ShiftAmt64
-    ensures 0 <= result.raw() && result.raw() <= 63
-{
-    ShiftAmt64.from(amt & 63)
-}
-
-@verify.checkfree
-pub pure fn clamp_shift32(amt Int) ShiftAmt32
-    ensures 0 <= result.raw() && result.raw() <= 31
-{
-    ShiftAmt32.from(amt & 31)
-}
-
-@verify.checkfree
 pub pure fn is_valid_data_width(w Int) Bool
     ensures result == (w == 1 || w == 2 || w == 4 || w == 8)
 {
     w == 1 || w == 2 || w == 4 || w == 8
 }
 
-@verify.checkfree
-pub pure fn kir_ty_name(ty KirTy) Text {
-    match ty {
-        KirTy.Void => "void"
-        KirTy.I1 => "i1"
-        KirTy.I8 => "i8"
-        KirTy.I16 => "i16"
-        KirTy.I32 => "i32"
-        KirTy.I64 => "i64"
-        KirTy.F32 => "f32"
-        KirTy.F64 => "f64"
-        KirTy.Ptr => "ptr<as0>"
-        KirTy.V128 => "v128"
+impl KirTy {
+    @verify.checkfree
+    pub pure fn kir_name(self) Text {
+        match self {
+            KirTy.Void => "void"
+            KirTy.I1 => "i1"
+            KirTy.I8 => "i8"
+            KirTy.I16 => "i16"
+            KirTy.I32 => "i32"
+            KirTy.I64 => "i64"
+            KirTy.F32 => "f32"
+            KirTy.F64 => "f64"
+            KirTy.Ptr => "ptr<as0>"
+            KirTy.V128 => "v128"
+        }
+    }
+
+    pub pure fn display(self) Text {
+        self.kir_name()
+    }
+
+    @verify.checkfree
+    pub pure fn byte_width(self) Int
+        ensures result >= 0 && result <= 16
+    {
+        match self {
+            KirTy.Void => 0
+            KirTy.I1 => 1
+            KirTy.I8 => 1
+            KirTy.I16 => 2
+            KirTy.I32 => 4
+            KirTy.I64 => 8
+            KirTy.F32 => 4
+            KirTy.F64 => 8
+            KirTy.Ptr => 8
+            KirTy.V128 => 16
+        }
+    }
+
+    @verify.checkfree
+    pub pure fn for_width(w Int) KirTy {
+        match w {
+            0 => KirTy.Void
+            1 => KirTy.I8
+            2 => KirTy.I16
+            4 => KirTy.I32
+            8 => KirTy.I64
+            16 => KirTy.V128
+            _ => KirTy.I64
+        }
     }
 }
 
-@verify.checkfree
-pub pure fn kir_ty_bytes(ty KirTy) Int
-    ensures result >= 0 && result <= 16
-{
-    match ty {
-        KirTy.Void => 0
-        KirTy.I1 => 1
-        KirTy.I8 => 1
-        KirTy.I16 => 2
-        KirTy.I32 => 4
-        KirTy.I64 => 8
-        KirTy.F32 => 4
-        KirTy.F64 => 8
-        KirTy.Ptr => 8
-        KirTy.V128 => 16
-    }
-}
-
-@verify.checkfree
-pub pure fn kir_ty_for_width(w Int) KirTy {
-    match w {
-        0 => KirTy.Void
-        1 => KirTy.I8
-        2 => KirTy.I16
-        4 => KirTy.I32
-        8 => KirTy.I64
-        16 => KirTy.V128
-        _ => KirTy.I64
-    }
-}
+impl Display for KirTy {}
 
 // =========================================================================
 // 3. Structured Fail-Closed Diagnostics (`P9Error`)
@@ -321,7 +329,13 @@ impl P9Error {
             f"[{kname}] {self.file}:{self.line.raw()}: {self.message}"
         }
     }
+
+    pub pure fn display(self) Text {
+        self.format()
+    }
 }
+
+impl Display for P9Error {}
 
 // =========================================================================
 // 4. Flat Acyclic Plan 9 AST Records

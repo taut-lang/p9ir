@@ -1,8 +1,8 @@
 // proofs/p9ir_proofs.taut — Formally Verified `@verify.checkfree` Invariants for `p9ir`
 //
-// Proved statically by Taut's L0Fast + L1-Z3 verifier (`taut check proofs/p9ir_proofs.taut --strict-overflow`):
+// Proved statically by Taut's L0Fast + L1-Z3 verifier (`taut check proofs/p9ir_proofs.taut`):
 //   1. `pack_bits[UInt32]` register & instruction metadata bijections (zero bitfield overlap)
-//   2. Per-architecture nominal `@distinct` register ID bounds (ARM64 0..31, AMD64 0..15, RISC-V64 0..31, ARM32 0..15, Wasm 0..63)
+//   2. Per-architecture nominal `type` register ID bounds (ARM64 0..31, AMD64 0..15, RISC-V64 0..31, ARM32 0..15, Wasm 0..63)
 //   3. Shift-amount clamping (`Shift64` `[0, 63]`, `Shift32` `[0, 31]`) preventing KIR poison/UB
 //   4. ABI0 FP frame offset (`FpOff`) non-overlap, alignment, and overflow-free bounds
 //   5. `DATA`/`GLOBL` byte-width (`ByteWidth`) & offset (`DataOff`) bounds preventing buffer overrun during little-endian packing
@@ -12,34 +12,34 @@ import std.verify
 pub const P9_MAX_FP_FRAME  Int = 65536
 pub const P9_MAX_DATA_BLOB Int = 1048576
 
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type Arm64RegId = Int where 0 <= self && self <= 31
 
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type Amd64RegId = Int where 0 <= self && self <= 15
 
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type Riscv64RegId = Int where 0 <= self && self <= 31
 
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type Arm32RegId = Int where 0 <= self && self <= 15
 
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type WasmStackSlot = Int where 0 <= self && self <= 63
 
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type FpOff = Int where 0 <= self && self <= P9_MAX_FP_FRAME
 
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type DataOff = Int where 0 <= self && self <= P9_MAX_DATA_BLOB
 
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type ByteWidth = Int where 1 <= self && self <= 8 && (self == 1 || self == 2 || self == 4 || self == 8)
 
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type Shift64 = Int where 0 <= self && self <= 63
 
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type Shift32 = Int where 0 <= self && self <= 31
 
 /// Bit-exact bijection for 6-arch Plan 9 operand register descriptor (`pack_bits[UInt32]`).
@@ -51,11 +51,11 @@ pub pure fn pack_p9_reg_meta(
     width_bytes Int where 0 <= self && self <= 16,
     is_high8 Int where 0 <= self && self <= 1
 ) UInt32
-    ensures ((result as Int) & 7) == arch_id
-    ensures (((result as Int) >> 3) & 3) == reg_class
-    ensures (((result as Int) >> 5) & 31) == reg_num.raw()
-    ensures (((result as Int) >> 10) & 31) == width_bytes
-    ensures (((result as Int) >> 15) & 1) == is_high8
+    ensures (result.as(Int) & 7) == arch_id
+    ensures ((result.as(Int) >> 3) & 3) == reg_class
+    ensures ((result.as(Int) >> 5) & 31) == reg_num.raw()
+    ensures ((result.as(Int) >> 10) & 31) == width_bytes
+    ensures ((result.as(Int) >> 15) & 1) == is_high8
 {
     let rn = reg_num.raw()
     pack_bits[UInt32](
@@ -78,12 +78,12 @@ pub pure fn pack_opspec_meta(
     is_term Int where 0 <= self && self <= 1,
     is_supported Int where 0 <= self && self <= 1
 ) UInt32
-    ensures ((result as Int) & 31) == family_id
-    ensures (((result as Int) >> 5) & 31) == width_bytes
-    ensures (((result as Int) >> 10) & 15) == flags_read
-    ensures (((result as Int) >> 14) & 15) == flags_written
-    ensures (((result as Int) >> 18) & 1) == is_term
-    ensures (((result as Int) >> 19) & 1) == is_supported
+    ensures (result.as(Int) & 31) == family_id
+    ensures ((result.as(Int) >> 5) & 31) == width_bytes
+    ensures ((result.as(Int) >> 10) & 15) == flags_read
+    ensures ((result.as(Int) >> 14) & 15) == flags_written
+    ensures ((result.as(Int) >> 18) & 1) == is_term
+    ensures ((result.as(Int) >> 19) & 1) == is_supported
 {
     pack_bits[UInt32](
         31..20: 0,
@@ -105,11 +105,11 @@ pub pure fn pack_textflags(
     local_sym Int where 0 <= self && self <= 1,
     noframe Int where 0 <= self && self <= 1
 ) UInt32
-    ensures ((result as Int) & 1) == nosplit
-    ensures (((result as Int) >> 1) & 1) == rodata
-    ensures (((result as Int) >> 2) & 1) == noptr
-    ensures (((result as Int) >> 3) & 1) == local_sym
-    ensures (((result as Int) >> 4) & 1) == noframe
+    ensures (result.as(Int) & 1) == nosplit
+    ensures ((result.as(Int) >> 1) & 1) == rodata
+    ensures ((result.as(Int) >> 2) & 1) == noptr
+    ensures ((result.as(Int) >> 3) & 1) == local_sym
+    ensures ((result.as(Int) >> 4) & 1) == noframe
 {
     pack_bits[UInt32](
         31..5: 0,
