@@ -1,4 +1,4 @@
-// core/ids.taut — Zero-Cost `@distinct` Nominal IDs, Register Indices, Offsets & Bitmasks
+// core/ids.taut — Zero-Cost Nominal `type` IDs, Register Indices, Offsets & Bitmasks
 //
 // Compile-time nominal separation across the entire 5-arch Plan 9 -> Kova KIR compiler:
 //   - KIR IR & CFG IDs (`KirValId`, `KirSlotId`, `KirBlockId`, `InstrIdx`) prevent swapping
@@ -17,7 +17,7 @@ import std.verify
 // =========================================================================
 
 /// Kova KIR SSA virtual register ID (`%v0`, `%v1`, ...; sentinel `-1` for void/none).
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type KirValId = Int
 
 impl KirValId {
@@ -27,7 +27,7 @@ impl KirValId {
 
 /// Hoisted `stack_slot.ptr<as0>` pointer ID allocated in `bb0` (sentinel `-1` for none).
 /// Nominally distinct from `KirValId` so `store_slot_i64(slot, val)` can never swap args!
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type KirSlotId = Int
 
 impl KirSlotId {
@@ -38,7 +38,7 @@ impl KirSlotId {
 }
 
 /// Kova KIR basic block ID (`bb0`, `bb1`, ...; sentinel `-1` for none).
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type KirBlockId = Int
 
 impl KirBlockId {
@@ -48,7 +48,7 @@ impl KirBlockId {
 }
 
 /// Zero-based Plan 9 instruction index within a `TextDecl`'s flat instruction stream.
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type InstrIdx = Int
 
 impl InstrIdx {
@@ -62,7 +62,7 @@ impl InstrIdx {
 // =========================================================================
 
 /// ARM64 GPR index (`R0..R30` => `0..30`, `ZR` => `31`, invalid => `-1`).
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type Arm64GprId = Int where self >= -1 && self <= 31
 
 impl Arm64GprId {
@@ -73,7 +73,7 @@ impl Arm64GprId {
 }
 
 /// ARM64 scalar FP register index (`F0..F31` => `0..31`, invalid => `-1`).
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type Arm64FpId = Int where self >= -1 && self <= 31
 
 impl Arm64FpId {
@@ -82,7 +82,7 @@ impl Arm64FpId {
 }
 
 /// ARM64 NEON / SVE vector register index (`V0..V31` / `Z0..Z31` => `0..31`, invalid => `-1`).
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type Arm64VecId = Int where self >= -1 && self <= 31
 
 impl Arm64VecId {
@@ -91,7 +91,7 @@ impl Arm64VecId {
 }
 
 /// ARM64 SVE predicate register index (`P0..P15` => `0..15`, invalid => `-1`).
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type Arm64PredId = Int where self >= -1 && self <= 15
 
 impl Arm64PredId {
@@ -100,7 +100,7 @@ impl Arm64PredId {
 }
 
 /// AMD64 / 386 GPR index (`AX..R15` => `0..15`, invalid => `-1`).
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type Amd64GprId = Int where self >= -1 && self <= 15
 
 impl Amd64GprId {
@@ -109,7 +109,7 @@ impl Amd64GprId {
 }
 
 /// AMD64 XMM/YMM/ZMM vector register index (`0..31`, invalid => `-1`).
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type Amd64VecId = Int where self >= -1 && self <= 31
 
 impl Amd64VecId {
@@ -119,7 +119,7 @@ impl Amd64VecId {
 }
 
 /// AMD64 AVX-512 opmask register index (`K0..K7` => `0..7`, invalid => `-1`).
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type Amd64KRegId = Int where self >= -1 && self <= 7
 
 impl Amd64KRegId {
@@ -128,7 +128,7 @@ impl Amd64KRegId {
 }
 
 /// x87 FP stack / MMX register index (`F0..F7` / `ST0..ST7` / `M0..M7` => `0..7`, invalid => `-1`).
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type Amd64X87Id = Int where self >= -1 && self <= 7
 
 impl Amd64X87Id {
@@ -137,7 +137,7 @@ impl Amd64X87Id {
 }
 
 /// RISC-V64 GPR index (`X0..X31` => `0..31`, `ZERO` => `0`, invalid => `-1`).
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type Riscv64GprId = Int where self >= -1 && self <= 31
 
 impl Riscv64GprId {
@@ -148,7 +148,7 @@ impl Riscv64GprId {
 }
 
 /// RISC-V64 FP register index (`F0..F31` => `0..31`, invalid => `-1`).
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type Riscv64FpId = Int where self >= -1 && self <= 31
 
 impl Riscv64FpId {
@@ -157,7 +157,7 @@ impl Riscv64FpId {
 }
 
 /// RISC-V64 RVV vector register index (`V0..V31` => `0..31`, invalid => `-1`).
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type Riscv64VecId = Int where self >= -1 && self <= 31
 
 impl Riscv64VecId {
@@ -166,7 +166,7 @@ impl Riscv64VecId {
 }
 
 /// ARM32 (ARMv7) GPR index (`R0..R15` => `0..15`, invalid => `-1`).
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type Arm32GprId = Int where self >= -1 && self <= 15
 
 impl Arm32GprId {
@@ -175,7 +175,7 @@ impl Arm32GprId {
 }
 
 /// ARM32 VFP register index (`F0..F15` => `0..15`, invalid => `-1`).
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type Arm32FpId = Int where self >= -1 && self <= 15
 
 impl Arm32FpId {
@@ -184,7 +184,7 @@ impl Arm32FpId {
 }
 
 /// WebAssembly Plan 9 virtual local index (`0..40`, invalid => `-1`).
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type WasmLocalId = Int where self >= -1 && self <= 40
 
 impl WasmLocalId {
@@ -193,7 +193,7 @@ impl WasmLocalId {
 }
 
 /// Cross-architecture Go ABIInternal register slot (`0..40`, or `-1` for stack-passed ABI0 slot).
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type AbiRegId = Int where self >= -1 && self <= 40
 
 impl AbiRegId {
@@ -211,7 +211,7 @@ impl AbiRegId {
 // =========================================================================
 
 /// Go ABI0 frame-pointer byte offset (`name+off(FP)`).
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type FpOff = Int
 
 impl FpOff {
@@ -220,7 +220,7 @@ impl FpOff {
 }
 
 /// `DATA` / `GLOBL` static symbol byte offset & relocation offset.
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type DataOff = Int
 
 impl DataOff {
@@ -229,7 +229,7 @@ impl DataOff {
 }
 
 /// One-based Plan 9 source line number (nominally distinct from widths, indices, and offsets).
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type LineNo = Int
 
 impl LineNo {
@@ -238,7 +238,7 @@ impl LineNo {
 }
 
 /// One-based Plan 9 source column number.
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type ColNo = Int
 
 impl ColNo {
@@ -247,7 +247,7 @@ impl ColNo {
 }
 
 /// Go `textflag.h` attribute bitmask (`NOSPLIT`, `NOFRAME`, `RODATA`, `NOPTR`, `LOCAL`, ...).
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type TextFlagMask = Int
 
 impl TextFlagMask {
@@ -259,7 +259,7 @@ impl TextFlagMask {
 }
 
 /// Architectural condition-flag bitmask (`FL_Z | FL_N | FL_C | FL_V`, 4-bit `0..15`).
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type CondFlagMask = Int where self >= 0 && self <= 15
 
 impl CondFlagMask {
@@ -270,7 +270,7 @@ impl CondFlagMask {
 }
 
 /// Hardware CPU feature gate bitmask (`FEAT_BASE`, `FEAT_ATOMICS`, ..., `FEAT_SVE`).
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type CpuFeatureMask = Int where self >= 0
 
 impl CpuFeatureMask {
@@ -281,9 +281,27 @@ impl CpuFeatureMask {
 }
 
 /// Verified poison-free 64-bit shift count (`0..=63`).
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type ShiftAmt64 = Int where self >= 0 && self <= 63
 
+impl ShiftAmt64 {
+    @verify.checkfree
+    pub pure fn clamp(amt Int) ShiftAmt64
+        ensures 0 <= result.raw() && result.raw() <= 63
+    {
+        ShiftAmt64.from(amt & 63)
+    }
+}
+
 /// Verified poison-free 32-bit shift count (`0..=31`).
-@distinct @derive(Eq, Ord, Hash)
+@derive(Eq, Ord, Hash)
 pub type ShiftAmt32 = Int where self >= 0 && self <= 31
+
+impl ShiftAmt32 {
+    @verify.checkfree
+    pub pure fn clamp(amt Int) ShiftAmt32
+        ensures 0 <= result.raw() && result.raw() <= 31
+    {
+        ShiftAmt32.from(amt & 31)
+    }
+}

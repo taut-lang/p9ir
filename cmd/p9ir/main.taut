@@ -53,7 +53,7 @@ fn parse_define_flag(raw Text) (Text, Text) {
     let n = raw.len()
     var i = 0
     while i < n {
-        if (raw.byte_at(i) as Int) == 61 {
+        if raw.byte_at(i) == 61 {
             return (raw[0..i], raw[i + 1..n])
         }
         i += 1
@@ -83,7 +83,7 @@ fn run_translate_or_check(is_check Bool, argv List[Text]) Int {
     while i < len(argv) {
         let a = argv[i]
         if a == "--arch" && i + 1 < len(argv) {
-            match parse_arch_name(argv[i + 1]) {
+            match Arch.parse(argv[i + 1]) {
                 Some(parsed_a) => { arch = parsed_a }
                 None => {
                     io.eprintln(f"ERR: unsupported architecture `{argv[i + 1]}` (use arm64|amd64|386|riscv64|arm|wasm)")
@@ -142,7 +142,7 @@ fn run_translate_or_check(is_check Bool, argv List[Text]) Int {
         Ok(res) => {
             if is_check {
                 io.println(
-                    f"OK  {in_path} (arch={arch_goarch_name(arch)}, fns={len(res.funcs)}, blobs={len(res.data_blobs)}, externs={len(res.externs)}, trampolines={res.darwin_trampolines}, kir_insts={res.inst_count})"
+                    f"OK  {in_path} (arch={arch.goarch_name()}, fns={len(res.funcs)}, blobs={len(res.data_blobs)}, externs={len(res.externs)}, trampolines={res.darwin_trampolines}, kir_insts={res.inst_count})"
                 )
                 return 0
             }
@@ -150,7 +150,7 @@ fn run_translate_or_check(is_check Bool, argv List[Text]) Int {
                 match fs.write_bytes(out_path, res.kir.to_bytes()) {
                     Ok(_) => {
                         io.println(
-                            f"OK  {in_path} -> {out_path} (arch={arch_goarch_name(arch)}, fns={len(res.funcs)}, blobs={len(res.data_blobs)}, kir_insts={res.inst_count})"
+                            f"OK  {in_path} -> {out_path} (arch={arch.goarch_name()}, fns={len(res.funcs)}, blobs={len(res.data_blobs)}, kir_insts={res.inst_count})"
                         )
                         0
                     }
@@ -227,17 +227,6 @@ fn collect_s_files(dir Text, inout out List[Text], depth Int) {
     }
 }
 
-pure fn arch_slot_idx(a Arch) Int {
-    match a {
-        Arch.Arm64 => 0
-        Arch.Amd64 => 1
-        Arch.X86_32 => 2
-        Arch.Riscv64 => 3
-        Arch.Arm32 => 4
-        Arch.Wasm => 5
-    }
-}
-
 pure fn pct_str(num Int, den Int) Text {
     if den <= 0 { return "  0.0%" }
     let tenths = (num * 1000) / den
@@ -268,7 +257,7 @@ fn run_scan(argv List[Text]) Int {
             if v == "all" {
                 filter_arch = None
             } else {
-                match parse_arch_name(v) {
+                match Arch.parse(v) {
                     Some(pa) => { filter_arch = Some(pa) }
                     None => {
                         io.eprintln(f"ERR: unknown arch `{v}`")
@@ -321,8 +310,8 @@ fn run_scan(argv List[Text]) Int {
                 continue
             }
         }
-        let rep = p9ir.scan_asm_source(arch, path, src)
-        let idx = arch_slot_idx(arch)
+        let rep = p9ir.ScanFileReport.scan(arch, path, src)
+        let idx = arch.tag().as(Int)
         var agg = aggs[idx]
         agg.files_total += 1
         if rep.parsed { agg.files_parsed += 1 }
@@ -334,7 +323,7 @@ fn run_scan(argv List[Text]) Int {
         while mi < len(rep.unique_mnemonics) {
             let m = rep.unique_mnemonics[mi]
             agg.mn_all.insert(m)
-            if lookup_op_spec(arch, m).supported {
+            if OpSpec.lookup(arch, m).supported {
                 agg.mn_supported.insert(m)
             }
             mi += 1
@@ -362,12 +351,12 @@ fn run_scan(argv List[Text]) Int {
         aggs[idx] = agg
 
         if verbose && !rep.translated {
-            io.println(f"  MISS [{arch_goarch_name(arch)}] {path} -> {rep.error_msg}")
+            io.println(f"  MISS [{arch.goarch_name()}] {path} -> {rep.error_msg}")
         }
         if verbose && len(rep.unsupported_mns) > 0 {
             var u_i = 0
             while u_i < len(rep.unsupported_mns) {
-                io.println(f"  UNSPEC [{arch_goarch_name(arch)}] {path} -> {rep.unsupported_mns[u_i]}")
+                io.println(f"  UNSPEC [{arch.goarch_name()}] {path} -> {rep.unsupported_mns[u_i]}")
                 u_i += 1
             }
         }
@@ -391,7 +380,7 @@ fn run_scan(argv List[Text]) Int {
     while ai < len(aggs) {
         let ag = aggs[ai]
         if ag.files_total > 0 {
-            let an = arch_goarch_name(ag.arch)
+            let an = ag.arch.goarch_name()
             let mn_tot = ag.mn_all.len()
             let mn_sup = ag.mn_supported.len()
             let fmt_tot = ag.fmt_all.len()

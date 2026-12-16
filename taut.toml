@@ -5,4 +5,4 @@ taut = "0.6"
 min_taut_version = "0.6.1"
 
 [dependencies]
-kova = { git = "https://github.com/taut-lang/kova.git", rev = "8506119bf70df3935d16bf33d0846d1ce8cb938b" }
+kova = { git = "https://github.com/taut-lang/kova.git", rev = "419551d921974b82eb7eeb6308357d917589fe5e" }

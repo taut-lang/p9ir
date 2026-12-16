@@ -17,7 +17,7 @@ impl Riscv64Lower {
             let nf = if mn == "VLSSEG8E32V" { 8 } else { 4 }
             let base = self.eval_mem_addr(ops[0], line, raw_mn)?
             let stride = self.eval_scalar(ops[1], line, raw_mn)?
-            let vd_base = riscv64_vec_index(ops[2].reg).raw()
+            let vd_base = Riscv64VecId.parse(ops[2].reg).raw()
             if vd_base < 0 || vd_base + nf > 32 {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, f"invalid VLSSEG destination `{ops[2].reg}`"))
             }
@@ -29,9 +29,12 @@ impl Riscv64Lower {
                 let off_v = self.fb.const_i64(fi * 4)
                 let a0 = if fi == 0 { base } else { self.fb.add_i64(base, off_v) }
                 let a1 = if fi == 0 { base1 } else { self.fb.add_i64(base1, off_v) }
-                let w0 = self.fb.zext32_i64(self.fb.load_mem_i64(a0, 4, false))
-                let w1 = self.fb.zext32_i64(self.fb.load_mem_i64(a1, 4, false))
-                let packed = self.fb.or_i64(w0, self.fb.shl_i64_imm(w1, 32))
+                let v_e0 = self.fb.load_mem_i64(a0, 4, false)
+                let w0 = self.fb.zext32_i64(v_e0)
+                let v_e1 = self.fb.load_mem_i64(a1, 4, false)
+                let w1 = self.fb.zext32_i64(v_e1)
+                let v_e2 = self.fb.shl_i64_imm(w1, 32)
+                let packed = self.fb.or_i64(w0, v_e2)
                 self.fb.store_slot_i64(self.vec_slots[vd_base + fi], packed)
                 fi += 1
             }
@@ -51,8 +54,8 @@ impl Riscv64Lower {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "VMV*RV requires Vs, Vd"))
             }
             let cnt = match mn { "VMV1RV" => 1, "VMV2RV" => 2, "VMV4RV" => 4, _ => 8 }
-            let vs = riscv64_vec_index(ops[0].reg).raw()
-            let vd = riscv64_vec_index(ops[1].reg).raw()
+            let vs = Riscv64VecId.parse(ops[0].reg).raw()
+            let vd = Riscv64VecId.parse(ops[1].reg).raw()
             if vs < 0 || vd < 0 || vs + cnt > 32 || vd + cnt > 32 {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "VMV*RV register group out of range"))
             }

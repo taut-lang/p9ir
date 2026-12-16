@@ -48,7 +48,7 @@ fn test_preproc_macros_conditionals_and_build_tags() {
 
     var cfg = PreprocConfig.for_target("darwin", "arm64")
     cfg.define("USE_FAST", "1")
-    match preprocess("demo.s", src, cfg) {
+    match cfg.preprocess("demo.s", src) {
         Ok(pp) => {
             assert len(pp.build_exprs) == 1
             assert pp.build_exprs[0] == "arm64 && !purego"
@@ -64,7 +64,7 @@ fn test_preproc_macros_conditionals_and_build_tags() {
     // Verify `purego` tag makes `arm64 && !purego` evaluate to false
     var cfg_pg = PreprocConfig.for_target("darwin", "arm64")
     cfg_pg.add_build_tag("purego")
-    match preprocess("demo.s", src, cfg_pg) {
+    match cfg_pg.preprocess("demo.s", src) {
         Ok(pp2) => { assert !pp2.build_match }
         Err(_) => { assert false }
     }
@@ -90,14 +90,14 @@ fn test_lexer_and_parser_real_plan9_constructs() {
             "    RET",
     ])
 
-    let pp = match preprocess("mixed.s", src, PreprocConfig.for_target("darwin", "arm64")) {
+    let pp = match PreprocConfig.for_target("darwin", "arm64").preprocess("mixed.s", src) {
         Ok(v) => v
         Err(_) => {
             assert false
             return
         }
     }
-    let asm = match parse_plan9("mixed.s", pp.source) {
+    let asm = match AsmFile.parse_plan9("mixed.s", pp.source) {
         Ok(v) => v
         Err(_) => {
             assert false
@@ -116,7 +116,7 @@ fn test_lexer_and_parser_real_plan9_constructs() {
     assert len(td.items) == 10
 
     // Verify DATA/GLOBL packing produces exact little-endian bytes [1,2,3,4,5,6,7,8]
-    match assemble_data_blobs(asm, "demo") {
+    match asm.assemble_data_blobs("demo") {
         Ok(blobs) => {
             assert len(blobs) == 1
             let b = blobs[0]
@@ -124,9 +124,9 @@ fn test_lexer_and_parser_real_plan9_constructs() {
             assert b.is_rodata
             assert !b.is_bss
             assert b.bytes.len() == 8
-            assert (b.bytes[0] as Int) == 1
-            assert (b.bytes[3] as Int) == 4
-            assert (b.bytes[7] as Int) == 8
+            assert b.bytes[0].as(Int) == 1
+            assert b.bytes[3].as(Int) == 4
+            assert b.bytes[7].as(Int) == 8
         }
         Err(_) => { assert false }
     }
@@ -135,48 +135,48 @@ fn test_lexer_and_parser_real_plan9_constructs() {
 @test
 fn test_verified_bounds_and_symbol_sanitization() {
     let d = pack_reg_descriptor(3, 2, 15, 8)
-    assert ((d as Int) & 7) == 3
-    assert (((d as Int) >> 3) & 3) == 2
-    assert (((d as Int) >> 5) & 31) == 15
-    assert (((d as Int) >> 10) & 31) == 8
+    assert (d.as(Int) & 7) == 3
+    assert ((d.as(Int) >> 3) & 3) == 2
+    assert ((d.as(Int) >> 5) & 31) == 15
+    assert ((d.as(Int) >> 10) & 31) == 8
 
-    assert riscv64_gpr_index("ZERO") == Riscv64GprId.from(0)
-    assert riscv64_gpr_index("A0") == Riscv64GprId.from(10)
-    assert riscv64_gpr_index("g") == Riscv64GprId.from(27)
-    assert riscv64_gpr_index("X31") == Riscv64GprId.from(31)
-    assert riscv64_fp_index("FA0") == Riscv64FpId.from(10)
-    assert arm32_gpr_index("R0") == Arm32GprId.from(0)
-    assert arm32_gpr_index("g") == Arm32GprId.from(10)
-    assert arm32_gpr_index("LR") == Arm32GprId.from(14)
-    assert arm32_gpr_index("PC") == Arm32GprId.from(15)
-    assert wasm_local_index("R0") == WasmLocalId.from(0)
-    assert wasm_local_index("SP") == WasmLocalId.from(32)
-    assert wasm_local_index("CTXT") == WasmLocalId.from(33)
+    assert Riscv64GprId.parse("ZERO") == Riscv64GprId.from(0)
+    assert Riscv64GprId.parse("A0") == Riscv64GprId.from(10)
+    assert Riscv64GprId.parse("g") == Riscv64GprId.from(27)
+    assert Riscv64GprId.parse("X31") == Riscv64GprId.from(31)
+    assert Riscv64FpId.parse("FA0") == Riscv64FpId.from(10)
+    assert Arm32GprId.parse("R0") == Arm32GprId.from(0)
+    assert Arm32GprId.parse("g") == Arm32GprId.from(10)
+    assert Arm32GprId.parse("LR") == Arm32GprId.from(14)
+    assert Arm32GprId.parse("PC") == Arm32GprId.from(15)
+    assert WasmLocalId.parse("R0") == WasmLocalId.from(0)
+    assert WasmLocalId.parse("SP") == WasmLocalId.from(32)
+    assert WasmLocalId.parse("CTXT") == WasmLocalId.from(33)
 
-    assert arm64_gpr_index("R0") == Arm64GprId.from(0)
-    assert arm64_gpr_index("R30") == Arm64GprId.from(30)
-    assert arm64_gpr_index("LR") == Arm64GprId.from(30)
-    assert arm64_gpr_index("g") == Arm64GprId.from(28)
-    assert arm64_gpr_index("ZR") == Arm64GprId.from(31)
-    assert arm64_gpr_index("ZR").is_zr()
-    assert !arm64_gpr_index("BAD").is_valid()
-    assert arm64_fp_index("F15") == Arm64FpId.from(15)
-    assert arm64_vec_index("V31") == Arm64VecId.from(31)
+    assert Arm64GprId.parse("R0") == Arm64GprId.from(0)
+    assert Arm64GprId.parse("R30") == Arm64GprId.from(30)
+    assert Arm64GprId.parse("LR") == Arm64GprId.from(30)
+    assert Arm64GprId.parse("g") == Arm64GprId.from(28)
+    assert Arm64GprId.parse("ZR") == Arm64GprId.from(31)
+    assert Arm64GprId.parse("ZR").is_zr()
+    assert !Arm64GprId.parse("BAD").is_valid()
+    assert Arm64FpId.parse("F15") == Arm64FpId.from(15)
+    assert Arm64VecId.parse("V31") == Arm64VecId.from(31)
 
-    let al = amd64_gpr_info("AL")
+    let al = Amd64RegInfo.parse("AL")
     assert al.idx == Amd64GprId.from(0) && al.width == 1 && !al.is_high8
-    let ah = amd64_gpr_info("AH")
+    let ah = Amd64RegInfo.parse("AH")
     assert ah.idx == Amd64GprId.from(0) && ah.width == 1 && ah.is_high8
-    let r15l = amd64_gpr_info("R15L")
+    let r15l = Amd64RegInfo.parse("R15L")
     assert r15l.idx == Amd64GprId.from(15) && r15l.width == 4
-    assert amd64_xmm_index("X12") == Amd64VecId.from(12)
+    assert Amd64VecId.parse_xmm("X12") == Amd64VecId.from(12)
 
-    assert clamp_shift64(67) == ShiftAmt64.from(3)
-    assert clamp_shift32(35) == ShiftAmt32.from(3)
-    assert fp_slot_valid(FpOff.from(0), 8)
-    assert fp_slot_valid(FpOff.from(32), 4)
-    assert !fp_slot_valid(FpOff.from(-8), 8)
-    assert !fp_slot_valid(FpOff.from(0), 3)
+    assert ShiftAmt64.clamp(67) == ShiftAmt64.from(3)
+    assert ShiftAmt32.clamp(35) == ShiftAmt32.from(3)
+    assert FpOff.from(0).is_valid_slot(8)
+    assert FpOff.from(32).is_valid_slot(4)
+    assert !FpOff.from(-8).is_valid_slot(8)
+    assert !FpOff.from(0).is_valid_slot(3)
 
     assert sanitize_kir_sym("·IndexByte", false, "") == "IndexByte"
     assert sanitize_kir_sym("·IndexByte", false, "bytealg") == "bytealg.IndexByte"
@@ -199,7 +199,7 @@ fn test_darwin_libc_trampoline_tailcall_and_runtime_calls() {
             "    JMP libc_sysctl(SB)",
     ])
 
-    match translate_arm64("darwin_syscall", syscall_s) {
+    match Translator.translate_arm64("darwin_syscall", syscall_s) {
         Ok(res) => {
             assert len(res.funcs) == 4
             assert res.darwin_trampolines == 4
@@ -229,7 +229,7 @@ fn test_darwin_libc_trampoline_tailcall_and_runtime_calls() {
             "    RET",
     ])
 
-    match translate_arm64("darwin_rt", rt_s) {
+    match Translator.translate_arm64("darwin_rt", rt_s) {
         Ok(res) => {
             assert len(res.funcs) == 1
             assert res.kir.contains("extern fn @write(")
@@ -275,7 +275,7 @@ fn test_arm64_and_amd64_bits_and_atomics_lowering() {
             "    RET",
     ])
 
-    match translate_arm64("bits_arm64", arm64_bits) {
+    match Translator.translate_arm64("bits_arm64", arm64_bits) {
         Ok(res) => {
             assert len(res.funcs) == 5
             assert res.kir.contains("intrin.bswap.i64")
@@ -319,7 +319,7 @@ fn test_arm64_and_amd64_bits_and_atomics_lowering() {
             "    RET",
     ])
 
-    match translate_amd64("amd64_ops", amd64_s) {
+    match Translator.translate_amd64("amd64_ops", amd64_s) {
         Ok(res) => {
             assert len(res.funcs) == 4
             assert res.kir.contains("atomic_cas.acq_rel.i64")
@@ -346,7 +346,7 @@ fn test_arm64_and_amd64_fp_and_data_table_lowering() {
             "    RET",
     ])
 
-    match translate_arm64("fp_test", fp_s) {
+    match Translator.translate_arm64("fp_test", fp_s) {
         Ok(res) => {
             assert len(res.data_blobs) == 1
             assert res.kir.contains("data @scale_local = ")
@@ -366,7 +366,7 @@ fn test_fail_closed_unsupported_op_for_crypto_and_avx() {
             "    RET",
     ])
 
-    match translate_arm64("sm4", sm4_s) {
+    match Translator.translate_arm64("sm4", sm4_s) {
         Ok(_) => { assert false }
         Err(e) => {
             assert e.is_unsupported_op()
@@ -383,7 +383,7 @@ fn test_fail_closed_unsupported_op_for_crypto_and_avx() {
             "    RET",
     ])
 
-    match translate_amd64("amx", amx_s) {
+    match Translator.translate_amd64("amx", amx_s) {
         Ok(_) => { assert false }
         Err(e) => {
             assert e.is_unsupported_op()
@@ -395,34 +395,34 @@ fn test_fail_closed_unsupported_op_for_crypto_and_avx() {
 
 @test
 fn test_opspec_single_source_5arch() {
-    let sp_a64 = lookup_op_spec(Arch.Arm64, "ADDS")
+    let sp_a64 = OpSpec.lookup(Arch.Arm64, "ADDS")
     assert sp_a64.supported && sp_a64.family == OpFamily.Alu && sp_a64.flags_written == FL_ALL
-    let sp_sha = lookup_op_spec(Arch.Arm64, "SHA256H")
+    let sp_sha = OpSpec.lookup(Arch.Arm64, "SHA256H")
     assert sp_sha.supported && sp_sha.family == OpFamily.Crypto && sp_sha.feature == FEAT_CRYPTO
-    let sp_sm4 = lookup_op_spec(Arch.Arm64, "SM4E")
+    let sp_sm4 = OpSpec.lookup(Arch.Arm64, "SM4E")
     assert !sp_sm4.supported && sp_sm4.family == OpFamily.Crypto && sp_sm4.feature == FEAT_CRYPTO
-    let sp_tern = lookup_op_spec(Arch.Amd64, "VPTERNLOGQ")
+    let sp_tern = OpSpec.lookup(Arch.Amd64, "VPTERNLOGQ")
     assert sp_tern.supported && sp_tern.feature == FEAT_AVX512
-    let sp_amx = lookup_op_spec(Arch.Amd64, "TDPBF16PS")
+    let sp_amx = OpSpec.lookup(Arch.Amd64, "TDPBF16PS")
     assert !sp_amx.supported && sp_amx.feature == FEAT_AVX512
 
-    let sp_rv = lookup_op_spec(Arch.Riscv64, "VSETVLI")
+    let sp_rv = OpSpec.lookup(Arch.Riscv64, "VSETVLI")
     assert sp_rv.supported && sp_rv.feature == FEAT_RVV
-    let sp_rv_br = lookup_op_spec(Arch.Riscv64, "BLT")
+    let sp_rv_br = OpSpec.lookup(Arch.Riscv64, "BLT")
     assert sp_rv_br.supported && sp_rv_br.is_terminator
 
-    let sp_arm = lookup_op_spec(Arch.Arm32, "MOVW.EQ.P")
+    let sp_arm = OpSpec.lookup(Arch.Arm32, "MOVW.EQ.P")
     assert sp_arm.supported && sp_arm.family == OpFamily.Move && sp_arm.flags_read == FL_ALL
 
-    let sp_wasm = lookup_op_spec(Arch.Wasm, "I8x16Bitmask")
+    let sp_wasm = OpSpec.lookup(Arch.Wasm, "I8x16Bitmask")
     assert sp_wasm.supported && sp_wasm.feature == FEAT_SIMD128
 
     let packed = pack_op_spec_bits(3, 8, FL_C, FL_ALL, 0, 1)
-    assert ((packed as Int) & 31) == 3
-    assert (((packed as Int) >> 5) & 31) == 8
-    assert (((packed as Int) >> 10) & 15) == 4
-    assert (((packed as Int) >> 14) & 15) == 15
-    assert (((packed as Int) >> 19) & 1) == 1
+    assert (packed.as(Int) & 31) == 3
+    assert ((packed.as(Int) >> 5) & 31) == 8
+    assert ((packed.as(Int) >> 10) & 15) == 4
+    assert ((packed.as(Int) >> 14) & 15) == 15
+    assert ((packed.as(Int) >> 19) & 1) == 1
 }
 
 @test
@@ -465,7 +465,7 @@ fn test_riscv64_alu_atomics_fp_and_rvv_lowering() {
             "    MOV X6, ret+16(FP)",
             "    RET",
     ])
-    match translate_riscv64("rv_test", rv_s) {
+    match Translator.translate_riscv64("rv_test", rv_s) {
         Ok(res) => {
             assert len(res.funcs) == 3
             assert res.kir.contains("intrin.clz.i64")
@@ -519,7 +519,7 @@ fn test_arm32_conditional_suffixes_llsc_and_vfp_lowering() {
             "    MOVW R0, ret+20(FP)",
             "    RET",
     ])
-    match translate_arm32("arm32_test", arm_s) {
+    match Translator.translate_arm32("arm32_test", arm_s) {
         Ok(res) => {
             assert len(res.funcs) == 2
             assert res.kir.contains("intrin.asm_barrier")
@@ -543,7 +543,7 @@ fn test_x86_32_and_linux_syscall_tls_lowering() {
             "    MOVL AX, ret+8(FP)",
             "    RET",
     ])
-    match translate_386("i386_test", i386_s) {
+    match Translator.translate_386("i386_test", i386_s) {
         Ok(res) => {
             assert len(res.funcs) == 1
             assert res.kir.contains("add.wrap.i64")
@@ -563,7 +563,7 @@ fn test_x86_32_and_linux_syscall_tls_lowering() {
             "    MOVQ AX, ret+24(FP)",
             "    RET",
     ])
-    match translate_amd64("linux_sys", linux_s) {
+    match Translator.translate_amd64("linux_sys", linux_s) {
         Ok(res) => {
             assert len(res.funcs) == 1
             assert res.kir.contains("extern fn @p9_syscall6(")
@@ -621,7 +621,7 @@ fn test_wasm_stack_control_flow_and_simd128_lowering() {
             "    End",
             "    RET",
     ])
-    match translate_wasm("wasm_test", wasm_s) {
+    match Translator.translate_wasm("wasm_test", wasm_s) {
         Ok(res) => {
             assert len(res.funcs) == 3
             assert res.kir.contains("intrin.ffloor.f64")
@@ -641,7 +641,7 @@ fn test_format_descriptors_and_scan_coverage() {
             "    VEOR3 V0.B16, V1.B16, V2.B16, V3.B16",
             "    RET",
     ])
-    let rep = scan_asm_source(Arch.Arm64, "sha3_scan.s", src)
+    let rep = ScanFileReport.scan(Arch.Arm64, "sha3_scan.s", src)
     assert rep.parsed
     assert rep.translated
     assert rep.total_insts == 4
@@ -672,7 +672,7 @@ fn test_m22_arm64_sha3_and_amd64_avx512_x87_mmx() {
             "    MOVD R0, ret+24(FP)",
             "    RET",
     ])
-    match translate_arm64("arm64_m22", a64_s) {
+    match Translator.translate_arm64("arm64_m22", a64_s) {
         Ok(res) => {
             assert len(res.funcs) == 1
             assert res.kir.contains("xor.i64")
@@ -693,7 +693,7 @@ fn test_m22_arm64_sha3_and_amd64_avx512_x87_mmx() {
             "    MOVQ AX, ret+24(FP)",
             "    RET",
     ])
-    match translate_amd64("amd64_m22", x64_s) {
+    match Translator.translate_amd64("amd64_m22", x64_s) {
         Ok(res) => {
             assert len(res.funcs) == 1
             assert res.kir.contains("intrin.popcnt.i64")
@@ -715,7 +715,7 @@ fn test_m22_arm64_sha3_and_amd64_avx512_x87_mmx() {
             "    EMMS",
             "    RET",
     ])
-    match translate_386("x87_m22", x87_s) {
+    match Translator.translate_386("x87_m22", x87_s) {
         Ok(res) => {
             assert len(res.funcs) == 1
             assert res.kir.contains("intrin.ffloor.f64")
@@ -738,7 +738,7 @@ fn test_m22_riscv64_rvv_arm32_and_wasm_formats() {
             "    MOV A0, ret+16(FP)",
             "    RET",
     ])
-    match translate_riscv64("rv_m22", rv_s) {
+    match Translator.translate_riscv64("rv_m22", rv_s) {
         Ok(res) => { assert len(res.funcs) == 1 }
         Err(_) => { assert false }
     }
@@ -757,7 +757,7 @@ fn test_m22_riscv64_rvv_arm32_and_wasm_formats() {
             "    MOVW R0, ret+12(FP)",
             "    RET",
     ])
-    match translate_arm32("arm_m22", arm_s) {
+    match Translator.translate_arm32("arm_m22", arm_s) {
         Ok(res) => {
             assert len(res.funcs) == 1
             assert res.kir.contains("udiv.i64")
@@ -777,7 +777,7 @@ fn test_m22_riscv64_rvv_arm32_and_wasm_formats() {
             "    MOVD RET0, ret+8(FP)",
             "    RET",
     ])
-    match translate_wasm("wasm_m22", wasm_s) {
+    match Translator.translate_wasm("wasm_m22", wasm_s) {
         Ok(res) => {
             assert len(res.funcs) == 1
             assert res.kir.contains("fcmp.oeq.i1")
@@ -812,7 +812,7 @@ fn test_m23_arm64_sve_and_raw_word() {
             "    MOVD R0, ret+24(FP)",
             "    RET",
     ])
-    match translate_arm64("sve_raw_m23", sve_s) {
+    match Translator.translate_arm64("sve_raw_m23", sve_s) {
         Ok(res) => {
             assert len(res.funcs) == 1
             assert res.kir.contains("intrin.bswap.i64")
@@ -851,7 +851,7 @@ fn test_m23_amd64_raw_bytes_bmi_x87_avx512() {
             "    MOVQ R11, ret+24(FP)",
             "    RET",
     ])
-    match translate_amd64("x86_m23", x86_s) {
+    match Translator.translate_amd64("x86_m23", x86_s) {
         Ok(res) => {
             assert len(res.funcs) == 1
             assert res.kir.contains("intrin.bswap.i64")
@@ -868,7 +868,7 @@ fn test_m23_amd64_raw_bytes_bmi_x87_avx512() {
             "    FLDENV (AX)",
             "    RET",
     ])
-    match translate_amd64("bad_x87", bad_x87) {
+    match Translator.translate_amd64("bad_x87", bad_x87) {
         Ok(_) => { assert false }
         Err(e) => {
             assert e.is_unsupported_op()
@@ -902,7 +902,7 @@ fn test_m23_arm32_bitfield_dsp_vfp_raw_word() {
             "    MOVW R0, ret+12(FP)",
             "    RET",
     ])
-    match translate_arm32("arm_m23", arm_s) {
+    match Translator.translate_arm32("arm_m23", arm_s) {
         Ok(res) => {
             assert len(res.funcs) == 1
             assert res.kir.contains("intrin.bswap.i64")
@@ -947,7 +947,7 @@ fn test_m23_wasm_full_14shape_simd128() {
             "    I64Store ret+16(FP)",
             "    RET",
     ])
-    match translate_wasm("wasm_simd_m23", wasm_s) {
+    match Translator.translate_wasm("wasm_simd_m23", wasm_s) {
         Ok(res) => {
             assert len(res.funcs) == 1
             assert res.kir.contains("intrin.fsqrt.f32")
@@ -971,7 +971,7 @@ fn test_p9verify_pr5_regressions() {
             "    MOVW R3, ret+12(FP)",
             "    RET",
     ])
-    match translate_arm32("arm_pr5", arm_s) {
+    match Translator.translate_arm32("arm_pr5", arm_s) {
         Ok(res) => {
             assert len(res.funcs) == 1
             assert res.kir.contains("sub.wrap.i64")
@@ -1000,7 +1000,7 @@ fn test_p9verify_pr5_regressions() {
             "    MOVD R0, ret+16(FP)",
             "    RET",
     ])
-    match translate_arm64("arm64_pr5", arm64_s) {
+    match Translator.translate_arm64("arm64_pr5", arm64_s) {
         Ok(res) => {
             assert len(res.funcs) == 1
             assert res.kir.contains("sdiv.i64")
@@ -1028,7 +1028,7 @@ fn test_p9verify_pr5_regressions() {
             "    MOVQ AX, ret+16(FP)",
             "    RET",
     ])
-    match translate_amd64("amd64_pr5", amd64_s) {
+    match Translator.translate_amd64("amd64_pr5", amd64_s) {
         Ok(res) => {
             assert len(res.funcs) == 1
             assert res.kir.contains("lshr.i64")
@@ -1052,7 +1052,7 @@ fn test_p9verify_pr5_regressions() {
             "    MOV A0, ret+16(FP)",
             "    RET",
     ])
-    match translate_riscv64("rv_pr5", rv_s) {
+    match Translator.translate_riscv64("rv_pr5", rv_s) {
         Ok(res) => {
             assert len(res.funcs) == 1
             assert res.kir.contains("-9223372036854775808")
@@ -1080,16 +1080,16 @@ fn test_distinct_nominal_types_and_bitmasks() {
     assert pc0.offset(5) == InstrIdx.from(5)
 
     // 2. Per-architecture register IDs & AbiRegId explicit projections
-    assert AbiRegId.from_arm64(arm64_gpr_index("R7")) == AbiRegId.from(7)
-    assert AbiRegId.from_amd64(amd64_abi_internal_reg(1)) == AbiRegId.from(3)
-    assert AbiRegId.from_riscv64(riscv64_abi_internal_reg(0)) == AbiRegId.from(10)
-    assert AbiRegId.from_arm32(arm32_gpr_index("R12")) == AbiRegId.from(12)
-    assert AbiRegId.from_wasm(wasm_local_index("SP")) == AbiRegId.from(32)
-    assert arm64_sve_p_index("P7") == Arm64PredId.from(7)
-    assert amd64_k_index("K3") == Amd64KRegId.from(3)
-    assert amd64_x87_index("F5") == Amd64X87Id.from(5)
-    assert riscv64_vec_index("V16") == Riscv64VecId.from(16)
-    assert arm32_fp_index("F8") == Arm32FpId.from(8)
+    assert AbiRegId.from_arm64(Arm64GprId.parse("R7")) == AbiRegId.from(7)
+    assert AbiRegId.from_amd64(Amd64GprId.abi_internal(1)) == AbiRegId.from(3)
+    assert AbiRegId.from_riscv64(Riscv64GprId.abi_internal(0)) == AbiRegId.from(10)
+    assert AbiRegId.from_arm32(Arm32GprId.parse("R12")) == AbiRegId.from(12)
+    assert AbiRegId.from_wasm(WasmLocalId.parse("SP")) == AbiRegId.from(32)
+    assert Arm64PredId.parse("P7") == Arm64PredId.from(7)
+    assert Amd64KRegId.parse("K3") == Amd64KRegId.from(3)
+    assert Amd64X87Id.parse("F5") == Amd64X87Id.from(5)
+    assert Riscv64VecId.parse("V16") == Riscv64VecId.from(16)
+    assert Arm32FpId.parse("F8") == Arm32FpId.from(8)
 
     // 3. Offsets, source coordinates & typed bitmasks
     let fp0 = FpOff.zero()
@@ -1109,4 +1109,19 @@ fn test_distinct_nominal_types_and_bitmasks() {
 
     let feat = FEAT_ATOMICS.with(FEAT_SVE)
     assert feat.has(FEAT_ATOMICS) && feat.has(FEAT_SVE) && !feat.has(FEAT_RVV)
+
+    // 4. D-76 trait conformances (`Display`, `Default`, `TryFrom[Text]`)
+    assert Arch.Arm64.display() == "arm64"
+    assert Arch.Riscv64.word_bytes() == 8
+    assert Arch.Arm32.word_bytes() == 4
+    assert Arch.try_from("riscv64") == Some(Arch.Riscv64)
+    assert Arch.try_from("unknown") == None
+    assert KirTy.I64.display() == "i64"
+    assert KirTy.Ptr.display() == "ptr<as0>"
+    assert KirTy.for_width(4) == KirTy.I32
+    assert P9Error.parse("t.s", LineNo.first(), "bad").display().contains("t.s:1")
+    let def_cfg = TranslateConfig.default()
+    assert def_cfg.arch == Arch.Arm64
+    let def_pp = PreprocConfig.default()
+    assert def_pp.preprocess("empty.s", "").is_ok()
 }

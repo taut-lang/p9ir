@@ -43,7 +43,7 @@ Designed as both a standalone CLI (`p9ir translate`, `p9ir check`, `p9ir scan`) 
 
 ## Single-Source Declarative `OpSpec` Engine (`core/opspec.taut`)
 
-Every supported instruction across all 6 targets is described once in `lookup_op_spec(arch, mnemonic)` — deriving:
+Every supported instruction across all 6 targets is described once in `OpSpec.lookup(arch, mnemonic)` — deriving:
 - `OpFamily` (`Move`, `Alu`, `Shift`, `Bit`, `MulDiv`, `Atomic`, `Fp`, `VecBin`, `VecUnary`, `VecShift`, `VecShuffle`, `Crypto`, `System`, `Branch`, `Compare`)
 - Bit width (`8`/`16`/`32`/`64`/`128`), `KirSemOp`, terminator flag, and `supported` status
 - Exact condition-flag read/write bitmasks (`FL_Z`, `FL_N`, `FL_C`, `FL_V`, `FL_ALL`)
@@ -91,9 +91,9 @@ Real untouched Go 1.24–1.27 GOROOT files verified end-to-end with `p9ir transl
 ## Formal Verification & 200 Alive2 64-Bit Z3 Equivalence Proofs
 
 1. **Static Memory & Bounds Verification (`taut check`)**:
-   - `taut check .`: **3,327+ static proofs** (`2,963` L0-fast + `364` L1-Z3) verified across all 7 workspace packages (`32` `.taut` files, every file `<= 1,466` LOC — ~3× more compact than `cpunion/p9ir`!).
-   - `taut check proofs/p9ir_proofs.taut --strict-overflow`: **45 L0-fast + 7 L1-Z3 proofs** (`pack_bits[UInt32]` register/opspec/flag bijections, RISC-V/ARM32/Wasm index bounds, ABI0 FP slot non-overlap, `DATA` byte-index bounds).
-   - Pure-Taut 20-test suite passes on **ALL THREE Taut backends: LLVM AOT (`live=0`), Kova native, and Cranelift JIT (`live=0`)**.
+   - `taut check --warn-redundant-checks .`: **17,000+ static proofs** (`L0-fast` + `L1-Z3`, 0 errors, 0 `W0451`–`W0454` warnings) verified across all workspace packages (`31` `.taut` files, ~3× more compact than `cpunion/p9ir`!).
+   - `taut check --warn-redundant-checks proofs/p9ir_proofs.taut`: **75 L0-fast + 3 L1-Z3 proofs** (`GOLD` trust receipt: `pack_bits[UInt32]` register/opspec/flag bijections, RISC-V/ARM32/Wasm index bounds, ABI0 FP slot non-overlap, `DATA` byte-index bounds under unified `D-08` checked overflow).
+   - Pure-Taut 21-test suite passes on **ALL THREE Taut backends: LLVM AOT (`live=0`), Kova native, and Cranelift JIT (`live=0`)**.
 2. **200/200 Alive2 64-Bit `QF_BV` / `QF_ABV` Z3 Equivalence Proofs (`kova verify-equiv` + `z3` → `unsat`) + IEEE-754 FP Oracle**:
    - **ARM64 ↔ Go ref + AMD64 (108 proofs)**: core `math/bits`, atomics, `Equal8`/`Compare8`, trap-free `UDIV`/`SDIV`/`UDIVW`/`SDIVW`, SHA3 (`VEOR3`, `VBCAX`, `VRAX1`, `VXAR`), SVE/SVE2 (`RDVL`, `ADDVL`, `PPTRUE`, `PWHILELO`, `PCNTP`, `ZDUP`, `ZADD P0/M`, `ZSEL`, `ZLSR`), conformance bitfields (`BFI`/`BFXIL`/`SBFIZ`/`UBFXW`/`CINV`), `MADD`/`CCMP` operand ordering, NEON lane-exact `VADD.B16`/`VREV64.H8`/`VZIP1.B16`, AVX-512 (`VPTERNLOGQ`, `VPCMPUQ`, `KANDNQ`, `KNOTW`, `VPROLQ`, `VPOPCNTQ`), SSE/AVX shifts (`PSLLQ`/`PSRAL`/`PSRLL`/`VPSRLQ`), `PSHUFHW`, arbitrary-count `RCLQ`, BMI1/2 (`ANDNQ`, `RORXQ`, `BLSIQ`, `BLSRQ`, `BLSMSKQ`, `BZHIQ`, `BEXTRQ`), `BTCQ`, legacy colon `SHLL CX, R11:AX`, AND **raw machine-code cross-arch theorems**: **`ARM64 raw WORD VEOR3 == AMD64 raw BYTE EVEX VPTERNLOGQ $0x96`**, **`ARM64 raw WORD CLZ == AMD64 raw BYTE LZCNTQ`**, and **`ARM64 raw WORD REV == AMD64 raw BYTE BSWAPQ`**!
    - **RISC-V64 ↔ Go ref + ARM64 + AMD64 (35 proofs)**: RV64GC + M-ext trap-free `DIV`/`REM` (`b==0` & `INT64_MIN/-1`) + Zbb (`REV8`/`ROL`/`ROR`/`RORI`/`CLZ`/`CTZ`/`CPOP`/`ANDN`/`MULHU`/`SLTU`/`AMOSWAPD`/`AMOADDD`/`SEQZ`) + RVV 1.0 (`VIDV`, `VMV4RV`, `VMSEQVV`, `VMSNEVX`, `VFIRSTM`, `VCPOPM`).
