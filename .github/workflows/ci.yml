@@ -21,7 +21,7 @@ jobs:
 
       - name: Setup Taut & Kova Toolchain (taut-kit shared action)
         id: toolchain
-        uses: taut-lang/taut-kit/.github/actions/setup-taut-kova@5591da0322742b9e5dda761d01e8cb300992d8d1
+        uses: taut-lang/taut-kit/.github/actions/setup-taut-kova@8b3e19c5838c27109058affe5319a96042ba46f5
 
       - name: Restore Taut incremental verification & build cache
         uses: actions/cache@v4
