@@ -163,7 +163,10 @@ jobs:
           z3 --version
           taut fmt --check .
           for target in "." "cmd/p9ir" "proofs/p9ir_proofs.taut"; do
-            OUT=$(taut check --warn-redundant-checks --trust-report "$target" 2>&1)
+            OUT=$(taut check --warn-redundant-checks --trust-report "$target" 2>&1) || {
+              echo "$OUT"
+              exit 1
+            }
             echo "$OUT"
             if echo "$OUT" | grep -E "warning\[W045[1234]\]" >/dev/null 2>&1; then
               echo "ERROR: deprecated/redundant warning detected in $target" >&2
