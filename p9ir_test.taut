@@ -1125,3 +1125,209 @@ fn test_distinct_nominal_types_and_bitmasks() {
     let def_pp = PreprocConfig.default()
     assert def_pp.preprocess("empty.s", "").is_ok()
 }
+
+pure fn reconstruct_kir_from_sections(module_name Text, res TranslateResult) Text {
+    let tb = text.TextBuilder.new()
+    tb.push(f"module \"{module_name}\"\n")
+    var di = 0
+    while di < len(res.data_decls) {
+        tb.push(res.data_decls[di].kir)
+        tb.push("\n")
+        di += 1
+    }
+    var ei = 0
+    while ei < len(res.extern_decls) {
+        tb.push(res.extern_decls[ei].kir)
+        tb.push("\n")
+        ei += 1
+    }
+    var fi = 0
+    while fi < len(res.fn_blocks) {
+        tb.push("\n")
+        tb.push(res.fn_blocks[fi].kir)
+        fi += 1
+    }
+    tb.finish()
+}
+
+pure fn extract_at_sym_like_gantry(line Text) Text {
+    let n = line.len()
+    var i = 0
+    while i < n {
+        if line.byte_at(i).as(Int) == 64 {
+            let st = i + 1
+            var j = st
+            while j < n {
+                let b = line.byte_at(j).as(Int)
+                let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 46
+                if ok {
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            if j > st {
+                return line[st..j]
+            }
+            return ""
+        }
+        i += 1
+    }
+    ""
+}
+
+@test
+fn test_structured_kir_sections_roundtrip_and_symbols() {
+    // Exercise every emitted section kind in one ARM64 module:
+    //   - local RODATA (`local data @...`)
+    //   - global mutable DATA (`data.mut @...`)
+    //   - uninitialized BSS (`bss @...`)
+    //   - external data ref stub (`common bss @...`)
+    //   - Darwin `libc_*` tailcall trampoline (`extern fn @write` + trampoline `fn`)
+    //   - runtime `BL libc_error(SB)` (`extern fn @__error`) + external helper call (`extern fn @ext.helper`)
+    //   - local helper `TEXT ·local_helper<>(SB)` called via `BL` (must NOT appear in `extern_decls`)
+    let arm64_s = join_lines([
+            "#include \"textflag.h\"",
+            "DATA ·ro_tbl<>+0(SB)/8, $0x0102030405060708",
+            "GLOBL ·ro_tbl<>(SB), RODATA|NOPTR, $8",
+            "DATA ·mut_buf+0(SB)/4, $0xdeadbeef",
+            "GLOBL ·mut_buf(SB), NOPTR, $4",
+            "GLOBL ·zero_bss(SB), NOPTR, $16",
+            "TEXT ·libc_write_trampoline(SB),NOSPLIT,$0-0",
+            "    JMP libc_write(SB)",
+            "TEXT ·local_helper<>(SB),NOSPLIT,$0-16",
+            "    MOVD x+0(FP), R0",
+            "    ADD $1, R0, R0",
+            "    MOVD R0, ret+8(FP)",
+            "    RET",
+            "TEXT ·UseAll(SB),NOSPLIT,$0-16",
+            "    MOVD $·ro_tbl<>(SB), R0",
+            "    MOVD $·mut_buf(SB), R1",
+            "    MOVD $·zero_bss(SB), R2",
+            "    MOVD $runtime·ext_flag(SB), R3",
+            "    ADD R1, R0, R0",
+            "    ADD R2, R0, R0",
+            "    ADD R3, R0, R0",
+            "    BL ·local_helper<>(SB)",
+            "    BL ext·helper(SB)",
+            "    BL libc_error(SB)",
+            "    MOVD R0, ret+8(FP)",
+            "    RET",
+    ])
+
+    var cfg = TranslateConfig.arm64("sections_arm64")
+    cfg.pkg_prefix = "pkg_demo"
+    let tr = Translator.new(cfg)
+    let res = match tr.translate_source("sections_arm64.s", arm64_s) {
+        Ok(r) => r
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+
+    // Exact byte-for-byte identity between assembled sections and `res.kir`
+    assert reconstruct_kir_from_sections("sections_arm64", res) == res.kir
+
+    // Backwards-compatible fields stay exact mirrors of structured sections
+    assert res.darwin_trampolines == 1
+    assert len(res.data_blobs) == 3
+    assert len(res.data_decls) == 4 // 3 DATA/BSS blobs + 1 `common bss @runtime.ext_flag`
+    assert len(res.extern_decls) == len(res.externs)
+    assert len(res.extern_decls) == 3 // write, ext.helper, __error (NOT local_helper!)
+    assert len(res.fn_blocks) == len(res.funcs)
+    assert len(res.fn_blocks) == 3 // libc_write_trampoline, local_helper_local, UseAll
+
+    // Verify `data_decls`: zero empty syms, no trailing newlines, exact `@sym` match
+    var saw_ro = false
+    var saw_mut = false
+    var saw_bss = false
+    var saw_common = false
+    var di = 0
+    while di < len(res.data_decls) {
+        let item = res.data_decls[di]
+        assert !item.sym.is_empty()
+        assert !item.kir.ends_with("\n")
+        assert extract_at_sym_like_gantry(item.kir) == item.sym
+        if di < len(res.data_blobs) {
+            assert item.sym == res.data_blobs[di]
+        }
+        if item.sym == "pkg_demo.ro_tbl_local" && item.kir.starts_with("local data @pkg_demo.ro_tbl_local = ") {
+            saw_ro = true
+        }
+        if item.sym == "pkg_demo.mut_buf" && item.kir.starts_with("data.mut @pkg_demo.mut_buf = ") {
+            saw_mut = true
+        }
+        if item.sym == "pkg_demo.zero_bss" && item.kir.starts_with("bss @pkg_demo.zero_bss = ") {
+            saw_bss = true
+        }
+        if item.sym == "runtime.ext_flag" && item.kir.starts_with("common bss @runtime.ext_flag = ") {
+            saw_common = true
+        }
+        di += 1
+    }
+    assert saw_ro && saw_mut && saw_bss && saw_common
+
+    // Verify `extern_decls`: zero empty syms, no trailing newlines, exact `@sym` match, locally defined excluded
+    var saw_write = false
+    var saw_err = false
+    var saw_ext = false
+    var ei = 0
+    while ei < len(res.extern_decls) {
+        let item = res.extern_decls[ei]
+        assert !item.sym.is_empty()
+        assert !item.kir.ends_with("\n")
+        assert item.sym == res.externs[ei]
+        assert item.kir.starts_with(f"extern fn @{item.sym}(")
+        assert extract_at_sym_like_gantry(item.kir) == item.sym
+        assert item.sym != "pkg_demo.local_helper_local"
+        if item.sym == "write" { saw_write = true }
+        if item.sym == "__error" { saw_err = true }
+        if item.sym == "ext.helper" { saw_ext = true }
+        ei += 1
+    }
+    assert saw_write && saw_err && saw_ext
+
+    // Verify `fn_blocks`: zero empty syms, ends with `}\n`, header `@sym` matches `item.sym`
+    var fi = 0
+    while fi < len(res.fn_blocks) {
+        let item = res.fn_blocks[fi]
+        assert !item.sym.is_empty()
+        assert item.sym == res.funcs[fi]
+        assert item.kir.ends_with("}\n")
+        assert item.kir.starts_with(f"fn @{item.sym}(") || item.kir.starts_with(f"local fn @{item.sym}(")
+        let first_line = item.kir.split("\n")[0]
+        assert extract_at_sym_like_gantry(first_line) == item.sym
+        fi += 1
+    }
+    assert res.fn_blocks[0].sym == "pkg_demo.libc_write_trampoline"
+    assert res.fn_blocks[0].kir.contains("tailcall @write(")
+    assert res.fn_blocks[1].sym == "pkg_demo.local_helper_local"
+    assert res.fn_blocks[1].kir.starts_with("local fn @pkg_demo.local_helper_local(")
+    assert res.fn_blocks[2].sym == "pkg_demo.UseAll"
+
+    // Cross-architecture check on AMD64 (`SYSCALL` extern + external data ref + fn)
+    let amd64_s = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·Amd64Sec(SB),NOSPLIT,$0-16",
+            "    MOVQ $runtime·cpu_cap(SB), AX",
+            "    MOVQ x+0(FP), DI",
+            "    SYSCALL",
+            "    MOVQ AX, ret+8(FP)",
+            "    RET",
+    ])
+    match Translator.translate_amd64("sections_amd64", amd64_s) {
+        Ok(xres) => {
+            assert reconstruct_kir_from_sections("sections_amd64", xres) == xres.kir
+            assert len(xres.data_decls) == 1
+            assert xres.data_decls[0].sym == "runtime.cpu_cap"
+            assert xres.data_decls[0].kir == "common bss @runtime.cpu_cap = 64, align 8"
+            assert len(xres.extern_decls) == 1
+            assert xres.extern_decls[0].sym == "p9_syscall6"
+            assert len(xres.fn_blocks) == 1
+            assert xres.fn_blocks[0].sym == "Amd64Sec"
+            assert xres.fn_blocks[0].kir.ends_with("}\n")
+        }
+        Err(_) => { assert false }
+    }
+}

@@ -1,8 +1,8 @@
-// core/mod_asm_adapter.taut — Thin Adapter from `kova.mod_asm` (`D-68` Phase 2b) -> `p9ir` AST
+// core/mod_asm_adapter.taut — Thin Adapter from `kova.asm_parse` (`D-68` Phase 2b) -> `p9ir` AST
 // Replaces 1,707 LOC of duplicated `core/lexer.taut` + `core/parser.taut` by consuming
-// Kova's single-source, Go-runtime-agnostic `parse_plan9_raw_module` lossless DTO directly.
+// Kova's single-source, zero-codegen `parse_plan9_raw_module` lossless DTO directly.
 
-import kova.mod_asm as kasm
+import kova.asm_parse as kasm
 
 impl Arch {
     pure fn to_kova_asm_arch(self) kasm.AsmArch {
@@ -150,7 +150,7 @@ pure fn adapt_data_val_kind(vk Int) DataValKind {
     }
 }
 
-/// Identifies standard Plan 9 register names across all 6 supported architectures via `kova.mod_asm`.
+/// Identifies standard Plan 9 register names across all 6 supported architectures via `kova.asm_parse`.
 pub pure fn is_likely_reg_name(s Text) Bool {
     if s.match("FP" | "SB" | "SP" | "PC" | "TLS" | "FS" | "GS") {
         return true
@@ -168,7 +168,7 @@ pub pure fn is_likely_reg_name(s Text) Bool {
 }
 
 impl AsmFile {
-    /// Parse preprocessed Plan 9 assembly source for a specific target `Arch` via `kova.mod_asm`.
+    /// Parse preprocessed Plan 9 assembly source for a specific target `Arch` via `kova.asm_parse`.
     pub fn parse_plan9_for_arch(file Text, src Text, arch Arch) Result[AsmFile, P9Error] {
         let karch = arch.to_kova_asm_arch()
         // Pass SVE vector/predicate length constants (`VL=16`, `PL=2`) alongside Plan 9 textflags

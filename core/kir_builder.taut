@@ -1284,6 +1284,21 @@ impl KirFuncBuilder {
 // Module-Level KIR Builder (Blobs + Externs + Defined Functions)
 // =========================================================================
 
+/// Single emitted top-level Kova KIR item (`data`/`bss`, `extern fn`, or `fn` block)
+/// paired with its canonical `@sym` symbol name (without leading `@`).
+pub record KirSectionItem {
+    pub sym Text
+    pub kir Text
+}
+
+/// Structured Kova KIR module output assembled directly from its section items.
+pub record KirModuleSections {
+    pub kir          Text
+    pub data_decls   List[KirSectionItem]
+    pub extern_decls List[KirSectionItem]
+    pub fn_blocks    List[KirSectionItem]
+}
+
 pub record KirModuleBuilder {
     name             Text
     data_blobs       List[KirDataBlob]
@@ -1293,7 +1308,7 @@ pub record KirModuleBuilder {
     pub externs      List[KirExternDecl]
     extern_seen      collections.Set[Text]
     pub func_names   List[Text]
-    func_texts       List[Text]
+    func_blocks      List[KirSectionItem]
     pub defined_seen collections.Set[Text]
     pub total_insts  Int
     pub trampolines  Int
@@ -1310,7 +1325,7 @@ impl KirModuleBuilder {
             externs = [],
             extern_seen = collections.Set[Text].new(),
             func_names = [],
-            func_texts = [],
+            func_blocks = [],
             defined_seen = collections.Set[Text].new(),
             total_insts = 0,
             trampolines = 0,
@@ -1339,37 +1354,39 @@ impl KirModuleBuilder {
     pub fn add_func(inout self, name Text, body_text Text, inst_count Int) {
         self.defined_seen.insert(name)
         self.func_names.push(name)
-        self.func_texts.push(body_text)
+        self.func_blocks.push(KirSectionItem { sym = name, kir = body_text })
         self.total_insts += inst_count
     }
 
-    pub pure fn finish(self) Text {
-        let tb = text.TextBuilder.new()
-        tb.push(f"module \"{self.name}\"\n")
+    /// Emit structured KIR section lists (`data_decls`, `extern_decls`, `fn_blocks`) and assemble
+    /// the full module `kir` directly from those single-source items (zero re-parsing).
+    pub pure fn finish_sections(self) KirModuleSections {
+        var data_decls List[KirSectionItem] = []
 
         // 1. Data / Rodata / BSS blobs
         var di = 0
         while di < len(self.data_blobs) {
             let db = self.data_blobs[di]
-            if db.is_local { tb.push("local ") }
+            let dtb = text.TextBuilder.new()
+            if db.is_local { dtb.push("local ") }
             if db.is_bss {
-                tb.push(f"bss @{db.name} = {db.bss_size}, align {db.align}\n")
+                dtb.push(f"bss @{db.name} = {db.bss_size}, align {db.align}")
             } else {
                 if db.is_rodata {
-                    tb.push(f"data @{db.name} = ")
+                    dtb.push(f"data @{db.name} = ")
                 } else {
-                    tb.push(f"data.mut @{db.name} = ")
+                    dtb.push(f"data.mut @{db.name} = ")
                 }
-                push_kir_escaped_bytes(tb, db.bytes)
-                tb.push(f", align {db.align}")
+                push_kir_escaped_bytes(dtb, db.bytes)
+                dtb.push(f", align {db.align}")
                 var ri = 0
                 while ri < len(db.relocs) {
                     let dr = db.relocs[ri]
-                    tb.push(f", reloc {dr.offset.raw()} @{dr.target_sym}")
+                    dtb.push(f", reloc {dr.offset.raw()} @{dr.target_sym}")
                     ri += 1
                 }
-                tb.push("\n")
             }
+            data_decls.push(KirSectionItem { sym = db.name, kir = dtb.finish() })
             di += 1
         }
 
@@ -1378,47 +1395,80 @@ impl KirModuleBuilder {
         while xdi < len(self.ext_data_refs) {
             let xsym = self.ext_data_refs[xdi]
             if !self.blob_seen.contains(xsym) && !self.defined_seen.contains(xsym) && !self.extern_seen.contains(xsym) {
-                tb.push(f"common bss @{xsym} = 64, align 8\n")
+                data_decls.push(KirSectionItem {
+                        sym = xsym,
+                        kir = f"common bss @{xsym} = 64, align 8",
+                })
             }
             xdi += 1
         }
 
         // 2. Extern declarations (deduplicated against locally defined functions!)
+        var extern_decls List[KirSectionItem] = []
         var ei = 0
         while ei < len(self.externs) {
             let ex = self.externs[ei]
             if !self.defined_seen.contains(ex.name) {
-                tb.push(f"extern fn @{ex.name}(")
+                let etb = text.TextBuilder.new()
+                etb.push(f"extern fn @{ex.name}(")
                 var pi = 0
                 while pi < len(ex.param_tys) {
-                    if pi > 0 { tb.push(", ") }
-                    tb.push(ex.param_tys[pi].kir_name())
+                    if pi > 0 { etb.push(", ") }
+                    etb.push(ex.param_tys[pi].kir_name())
                     pi += 1
                 }
                 if ex.is_variadic {
-                    if len(ex.param_tys) > 0 { tb.push(", ") }
-                    tb.push("...")
+                    if len(ex.param_tys) > 0 { etb.push(", ") }
+                    etb.push("...")
                 }
-                tb.push(") -> (")
+                etb.push(") -> (")
                 var ri = 0
                 while ri < len(ex.ret_tys) {
-                    if ri > 0 { tb.push(", ") }
-                    tb.push(ex.ret_tys[ri].kir_name())
+                    if ri > 0 { etb.push(", ") }
+                    etb.push(ex.ret_tys[ri].kir_name())
                     ri += 1
                 }
-                tb.push(f") cc({ex.cc})\n")
+                etb.push(f") cc({ex.cc})")
+                extern_decls.push(KirSectionItem { sym = ex.name, kir = etb.finish() })
             }
             ei += 1
         }
 
-        // 3. Defined functions
-        var fi = 0
-        while fi < len(self.func_texts) {
+        // 3. Defined functions (collected at emission time as structured `KirSectionItem`s)
+        let fn_blocks = self.func_blocks
+
+        // Assemble full module KIR directly from structured sections (single source of truth)
+        let tb = text.TextBuilder.new()
+        tb.push(f"module \"{self.name}\"\n")
+        di = 0
+        while di < len(data_decls) {
+            tb.push(data_decls[di].kir)
             tb.push("\n")
-            tb.push(self.func_texts[fi])
+            di += 1
+        }
+        ei = 0
+        while ei < len(extern_decls) {
+            tb.push(extern_decls[ei].kir)
+            tb.push("\n")
+            ei += 1
+        }
+        var fi = 0
+        while fi < len(fn_blocks) {
+            tb.push("\n")
+            tb.push(fn_blocks[fi].kir)
             fi += 1
         }
-        tb.finish()
+
+        KirModuleSections {
+            kir = tb.finish(),
+            data_decls,
+            extern_decls,
+            fn_blocks,
+        }
+    }
+
+    pub pure fn finish(self) Text {
+        self.finish_sections().kir
     }
 
     pub pure fn display(self) Text {

@@ -9,6 +9,7 @@ import std.collections
 import std.core as ops
 import std.text
 import core.*
+pub import core.{KirSectionItem}
 import arch.arm64
 import arch.amd64
 import arch.riscv64
@@ -32,6 +33,9 @@ pub record TranslateResult {
     pub funcs              List[Text]
     pub data_blobs         List[Text]
     pub externs            List[Text]
+    pub data_decls         List[KirSectionItem]
+    pub extern_decls       List[KirSectionItem]
+    pub fn_blocks          List[KirSectionItem]
     pub inst_count         Int
     pub darwin_trampolines Int
     pub build_exprs        List[Text]
@@ -180,6 +184,9 @@ impl Translator {
                 funcs = res.funcs,
                 data_blobs = res.data_blobs,
                 externs = res.externs,
+                data_decls = res.data_decls,
+                extern_decls = res.extern_decls,
+                fn_blocks = res.fn_blocks,
                 inst_count = res.inst_count,
                 darwin_trampolines = res.darwin_trampolines,
                 build_exprs = pp.build_exprs,
@@ -306,20 +313,22 @@ impl Translator {
             ti += 1
         }
 
+        let emitted = mb.finish_sections()
         var ext_names List[Text] = []
         var ei = 0
-        while ei < len(mb.externs) {
-            if !mb.defined_seen.contains(mb.externs[ei].name) {
-                ext_names.push(mb.externs[ei].name)
-            }
+        while ei < len(emitted.extern_decls) {
+            ext_names.push(emitted.extern_decls[ei].sym)
             ei += 1
         }
 
         Ok(TranslateResult {
-                kir = mb.finish(),
+                kir = emitted.kir,
                 funcs = mb.func_names,
                 data_blobs = blob_names,
                 externs = ext_names,
+                data_decls = emitted.data_decls,
+                extern_decls = emitted.extern_decls,
+                fn_blocks = emitted.fn_blocks,
                 inst_count = mb.total_insts,
                 darwin_trampolines = mb.trampolines,
                 build_exprs = asm.build_tags,
