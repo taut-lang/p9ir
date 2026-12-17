@@ -1331,3 +1331,135 @@ fn test_structured_kir_sections_roundtrip_and_symbols() {
         Err(_) => { assert false }
     }
 }
+
+@test
+fn test_embedded_builtin_headers_resolve_and_preprocess() {
+    // 1. All 9 non-empty `@embed("include/")` headers resolve with exact byte lengths & contents
+    let non_empty_names List[Text] = [
+        "textflag.h",
+        "funcdata.h",
+        "asm_riscv64.h",
+        "asm_amd64.h",
+        "go_tls.h",
+        "time_windows.h",
+        "cgo/abi_arm64.h",
+        "cgo/abi_amd64.h",
+        "cgo/abi_riscv64.h",
+    ]
+    let non_empty_lens List[Int] = [234, 534, 183, 327, 204, 123, 842, 470, 1614]
+    var i = 0
+    while i < len(non_empty_names) {
+        match std_header_content(non_empty_names[i]) {
+            Some(body) => {
+                assert body.len() == non_empty_lens[i]
+                assert body.ends_with("\n")
+            }
+            None => { assert false }
+        }
+        i += 1
+    }
+
+    // Spot-check key directives & exact tab/backslash continuations
+    match std_header_content("textflag.h") {
+        Some(s) => {
+            assert s.starts_with("#define NOPROF 1\n")
+            assert s.ends_with("#define ABIWRAPPER 4096\n")
+        }
+        None => { assert false }
+    }
+    match std_header_content("funcdata.h") {
+        Some(s) => {
+            assert s.contains("#define PCDATA_UnsafePoint 0\n")
+            assert s.ends_with("#define NO_LOCAL_POINTERS FUNCDATA $1, no_pointers_stackmap(SB)\n")
+        }
+        None => { assert false }
+    }
+    match std_header_content("go_tls.h") {
+        Some(s) => {
+            assert s.contains("#define LR R14\n")
+            assert s.contains("#define get_tls(r) MOVQ TLS, r\n")
+            assert s.contains("#define get_tls(r) MOVL TLS, r\n")
+        }
+        None => { assert false }
+    }
+
+    // Short cgo aliases return byte-for-byte identical contents to `cgo/...`
+    assert std_header_content("abi_arm64.h") == std_header_content("cgo/abi_arm64.h")
+    assert std_header_content("abi_amd64.h") == std_header_content("cgo/abi_amd64.h")
+    assert std_header_content("abi_riscv64.h") == std_header_content("cgo/abi_riscv64.h")
+
+    // 2. All 7 empty stub headers resolve cleanly to `Some("")`
+    let stub_names List[Text] = [
+        "go_asm.h",
+        "asm_arm64.h",
+        "asm_arm.h",
+        "asm_386.h",
+        "asm_wasm.h",
+        "cgo/abi_arm.h",
+        "cgo/abi_386.h",
+    ]
+    var si = 0
+    while si < len(stub_names) {
+        assert std_header_content(stub_names[si]) == Some("")
+        si += 1
+    }
+
+    // 3. Unknown / non-aliased / traversal headers return `None`
+    assert std_header_content("nonexistent.h") == None
+    assert std_header_content("abi_arm.h") == None
+    assert std_header_content("abi_386.h") == None
+    assert std_header_content("../preproc.taut") == None
+    assert std_header_content("") == None
+
+    // 4. End-to-end preprocessor `#include` expansion across embedded headers
+    let amd64_src = join_lines([
+            "#include \"textflag.h\"",
+            "#include \"funcdata.h\"",
+            "#include \"go_asm.h\"",
+            "#include \"go_tls.h\"",
+            "#include \"asm_amd64.h\"",
+            "#include \"time_windows.h\"",
+            "#include \"abi_amd64.h\"",
+            "TEXT ·EmbedCheck(SB), NOSPLIT|ABIWRAPPER, $0-0",
+            "    GO_ARGS",
+            "    get_tls(CX)",
+            "    MOVQ g(CX), BX",
+            "    MOVQ $_INTERRUPT_TIME, AX",
+            "    MOVQ $hasAVX2, DX",
+            "    PUSH_REGS_HOST_TO_ABI0()",
+            "    RET",
+    ])
+    var cfg_amd64 = PreprocConfig.for_target("linux", "amd64")
+    cfg_amd64.define("GOAMD64_v3", "1")
+    match cfg_amd64.preprocess("embed_amd64.s", amd64_src) {
+        Ok(pp) => {
+            assert pp.source.contains("4|4096")
+            assert pp.source.contains("FUNCDATA $0, go_args_stackmap(SB)")
+            assert pp.source.contains("MOVQ TLS, CX")
+            assert pp.source.contains("MOVQ 0(CX)(TLS*1), BX")
+            assert pp.source.contains("MOVQ $0x7ffe0008, AX")
+            assert pp.source.contains("MOVQ $1, DX")
+            assert pp.source.contains("ADJSP $((6*8))")
+        }
+        Err(_) => { assert false }
+    }
+
+    let rv_src = join_lines([
+            "#include \"asm_riscv64.h\"",
+            "#include \"cgo/abi_riscv64.h\"",
+            "#include \"abi_arm64.h\"",
+            "    MOV $hasV, X10",
+            "    SAVE_GPR(8)",
+            "    SAVE_R19_TO_R28(16)",
+    ])
+    var cfg_rv = PreprocConfig.for_target("linux", "riscv64")
+    cfg_rv.define("GORISCV64_rva23u64", "1")
+    match cfg_rv.preprocess("embed_rv.s", rv_src) {
+        Ok(pp) => {
+            assert pp.source.contains("MOV $1, X10")
+            assert pp.source.contains("MOV X8, ((8)+0*8)(X2)")
+            assert pp.source.contains("STP (R19, R20), ((16)+0*8)(RSP)")
+        }
+        Err(_) => { assert false }
+    }
+}

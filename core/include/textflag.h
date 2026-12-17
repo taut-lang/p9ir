@@ -1,0 +1,12 @@
+#define NOPROF 1
+#define DUPOK 2
+#define NOSPLIT 4
+#define RODATA 8
+#define NOPTR 16
+#define WRAPPER 32
+#define NEEDCTXT 64
+#define LOCAL 128
+#define REFLECTMETHOD 256
+#define NOFRAME 512
+#define TOPFRAME 2048
+#define ABIWRAPPER 4096
