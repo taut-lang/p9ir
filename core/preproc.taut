@@ -59,7 +59,7 @@ impl PreprocConfig {
         }
         cfg.build_tags.insert(goos)
         cfg.build_tags.insert(goarch)
-        if goos == "darwin" || goos == "linux" || goos == "freebsd" || goos == "openbsd" || goos == "netbsd" {
+        if goos.match("darwin" | "linux" | "freebsd" | "openbsd" | "netbsd") {
             cfg.build_tags.insert("unix")
         }
         cfg
@@ -100,7 +100,7 @@ pure fn pp_is_ident_cont(b Int) Bool {
 
 @mem.no_cow
 pure fn pp_is_space(b Int) Bool {
-    b == 32 || b == 9 || b == 13
+    b.match(32 | 9 | 13)
 }
 
 pure fn std_header_content(name Text) Option[Text] {
@@ -272,10 +272,10 @@ pure fn std_header_content(name Text) Option[Text] {
         tb.push("\tMOVD ((offset)+11*8)(X2), F27\n")
         return Some(tb.finish())
     }
-    if name == "go_asm.h"
-        || name == "asm_arm64.h" || name == "asm_arm.h" || name == "asm_386.h" || name == "asm_wasm.h"
-        || name == "cgo/abi_arm.h" || name == "cgo/abi_386.h"
-    {
+    if name.match(
+        "go_asm.h" | "asm_arm64.h" | "asm_arm.h" | "asm_386.h" | "asm_wasm.h" | "cgo/abi_arm.h"
+        | "cgo/abi_386.h"
+    ) {
         return Some("")
     }
     None

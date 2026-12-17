@@ -68,10 +68,7 @@ fn run_translate_or_check(is_check Bool, argv List[Text]) Int {
         return 1
     }
     let in_path = argv[2]
-    var arch = match infer_arch_from_path(in_path) {
-        Some(a) => a
-        None => Arch.Arm64
-    }
+    var arch = infer_arch_from_path(in_path) ?? Arch.Arm64
     var out_path = ""
     var pkg_prefix = ""
     var tv_mode = false
@@ -213,7 +210,7 @@ fn collect_s_files(dir Text, inout out List[Text], depth Int) {
     var i = 0
     while i < len(entries) {
         let name = entries[i]
-        if name == "." || name == ".." || name == ".git" || name == "testdata" || name == "vendor" {
+        if name.match("." | ".." | ".git" | "testdata" | "vendor") {
             i += 1
             continue
         }
@@ -341,10 +338,7 @@ fn run_scan(argv List[Text]) Int {
         var ui = 0
         while ui < len(rep.unsupported_mns) {
             let u = rep.unsupported_mns[ui]
-            let prev = match agg.mn_unsup_counts.get(u) {
-                Some(c) => c
-                None => 0
-            }
+            let prev = agg.mn_unsup_counts.get(u) ?? 0
             agg.mn_unsup_counts.set(u, prev + 1)
             ui += 1
         }
@@ -412,11 +406,11 @@ pub fn main() Int {
         return 0
     }
     let cmd = argv[1]
-    if cmd == "--version" || cmd == "version" || cmd == "-V" {
+    if cmd.match("--version" | "version" | "-V") {
         io.println(f"p9ir {p9ir.P9IR_VERSION}")
         return 0
     }
-    if cmd == "--help" || cmd == "help" || cmd == "-h" {
+    if cmd.match("--help" | "help" | "-h") {
         print_usage()
         return 0
     }

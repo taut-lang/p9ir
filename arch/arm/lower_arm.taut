@@ -63,7 +63,7 @@ impl Arm32Mods {
             if seg == "S" { sets_flags = true }
             else if seg == "P" { post_inc = true }
             else if seg == "W" { pre_inc = true }
-            else if seg == "IA" || seg == "IB" || seg == "DA" || seg == "DB" { movm_mode = seg }
+            else if seg.match("IA" | "IB" | "DA" | "DB") { movm_mode = seg }
             else if is_arm32_cond(seg) { cond = seg }
             pos = end + 1
         }
@@ -162,9 +162,10 @@ impl Arm32Lower {
     }
 
     pure fn is_mem_op(self, op Operand) Bool {
-        op.kind == OperandKind.Mem || op.kind == OperandKind.FpSlot
-            || op.kind == OperandKind.SpSlot || op.kind == OperandKind.SymRef
-            || op.kind == OperandKind.TlsMem
+        op.kind.match(
+            OperandKind.Mem | OperandKind.FpSlot | OperandKind.SpSlot | OperandKind.SymRef
+            | OperandKind.TlsMem
+        )
     }
 
     fn eval_mem_addr(
@@ -526,10 +527,7 @@ impl Arm32Lower {
     }
 
     fn get_fallthrough_bb(self, cur_idx InstrIdx) KirBlockId {
-        match self.inst_to_bb.get(cur_idx.next()) {
-            Some(bb) => bb
-            None => self.fb.cur_bb
-        }
+        self.inst_to_bb.get(cur_idx.next()) ?? self.fb.cur_bb
     }
 
     fn emit_epilogue_ret(inout self) {
@@ -572,7 +570,7 @@ impl Arm32Lower {
         let line = ins.line
 
         // Branch instructions handle `.cond` directly (single br instead of diamond!)
-        if base == "B" || base == "JMP" || base == "BX"
+        if base.match("B" | "JMP" | "BX")
             || (base.starts_with("B") && base.len() == 3 && is_arm32_cond(base[1..3]))
         {
             return self.lower_inst_uncond(idx, ins, mods, mb)
@@ -610,11 +608,10 @@ impl Arm32Lower {
         let line = ins.line
 
         // ---- 0. Directives, Barriers, System & Raw Word ----
-        if base == "PCALIGN" || base == "NOP" || base == "NOOP" || base == "FUNCDATA" || base == "PCDATA"
-            || base == "PLD" {
+        if base.match("PCALIGN" | "NOP" | "NOOP" | "FUNCDATA" | "PCDATA" | "PLD") {
             return Ok(true)
         }
-        if base == "DMB" || base == "DSB" || base == "ISB" {
+        if base.match("DMB" | "DSB" | "ISB") {
             self.fb.emit_barrier()
             return Ok(true)
         }
@@ -643,14 +640,12 @@ impl Arm32Lower {
         }
 
         // ---- 1. Data Movement (`MOVW`/`MOVH`/`MOVHS`/`MOVHU`/`MOVB`/`MOVBS`/`MOVBU` + `.P`/`.W`, `MOVM`) ----
-        if base == "MOVW" || base == "MOVH" || base == "MOVHS" || base == "MOVHU"
-            || base == "MOVB" || base == "MOVBS" || base == "MOVBU"
-        {
+        if base.match("MOVW" | "MOVH" | "MOVHS" | "MOVHU" | "MOVB" | "MOVBS" | "MOVBU") {
             if nops != 2 {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "MOV requires 2 operands"))
             }
             let width = match base { "MOVB" | "MOVBS" | "MOVBU" => 1, "MOVH" | "MOVHS" | "MOVHU" => 2, _ => 4 }
-            let is_signed = base == "MOVB" || base == "MOVBS" || base == "MOVH" || base == "MOVHS"
+            let is_signed = base.match("MOVB" | "MOVBS" | "MOVH" | "MOVHS")
             let src = ops[0]
             let dst = ops[1]
             let src_mem = self.is_mem_op(src)
@@ -740,14 +735,12 @@ impl Arm32Lower {
         }
 
         // ---- 2. Integer ALU (`ADD`/`ADC`/`SUB`/`SBC`/`RSB`/`RSC`/`AND`/`ORR`/`EOR`/`BIC`/`MVN`) ----
-        if base == "ADD" || base == "ADC" || base == "SUB" || base == "SBC" || base == "RSB" || base == "RSC"
-            || base == "AND" || base == "ORR" || base == "EOR" || base == "BIC"
-        {
+        if base.match("ADD" | "ADC" | "SUB" | "SBC" | "RSB" | "RSC" | "AND" | "ORR" | "EOR" | "BIC") {
             if nops < 2 || nops > 3 || ops[nops - 1].kind != OperandKind.Reg {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "ARM32 ALU requires 2 or 3 operands"))
             }
             let dst = ops[nops - 1]
-            let is_logic = base == "AND" || base == "ORR" || base == "EOR" || base == "BIC"
+            let is_logic = base.match("AND" | "ORR" | "EOR" | "BIC")
             let s1 = self.eval_scalar32_c(ops[0], mods.sets_flags && is_logic, line, raw_mn)?
             let s2 = if nops == 3 {
                 self.eval_scalar32(ops[1], line, raw_mn)?
@@ -801,7 +794,7 @@ impl Arm32Lower {
         }
 
         // ---- 3. Shifts, Bit Manipulation & Multiply/Divide ----
-        if base == "SLL" || base == "SRL" || base == "SRA" {
+        if base.match("SLL" | "SRL" | "SRA") {
             if nops < 2 || nops > 3 || ops[nops - 1].kind != OperandKind.Reg {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "shift requires 2 or 3 operands"))
             }
@@ -820,7 +813,7 @@ impl Arm32Lower {
             discard self.write_gpr(dst.reg, r, line, raw_mn)?
             return Ok(true)
         }
-        if base == "CLZ" || base == "RBIT" || base == "REV" || base == "REV16" {
+        if base.match("CLZ" | "RBIT" | "REV" | "REV16") {
             if nops != 2 || ops[1].kind != OperandKind.Reg {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "bit op requires 2 operands"))
             }
@@ -906,7 +899,7 @@ impl Arm32Lower {
             }
             return Ok(true)
         }
-        if base == "MULLU" || base == "MULL" || base == "MULALU" || base == "MULAL" {
+        if base.match("MULLU" | "MULL" | "MULALU" | "MULAL") {
             if nops != 3 || ops[2].kind != OperandKind.RegPair {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "MULLU/MULALU requires s1, s2, (Rhi, Rlo)"))
             }
@@ -932,7 +925,7 @@ impl Arm32Lower {
             discard self.write_gpr(ops[2].reg2, lo32, line, raw_mn)?
             return Ok(true)
         }
-        if base == "DIV" || base == "DIVU" || base == "MOD" || base == "MODU" {
+        if base.match("DIV" | "DIVU" | "MOD" | "MODU") {
             if nops < 2 || nops > 3 || ops[nops - 1].kind != OperandKind.Reg {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "DIV/MOD requires 2 or 3 operands"))
             }
@@ -970,7 +963,7 @@ impl Arm32Lower {
         }
 
         // ---- 4. Compare (`CMP`/`CMN`/`TST`/`TEQ`) ----
-        if base == "CMP" || base == "CMN" || base == "TST" || base == "TEQ" {
+        if base.match("CMP" | "CMN" | "TST" | "TEQ") {
             if nops != 2 {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "CMP/CMN/TST/TEQ requires 2 operands"))
             }
@@ -997,7 +990,7 @@ impl Arm32Lower {
             self.emit_epilogue_ret()
             return Ok(true)
         }
-        if base == "B" || base == "JMP" || base == "BX" {
+        if base.match("B" | "JMP" | "BX") {
             if nops != 1 { return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "B/JMP requires 1 operand")) }
             let target = ops[0]
             if mods.cond.len() > 0 && mods.cond != "AL" {
@@ -1045,7 +1038,7 @@ impl Arm32Lower {
         }
 
         // ---- 6. ARMv7 Lock-Free LL/SC Atomics (`LDREX*`/`STREX*`/`LDREXD`/`STREXD`) ----
-        if base == "LDREX" || base == "LDREXB" || base == "LDREXH" {
+        if base.match("LDREX" | "LDREXB" | "LDREXH") {
             if nops != 2 || ops[1].kind != OperandKind.Reg {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "LDREX requires (addr), dst"))
             }
@@ -1055,7 +1048,7 @@ impl Arm32Lower {
             discard self.write_gpr(ops[1].reg, v, line, raw_mn)?
             return Ok(true)
         }
-        if base == "STREX" || base == "STREXB" || base == "STREXH" {
+        if base.match("STREX" | "STREXB" | "STREXH") {
             if nops != 3 || ops[2].kind != OperandKind.Reg {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "STREX requires val, (addr), status"))
             }
@@ -1120,9 +1113,7 @@ impl Arm32Lower {
                 return Ok(true)
             }
         }
-        if base == "ADDD" || base == "SUBD" || base == "MULD" || base == "DIVD"
-            || base == "ADDF" || base == "SUBF" || base == "MULF" || base == "DIVF"
-        {
+        if base.match("ADDD" | "SUBD" | "MULD" | "DIVD" | "ADDF" | "SUBF" | "MULF" | "DIVF") {
             if nops < 2 || nops > 3 {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "VFP binop requires 2-3 operands"))
             }
@@ -1134,7 +1125,7 @@ impl Arm32Lower {
             discard self.write_fp(dst.reg, r, line, raw_mn)?
             return Ok(true)
         }
-        if base == "SQRTD" || base == "SQRTF" || base == "ABSD" || base == "NEGD" {
+        if base.match("SQRTD" | "SQRTF" | "ABSD" | "NEGD") {
             if nops != 2 {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "VFP unary requires 2 operands"))
             }
@@ -1416,7 +1407,7 @@ impl Arm32Lower {
         while k < ninst {
             let ins = insts[k]
             let mods = Arm32Mods.parse(ins.mnemonic)
-            let is_br = mods.base == "B" || mods.base == "JMP" || mods.base == "BX" || mods.base == "RET"
+            let is_br = mods.base.match("B" | "JMP" | "BX" | "RET")
                 || (mods.base.starts_with("B") && mods.base.len() == 3 && is_arm32_cond(mods.base[1..3]))
             if is_br {
                 if k + 1 <= ninst { block_starts.insert(InstrIdx.from(k + 1)) }

@@ -89,7 +89,7 @@ impl Arm64Lower {
         while i < len(ops) {
             let a = ops[i].arrange
             if a == "D" || a == "D2" { return 8 }
-            if a == "S" || a == "S4" || a == "W" { return 4 }
+            if a.match("S" | "S4" | "W") { return 4 }
             if a == "H" || a == "H8" { return 2 }
             if a == "B" || a == "B16" { return 1 }
             if a == "Q" { return 16 }
@@ -355,7 +355,7 @@ impl Arm64Lower {
             }
             return Ok(true)
         }
-        if mn == "CNTB" || mn == "CNTH" || mn == "CNTW" || mn == "CNTD" {
+        if mn.match("CNTB" | "CNTH" | "CNTW" | "CNTD") {
             let cnt = match mn { "CNTB" => 16, "CNTH" => 8, "CNTW" => 4, _ => 2 }
             let mult = if nops >= 2 && ops[0].kind == core.OperandKind.Imm { ops[0].imm } else { 1 }
             let dst = ops[nops - 1]
@@ -365,13 +365,11 @@ impl Arm64Lower {
             }
             return Ok(true)
         }
-        if mn == "INCB" || mn == "INCH" || mn == "INCW" || mn == "INCD"
-            || mn == "DECB" || mn == "DECH" || mn == "DECW" || mn == "DECD"
-            || mn == "SQINCB" || mn == "SQINCH" || mn == "SQINCW" || mn == "SQINCD"
-            || mn == "SQDECB" || mn == "SQDECH" || mn == "SQDECW" || mn == "SQDECD"
-            || mn == "UQINCB" || mn == "UQINCH" || mn == "UQINCW" || mn == "UQINCD"
-            || mn == "UQDECB" || mn == "UQDECH" || mn == "UQDECW" || mn == "UQDECD"
-        {
+        if mn.match(
+            "INCB" | "INCH" | "INCW" | "INCD" | "DECB" | "DECH" | "DECW" | "DECD" | "SQINCB"
+            | "SQINCH" | "SQINCW" | "SQINCD" | "SQDECB" | "SQDECH" | "SQDECW" | "SQDECD" | "UQINCB"
+            | "UQINCH" | "UQINCW" | "UQINCD" | "UQDECB" | "UQDECH" | "UQDECW" | "UQDECD"
+        ) {
             let cnt = if mn.ends_with("B") { 16 } else if mn.ends_with("H") { 8 } else if mn.ends_with("W") { 4 } else { 2 }
             let is_dec = mn.contains("DEC")
             let dst = ops[nops - 1]
@@ -383,7 +381,7 @@ impl Arm64Lower {
             }
             return Ok(true)
         }
-        if mn == "CTERMEQ" || mn == "CTERMEQW" || mn == "CTERMNE" || mn == "CTERMNEW" {
+        if mn.match("CTERMEQ" | "CTERMEQW" | "CTERMNE" | "CTERMNEW") {
             if nops >= 2 {
                 let a = self.eval_scalar_op(ops[0], line, mn)?
                 let b = self.eval_scalar_op(ops[1], line, mn)?
@@ -407,7 +405,7 @@ impl Arm64Lower {
         }
 
         // ---- 2. Predicate Generation, Logical, Count, Break & Permute Ops ----
-        if mn == "PTRUE" || mn == "PPTRUE" || mn == "PFALSE" || mn == "PPFALSE" {
+        if mn.match("PTRUE" | "PPTRUE" | "PFALSE" | "PPFALSE") {
             let dst = ops[nops - 1]
             let ew = self.sve_elem_bytes(ops, mn)
             let mask_val = if mn.contains("FALSE") {
@@ -461,11 +459,10 @@ impl Arm64Lower {
             }
             return Ok(true)
         }
-        if mn == "PAND" || mn == "PANDS" || mn == "PBIC" || mn == "PBICS"
-            || mn == "PEOR" || mn == "PEORS" || mn == "PORR" || mn == "PORRS"
-            || mn == "PNAND" || mn == "PNANDS" || mn == "PNOR" || mn == "PNORS"
-            || mn == "PORN" || mn == "PORNS"
-        {
+        if mn.match(
+            "PAND" | "PANDS" | "PBIC" | "PBICS" | "PEOR" | "PEORS" | "PORR" | "PORRS" | "PNAND"
+            | "PNANDS" | "PNOR" | "PNORS" | "PORN" | "PORNS"
+        ) {
             if nops >= 3 {
                 let s1 = self.read_pred(ops[0].reg)
                 let s2 = self.read_pred(ops[1].reg)
@@ -504,7 +501,7 @@ impl Arm64Lower {
             }
             return Ok(true)
         }
-        if mn == "PCNTP" || mn == "CNTP" || mn == "PINCP" || mn == "PDECP"
+        if mn.match("PCNTP" | "CNTP" | "PINCP" | "PDECP")
             || mn.starts_with("PSQINC") || mn.starts_with("PSQDEC")
             || mn.starts_with("PUQINC") || mn.starts_with("PUQDEC")
         {
@@ -544,7 +541,7 @@ impl Arm64Lower {
             }
             return Ok(true)
         }
-        if mn == "PRDFFR" || mn == "PRDFFRS" || mn == "PWRFFR" {
+        if mn.match("PRDFFR" | "PRDFFRS" | "PWRFFR") {
             self.ensure_sve_preds()
             if mn == "PWRFFR" {
                 let v_e59 = self.read_pred(ops[0].reg)
@@ -555,11 +552,10 @@ impl Arm64Lower {
             }
             return Ok(true)
         }
-        if mn.starts_with("PBRK") || mn == "PPFIRST" || mn == "PFIRST" || mn == "PPNEXT" || mn == "PNEXT"
-            || mn == "PSEL" || mn == "PPEXT" || mn == "PZIP1" || mn == "PZIP2"
-            || mn == "PUZP1" || mn == "PUZP2" || mn == "PTRN1" || mn == "PTRN2" || mn == "PREV"
-            || mn == "PPUNPKLO" || mn == "PPUNPKHI"
-        {
+        if mn.starts_with("PBRK") || mn.match(
+            "PPFIRST" | "PFIRST" | "PPNEXT" | "PNEXT" | "PSEL" | "PPEXT" | "PZIP1" | "PZIP2"
+            | "PUZP1" | "PUZP2" | "PTRN1" | "PTRN2" | "PREV" | "PPUNPKLO" | "PPUNPKHI"
+        ) {
             if nops >= 2 {
                 let s = self.read_pred(ops[0].reg)
                 let dst = ops[nops - 1]
@@ -584,9 +580,7 @@ impl Arm64Lower {
             }
             return Ok(true)
         }
-        if mn == "PPRFB" || mn == "PPRFH" || mn == "PPRFW" || mn == "PPRFD"
-            || mn == "ZPRFB" || mn == "ZPRFH" || mn == "ZPRFW" || mn == "ZPRFD"
-        {
+        if mn.match("PPRFB" | "PPRFH" | "PPRFW" | "PPRFD" | "ZPRFB" | "ZPRFH" | "ZPRFW" | "ZPRFD") {
             return Ok(true) // prefetch hint
         }
 
@@ -729,7 +723,7 @@ impl Arm64Lower {
             self.write_zreg(dst.reg, splat, splat)
             return Ok(true)
         }
-        if mn == "ZINDEX" || mn == "ZINDEXW" || mn == "INDEX" {
+        if mn.match("ZINDEX" | "ZINDEXW" | "INDEX") {
             if nops >= 3 {
                 let ew = self.sve_elem_bytes(ops, mn)
                 let step = self.eval_scalar_op(ops[0], line, mn)?
@@ -813,13 +807,11 @@ impl Arm64Lower {
         }
 
         // ---- 5. SVE Integer ALU, Bitwise, Shifts, Bitmanip (BDEP/BEXT), Permute & FP ----
-        if mn == "ZADD" || mn == "ZSUB" || mn == "ZMUL" || mn == "ZSQADD" || mn == "ZSQSUB" || mn == "ZUQADD"
-            || mn == "ZUQSUB"
-            || mn == "ZSMAX" || mn == "ZSMIN" || mn == "ZUMAX" || mn == "ZUMIN"
-            || mn == "ZAND" || mn == "ZORR" || mn == "ZEOR" || mn == "ZBIC"
-            || mn == "ZLSL" || mn == "ZLSR" || mn == "ZASR"
-            || mn == "ZBDEP" || mn == "ZBEXT" || mn == "ZBGRP" || mn == "BDEP" || mn == "BEXT" || mn == "BGRP"
-        {
+        if mn.match(
+            "ZADD" | "ZSUB" | "ZMUL" | "ZSQADD" | "ZSQSUB" | "ZUQADD" | "ZUQSUB" | "ZSMAX" | "ZSMIN"
+            | "ZUMAX" | "ZUMIN" | "ZAND" | "ZORR" | "ZEOR" | "ZBIC" | "ZLSL" | "ZLSR" | "ZASR"
+            | "ZBDEP" | "ZBEXT" | "ZBGRP" | "BDEP" | "BEXT" | "BGRP"
+        ) {
             let dst = ops[nops - 1]
             let ew = self.sve_elem_bytes(ops, mn)
             let (has_p, pm, is_z) = self.sve_find_pred(ops)
@@ -867,13 +859,13 @@ impl Arm64Lower {
                 nlo = self.fb.and_i64(b_lo, v_e83)
                 let v_e84 = self.fb.not_i64(a_hi)
                 nhi = self.fb.and_i64(b_hi, v_e84)
-            } else if mn == "ZBDEP" || mn == "BDEP" || mn == "ZBEXT" || mn == "BEXT" {
+            } else if mn.match("ZBDEP" | "BDEP" | "ZBEXT" | "BEXT") {
                 let is_ext = mn == "ZBEXT" || mn == "BEXT"
                 nlo = self.sve_bdep_bext_64(b_lo, a_lo, is_ext)
                 nhi = self.sve_bdep_bext_64(b_hi, a_hi, is_ext)
             } else {
-                let kind = if mn == "ZADD" || mn == "ZSQADD" || mn == "ZUQADD" { 0 }
-                else if mn == "ZSUB" || mn == "ZSQSUB" || mn == "ZUQSUB" { 1 }
+                let kind = if mn.match("ZADD" | "ZSQADD" | "ZUQADD") { 0 }
+                else if mn.match("ZSUB" | "ZSQSUB" | "ZUQSUB") { 1 }
                 else if mn == "ZMUL" { 2 }
                 else if mn == "ZSMAX" { 3 }
                 else if mn == "ZSMIN" { 4 }
@@ -895,7 +887,7 @@ impl Arm64Lower {
             self.write_zreg(dst.reg, rlo, rhi)
             return Ok(true)
         }
-        if mn == "ZNOT" || mn == "ZNEG" || mn == "ZABS" || mn == "ZCLZ" || mn == "ZCNT" || mn == "ZRBIT" {
+        if mn.match("ZNOT" | "ZNEG" | "ZABS" | "ZCLZ" | "ZCNT" | "ZRBIT") {
             let dst = ops[nops - 1]
             let ew = self.sve_elem_bytes(ops, mn)
             let (has_p, pm, is_z) = self.sve_find_pred(ops)
@@ -1012,9 +1004,10 @@ impl Arm64Lower {
             }
             return Ok(true)
         }
-        if mn == "ZZIP1" || mn == "ZZIP2" || mn == "ZUZP1" || mn == "ZUZP2" || mn == "ZTRN1" || mn == "ZTRN2"
-            || mn == "ZZIPQ1" || mn == "ZZIPQ2" || mn == "ZUZPQ1" || mn == "ZUZPQ2"
-        {
+        if mn.match(
+            "ZZIP1" | "ZZIP2" | "ZUZP1" | "ZUZP2" | "ZTRN1" | "ZTRN2" | "ZZIPQ1" | "ZZIPQ2"
+            | "ZUZPQ1" | "ZUZPQ2"
+        ) {
             if nops >= 3 {
                 let (m_lo, m_hi) = self.read_zreg(ops[0].reg)
                 let (n_lo, n_hi) = self.read_zreg(ops[1].reg)
@@ -1073,10 +1066,10 @@ impl Arm64Lower {
             }
             return Ok(true)
         }
-        if mn == "ZFADD" || mn == "ZFSUB" || mn == "ZFMUL" || mn == "ZFDIV" || mn == "ZFABS" || mn == "ZFNEG"
-            || mn == "ZFSQRT"
-            || mn == "ZFMLA" || mn == "ZFMLS" || mn == "ZFMAD" || mn == "ZFMSB"
-            || mn == "ZFMAX" || mn == "ZFMIN" || mn == "ZFMAXNM" || mn == "ZFMINNM"
+        if mn.match(
+            "ZFADD" | "ZFSUB" | "ZFMUL" | "ZFDIV" | "ZFABS" | "ZFNEG" | "ZFSQRT" | "ZFMLA" | "ZFMLS"
+            | "ZFMAD" | "ZFMSB" | "ZFMAX" | "ZFMIN" | "ZFMAXNM" | "ZFMINNM"
+        )
             || mn.starts_with("ZFRINT")
         {
             let dst = ops[nops - 1]

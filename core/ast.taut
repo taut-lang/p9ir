@@ -216,7 +216,7 @@ pub pure fn pack_reg_descriptor(
 pub pure fn is_valid_data_width(w Int) Bool
     ensures result == (w == 1 || w == 2 || w == 4 || w == 8)
 {
-    w == 1 || w == 2 || w == 4 || w == 8
+    w.match(1 | 2 | 4 | 8)
 }
 
 impl KirTy {

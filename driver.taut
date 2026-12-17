@@ -477,7 +477,7 @@ pure fn single_tailjump_target(td TextDecl) Option[(Text, Bool)] {
         let it = td.items[i]
         if it.kind == AsmItemKind.Inst {
             let mn = it.inst.mnemonic
-            if mn == "PCALIGN" || mn == "NOP" || mn == "NOOP" || mn == "FUNCDATA" || mn == "PCDATA" {
+            if mn.match("PCALIGN" | "NOP" | "NOOP" | "FUNCDATA" | "PCDATA") {
                 i += 1
                 continue
             }

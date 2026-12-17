@@ -49,7 +49,7 @@ impl Riscv64Lower {
             discard self.write_vec(ops[0].reg, idx_vec, line, raw_mn)?
             return Ok(true)
         }
-        if mn == "VMV1RV" || mn == "VMV2RV" || mn == "VMV4RV" || mn == "VMV8RV" {
+        if mn.match("VMV1RV" | "VMV2RV" | "VMV4RV" | "VMV8RV") {
             if nops != 2 || ops[0].kind != OperandKind.Reg || ops[1].kind != OperandKind.Reg {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "VMV*RV requires Vs, Vd"))
             }

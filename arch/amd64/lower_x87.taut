@@ -199,7 +199,7 @@ impl Amd64Lower {
             self.fb.store_slot_i64(self.x87_sw_slot, z0)
             return Ok(true)
         }
-        if mn == "FCLEX" || mn == "FNOP" || mn == "FFREE" {
+        if mn.match("FCLEX" | "FNOP" | "FFREE") {
             if mn == "FCLEX" && self.x87_sw_slot.is_valid() {
                 let sw = self.fb.load_slot_i64(self.x87_sw_slot)
                 let v_e30 = self.fb.and_i64_imm(sw, 32512)
@@ -242,8 +242,7 @@ impl Amd64Lower {
         }
 
         // ---- 2. All 7 Architectural Push Constants ----
-        if mn == "FLD1" || mn == "FLDZ" || mn == "FLDPI" || mn == "FLDL2E" || mn == "FLDL2T" || mn == "FLDLG2"
-            || mn == "FLDLN2" {
+        if mn.match("FLD1" | "FLDZ" | "FLDPI" | "FLDL2E" | "FLDL2T" | "FLDLG2" | "FLDLN2") {
             let bits_val = match mn {
                 "FLD1" => 4607182418800017408   // 1.0
                 "FLDZ" => 0                     // 0.0
@@ -268,11 +267,10 @@ impl Amd64Lower {
             let bits = self.x87_pop()
             return self.x87_store_f64_to_mem(ops[0], bits, "bcd", line, mn)
         }
-        if mn == "FMOVD" || mn == "FMOVDP" || mn == "FMOVF" || mn == "FMOVFP"
-            || mn == "FMOVL" || mn == "FMOVLP" || mn == "FMOVW" || mn == "FMOVWP"
-            || mn == "FMOVV" || mn == "FMOVVP" || mn == "FMOVX" || mn == "FMOVXP"
-            || mn == "FMOVB" || mn == "FMOVBP"
-        {
+        if mn.match(
+            "FMOVD" | "FMOVDP" | "FMOVF" | "FMOVFP" | "FMOVL" | "FMOVLP" | "FMOVW" | "FMOVWP"
+            | "FMOVV" | "FMOVVP" | "FMOVX" | "FMOVXP" | "FMOVB" | "FMOVBP"
+        ) {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "x87 FMOV requires 2 operands")) }
             let src = ops[0]
             let dst = ops[1]
@@ -338,7 +336,7 @@ impl Amd64Lower {
         }
 
         // ---- 4. Unary, Rounding, Scale, Extract & Remainder ----
-        if mn == "FABS" || mn == "FCHS" || mn == "FSQRT" || mn == "FRNDINT" {
+        if mn.match("FABS" | "FCHS" | "FSQRT" | "FRNDINT") {
             let v = self.x87_read_st(0)
             let res = if mn == "FABS" {
                 self.fb.fp_abs_f64(v)
@@ -367,20 +365,19 @@ impl Amd64Lower {
             self.x87_write_st(0, res)
             return Ok(true)
         }
-        if mn == "FXTRACT" || mn == "FSCALE" || mn == "FPREM" || mn == "FPREM1"
-            || mn == "FSIN" || mn == "FCOS" || mn == "FSINCOS" || mn == "FPTAN"
-            || mn == "FPATAN" || mn == "F2XM1" || mn == "FYL2X" || mn == "FYL2XP1"
-        {
+        if mn.match(
+            "FXTRACT" | "FSCALE" | "FPREM" | "FPREM1" | "FSIN" | "FCOS" | "FSINCOS" | "FPTAN"
+            | "FPATAN" | "F2XM1" | "FYL2X" | "FYL2XP1"
+        ) {
             let st0 = self.x87_read_st(0)
             let st1 = self.x87_read_st(1)
             let sym = f"__p9ir_x87_{mn}"
-            let is_bin = mn == "FSCALE" || mn == "FPREM" || mn == "FPREM1"
-                || mn == "FPATAN" || mn == "FYL2X" || mn == "FYL2XP1"
+            let is_bin = mn.match("FSCALE" | "FPREM" | "FPREM1" | "FPATAN" | "FYL2X" | "FYL2XP1")
             let ptys = if is_bin { [KirTy.I64, KirTy.I64] } else { [KirTy.I64] }
             let cargs = if is_bin { [st0, st1] } else { [st0] }
             mb.add_extern(KirExternDecl { name = sym, param_tys = ptys, ret_tys = [KirTy.I64], cc = "c", is_variadic = false })
             let r = self.fb.emit_call(KirTy.I64, sym, cargs)
-            if mn == "FPATAN" || mn == "FYL2X" || mn == "FYL2XP1" {
+            if mn.match("FPATAN" | "FYL2X" | "FYL2XP1") {
                 discard self.x87_pop()
                 self.x87_write_st(0, r)
             } else if mn == "FPTAN" {
@@ -440,7 +437,7 @@ impl Amd64Lower {
             return Ok(true)
         }
         if mn.starts_with("FCOM") || mn.starts_with("FUCOM") {
-            let is_eflags = mn == "FCOMI" || mn == "FCOMIP" || mn == "FUCOMI" || mn == "FUCOMIP"
+            let is_eflags = mn.match("FCOMI" | "FCOMIP" | "FUCOMI" | "FUCOMIP")
             let pops = if mn.ends_with("PP") { 2 } else if mn.ends_with("P") { 1 } else { 0 }
             let mkind = if mn.ends_with("F") || mn.ends_with("FP") { "f32" }
             else if mn.ends_with("L") || mn.ends_with("LP") { "i32" }

@@ -91,9 +91,10 @@ impl Riscv64Lower {
     }
 
     pure fn is_mem_op(self, op Operand) Bool {
-        op.kind == OperandKind.Mem || op.kind == OperandKind.FpSlot
-            || op.kind == OperandKind.SpSlot || op.kind == OperandKind.SymRef
-            || op.kind == OperandKind.TlsMem
+        op.kind.match(
+            OperandKind.Mem | OperandKind.FpSlot | OperandKind.SpSlot | OperandKind.SymRef
+            | OperandKind.TlsMem
+        )
     }
 
     fn eval_mem_addr(inout self, op Operand, line LineNo, mn Text) Result[KirValId, P9Error] {
@@ -187,10 +188,7 @@ impl Riscv64Lower {
     }
 
     fn get_fallthrough_bb(self, cur_idx InstrIdx) KirBlockId {
-        match self.inst_to_bb.get(cur_idx.next()) {
-            Some(bb) => bb
-            None => self.fb.cur_bb
-        }
+        self.inst_to_bb.get(cur_idx.next()) ?? self.fb.cur_bb
     }
 
     fn emit_epilogue_ret(inout self) {
@@ -333,7 +331,7 @@ impl Riscv64Lower {
         let line = ins.line
 
         // ---- 0. Directives, Barriers, System & Raw Word ----
-        if mn == "PCALIGN" || mn == "NOP" || mn == "NOOP" || mn == "FUNCDATA" || mn == "PCDATA" {
+        if mn.match("PCALIGN" | "NOP" | "NOOP" | "FUNCDATA" | "PCDATA") {
             return Ok(true)
         }
         if mn == "PAUSE" {
@@ -368,7 +366,7 @@ impl Riscv64Lower {
             self.fb.store_slot_i64(self.gpr_slots[10], r)
             return Ok(true)
         }
-        if mn == "RDTIME" || mn == "CSRRS" || mn == "CSRR" {
+        if mn.match("RDTIME" | "CSRRS" | "CSRR") {
             let dst_idx = nops - 1
             if dst_idx >= 0 && ops[dst_idx].kind == OperandKind.Reg {
                 let cyc = self.fb.emit_cycle_counter()
@@ -378,9 +376,7 @@ impl Riscv64Lower {
         }
 
         // ---- 1. Data Movement (`MOV`/`MOVD`/`MOVW`/`MOVWU`/`MOVH`/`MOVHU`/`MOVB`/`MOVBU`) ----
-        if mn == "MOV" || mn == "MOVD" || mn == "MOVW" || mn == "MOVWU"
-            || mn == "MOVH" || mn == "MOVHU" || mn == "MOVB" || mn == "MOVBU"
-        {
+        if mn.match("MOV" | "MOVD" | "MOVW" | "MOVWU" | "MOVH" | "MOVHU" | "MOVB" | "MOVBU") {
             if nops != 2 {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "MOV requires 2 operands"))
             }
@@ -390,7 +386,7 @@ impl Riscv64Lower {
                 "MOVW" | "MOVWU" => 4
                 _ => 8
             }
-            let is_signed = mn == "MOVB" || mn == "MOVH" || mn == "MOVW"
+            let is_signed = mn.match("MOVB" | "MOVH" | "MOVW")
             let src = ops[0]
             let dst = ops[1]
             let src_mem = self.is_mem_op(src)
@@ -440,14 +436,11 @@ impl Riscv64Lower {
         }
 
         // ---- 2. Integer ALU (RV64I + Zba/Zbb) ----
-        if mn == "ADD" || mn == "ADDI" || mn == "ADDW" || mn == "ADDIW"
-            || mn == "SUB" || mn == "SUBW"
-            || mn == "AND" || mn == "ANDI" || mn == "ANDN"
-            || mn == "OR" || mn == "ORI" || mn == "ORN"
-            || mn == "XOR" || mn == "XORI" || mn == "XNOR"
-            || mn == "SH1ADD" || mn == "SH2ADD" || mn == "SH3ADD"
-            || mn == "MIN" || mn == "MINU" || mn == "MAX" || mn == "MAXU"
-        {
+        if mn.match(
+            "ADD" | "ADDI" | "ADDW" | "ADDIW" | "SUB" | "SUBW" | "AND" | "ANDI" | "ANDN" | "OR"
+            | "ORI" | "ORN" | "XOR" | "XORI" | "XNOR" | "SH1ADD" | "SH2ADD" | "SH3ADD" | "MIN"
+            | "MINU" | "MAX" | "MAXU"
+        ) {
             if nops < 2 || nops > 3 || ops[nops - 1].kind != OperandKind.Reg {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "ALU requires 2 or 3 operands"))
             }
@@ -493,7 +486,7 @@ impl Riscv64Lower {
                 "MAX" => self.fb.smax_i64(s2, s1)
                 _ => self.fb.umax_i64(s2, s1)
             }
-            let res = if mn == "ADDW" || mn == "ADDIW" || mn == "SUBW" {
+            let res = if mn.match("ADDW" | "ADDIW" | "SUBW") {
                 self.fb.sext32_i64(raw)
             } else {
                 raw
@@ -501,7 +494,7 @@ impl Riscv64Lower {
             discard self.write_gpr(dst.reg, res, line, raw_mn)?
             return Ok(true)
         }
-        if mn == "NEG" || mn == "NEGW" || mn == "NOT" {
+        if mn.match("NEG" | "NEGW" | "NOT") {
             if nops < 1 || nops > 2 || ops[nops - 1].kind != OperandKind.Reg {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "NEG/NOT requires 1 or 2 operands"))
             }
@@ -520,11 +513,10 @@ impl Riscv64Lower {
         }
 
         // ---- 3. Shifts, Rotates & Zbb Bit Manipulation ----
-        if mn == "SLL" || mn == "SLLI" || mn == "SLLW" || mn == "SLLIW"
-            || mn == "SRL" || mn == "SRLI" || mn == "SRLW" || mn == "SRLIW"
-            || mn == "SRA" || mn == "SRAI" || mn == "SRAW" || mn == "SRAIW"
-            || mn == "ROL" || mn == "ROLW" || mn == "ROR" || mn == "RORI" || mn == "RORW" || mn == "RORIW"
-        {
+        if mn.match(
+            "SLL" | "SLLI" | "SLLW" | "SLLIW" | "SRL" | "SRLI" | "SRLW" | "SRLIW" | "SRA" | "SRAI"
+            | "SRAW" | "SRAIW" | "ROL" | "ROLW" | "ROR" | "RORI" | "RORW" | "RORIW"
+        ) {
             if nops < 2 || nops > 3 || ops[nops - 1].kind != OperandKind.Reg {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "shift/rot requires 2 or 3 operands"))
             }
@@ -565,9 +557,7 @@ impl Riscv64Lower {
             discard self.write_gpr(dst.reg, res, line, raw_mn)?
             return Ok(true)
         }
-        if mn == "CLZ" || mn == "CLZW" || mn == "CTZ" || mn == "CTZW"
-            || mn == "CPOP" || mn == "CPOPW" || mn == "REV8" || mn == "ORC_B"
-        {
+        if mn.match("CLZ" | "CLZW" | "CTZ" | "CTZW" | "CPOP" | "CPOPW" | "REV8" | "ORC_B") {
             if nops != 2 || ops[1].kind != OperandKind.Reg {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "bitmanip op requires 2 operands"))
             }
@@ -603,7 +593,7 @@ impl Riscv64Lower {
         }
 
         // ---- 4. Set-Less-Than & Zero Comparisons (`SLT`/`SLTU`/`SEQZ`/`SNEZ`/`SLTZ`/`SGTZ`) ----
-        if mn == "SLT" || mn == "SLTI" || mn == "SLTU" || mn == "SLTIU" {
+        if mn.match("SLT" | "SLTI" | "SLTU" | "SLTIU") {
             if nops != 3 || ops[2].kind != OperandKind.Reg {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "SLT requires s1, s2, dst"))
             }
@@ -616,7 +606,7 @@ impl Riscv64Lower {
             discard self.write_gpr(ops[2].reg, v_e25, line, raw_mn)?
             return Ok(true)
         }
-        if mn == "SEQZ" || mn == "SNEZ" || mn == "SLTZ" || mn == "SGTZ" {
+        if mn.match("SEQZ" | "SNEZ" | "SLTZ" | "SGTZ") {
             if nops != 2 || ops[1].kind != OperandKind.Reg {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "SEQZ/SNEZ/SLTZ/SGTZ requires 2 operands"))
             }
@@ -630,7 +620,7 @@ impl Riscv64Lower {
         }
 
         // ---- 5. RV64M Multiply & Divide ----
-        if mn == "MUL" || mn == "MULW" || mn == "MULH" || mn == "MULHU" || mn == "MULHSU" {
+        if mn.match("MUL" | "MULW" | "MULH" | "MULHU" | "MULHSU") {
             if nops < 2 || nops > 3 || ops[nops - 1].kind != OperandKind.Reg {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "MUL requires 2 or 3 operands"))
             }
@@ -657,15 +647,13 @@ impl Riscv64Lower {
             discard self.write_gpr(dst.reg, res, line, raw_mn)?
             return Ok(true)
         }
-        if mn == "DIV" || mn == "DIVW" || mn == "DIVU" || mn == "DIVUW"
-            || mn == "REM" || mn == "REMW" || mn == "REMU" || mn == "REMUW"
-        {
+        if mn.match("DIV" | "DIVW" | "DIVU" | "DIVUW" | "REM" | "REMW" | "REMU" | "REMUW") {
             if nops < 2 || nops > 3 || ops[nops - 1].kind != OperandKind.Reg {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "DIV/REM requires 2 or 3 operands"))
             }
             let dst = ops[nops - 1]
             let is_w = mn.ends_with("W")
-            let is_u = mn == "DIVU" || mn == "DIVUW" || mn == "REMU" || mn == "REMUW"
+            let is_u = mn.match("DIVU" | "DIVUW" | "REMU" | "REMUW")
             let is_rem = mn.starts_with("REM")
             let raw_d = self.eval_scalar(ops[0], line, raw_mn)?
             let raw_n = if nops == 3 { self.eval_scalar(ops[1], line, raw_mn)? } else { self.read_gpr(dst.reg, line, raw_mn)? }
@@ -720,9 +708,7 @@ impl Riscv64Lower {
             if nops < 1 { return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "CALL requires target")) }
             return self.lower_call(ops[nops - 1], mb, line, raw_mn)
         }
-        if mn == "BEQ" || mn == "BNE" || mn == "BLT" || mn == "BGE"
-            || mn == "BLTU" || mn == "BGEU" || mn == "BGT" || mn == "BLE" || mn == "BGTU" || mn == "BLEU"
-        {
+        if mn.match("BEQ" | "BNE" | "BLT" | "BGE" | "BLTU" | "BGEU" | "BGT" | "BLE" | "BGTU" | "BLEU") {
             if nops != 3 {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "conditional branch requires rs1, rs2, target"))
             }
@@ -747,7 +733,7 @@ impl Riscv64Lower {
             self.fb.emit_br(cond, t_bb, f_bb)
             return Ok(true)
         }
-        if mn == "BEQZ" || mn == "BNEZ" || mn == "BLTZ" || mn == "BGEZ" || mn == "BLEZ" || mn == "BGTZ" {
+        if mn.match("BEQZ" | "BNEZ" | "BLTZ" | "BGEZ" | "BLEZ" | "BGTZ") {
             if nops != 2 {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "zero-compare branch requires rs, target"))
             }
@@ -818,7 +804,7 @@ impl Riscv64Lower {
         }
 
         // ---- 8. RV64FD Floating-Point ----
-        if mn == "FMOVD" || mn == "FMOVF" || mn == "MOVF" {
+        if mn.match("FMOVD" | "FMOVF" | "MOVF") {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "FMOV requires 2 operands")) }
             let w = if mn == "FMOVF" || mn == "MOVF" { 4 } else { 8 }
             let src_fp = ops[0].kind == OperandKind.Reg && Riscv64FpId.parse(ops[0].reg).is_valid()
@@ -862,9 +848,7 @@ impl Riscv64Lower {
             discard self.write_fp(ops[1].reg, v, line, raw_mn)?
             return Ok(true)
         }
-        if mn == "FADDD" || mn == "FSUBD" || mn == "FMULD" || mn == "FDIVD"
-            || mn == "FADDS" || mn == "FSUBS" || mn == "FMULS" || mn == "FDIVS"
-        {
+        if mn.match("FADDD" | "FSUBD" | "FMULD" | "FDIVD" | "FADDS" | "FSUBS" | "FMULS" | "FDIVS") {
             if nops < 2 || nops > 3 {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "FP binop requires 2-3 operands"))
             }
@@ -877,7 +861,7 @@ impl Riscv64Lower {
             discard self.write_fp(dst.reg, res, line, raw_mn)?
             return Ok(true)
         }
-        if mn == "FMADDD" || mn == "FMSUBD" || mn == "FNMSUBD" || mn == "FNMADDD" {
+        if mn.match("FMADDD" | "FMSUBD" | "FNMSUBD" | "FNMADDD") {
             if nops != 4 { return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "FMADDD requires 4 operands")) }
             let a = self.read_fp(ops[0].reg, line, raw_mn)?
             let b = self.read_fp(ops[1].reg, line, raw_mn)?
@@ -901,7 +885,7 @@ impl Riscv64Lower {
             discard self.write_fp(ops[3].reg, res, line, raw_mn)?
             return Ok(true)
         }
-        if mn == "FSQRTD" || mn == "FSQRTS" || mn == "FABSD" || mn == "FNEGD" || mn == "FNEGS" {
+        if mn.match("FSQRTD" | "FSQRTS" | "FABSD" | "FNEGD" | "FNEGS") {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "FP unary requires 2 operands")) }
             let a = self.read_fp(ops[0].reg, line, raw_mn)?
             let res = match mn {
@@ -914,7 +898,7 @@ impl Riscv64Lower {
             discard self.write_fp(ops[1].reg, res, line, raw_mn)?
             return Ok(true)
         }
-        if mn == "FMIND" || mn == "FMAXD" || mn == "FSGNJD" || mn == "FSGNJND" || mn == "FSGNJXD" {
+        if mn.match("FMIND" | "FMAXD" | "FSGNJD" | "FSGNJND" | "FSGNJXD") {
             if nops != 3 { return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "FP 3-op requires 3 operands")) }
             let s1 = self.read_fp(ops[0].reg, line, raw_mn)?
             let s2 = self.read_fp(ops[1].reg, line, raw_mn)?
@@ -1004,7 +988,7 @@ impl Riscv64Lower {
             discard self.write_gpr(ops[1].reg, cls, line, raw_mn)?
             return Ok(true)
         }
-        if mn == "FEQD" || mn == "FLTD" || mn == "FLED" || mn == "FEQS" || mn == "FLTS" || mn == "FLES" {
+        if mn.match("FEQD" | "FLTD" | "FLED" | "FEQS" | "FLTS" | "FLES") {
             if nops != 3 { return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "FP cmp requires 3 operands")) }
             let s1 = self.read_fp(ops[0].reg, line, raw_mn)?
             let s2 = self.read_fp(ops[1].reg, line, raw_mn)?
@@ -1014,10 +998,10 @@ impl Riscv64Lower {
             discard self.write_gpr(ops[2].reg, v_e60, line, raw_mn)?
             return Ok(true)
         }
-        if mn == "FCVTDL" || mn == "FCVTDLU" || mn == "FCVTDW" || mn == "FCVTDWU"
-            || mn == "FCVTLD" || mn == "FCVTLUD" || mn == "FCVTWD" || mn == "FCVTWUD"
-            || mn == "FCVTDS" || mn == "FCVTSD"
-        {
+        if mn.match(
+            "FCVTDL" | "FCVTDLU" | "FCVTDW" | "FCVTDWU" | "FCVTLD" | "FCVTLUD" | "FCVTWD"
+            | "FCVTWUD" | "FCVTDS" | "FCVTSD"
+        ) {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "FCVT requires 2 operands")) }
             match mn {
                 "FCVTDL" => {
@@ -1092,7 +1076,7 @@ impl Riscv64Lower {
             discard self.write_gpr(ops[nops - 1].reg, vl, line, raw_mn)?
             return Ok(true)
         }
-        if mn == "VLE8V" || mn == "VLE32V" || mn == "VLE64V" {
+        if mn.match("VLE8V" | "VLE32V" | "VLE64V") {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "VLE*V requires (addr), Vd")) }
             let eb = match mn { "VLE32V" => 4, "VLE64V" => 8, _ => 1 }
             let addr = self.eval_mem_addr(ops[0], line, raw_mn)?
@@ -1100,7 +1084,7 @@ impl Riscv64Lower {
             discard self.write_vec(ops[1].reg, packed, line, raw_mn)?
             return Ok(true)
         }
-        if mn == "VSE8V" || mn == "VSE32V" || mn == "VSE64V" {
+        if mn.match("VSE8V" | "VSE32V" | "VSE64V") {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "VSE*V requires Vs, (addr)")) }
             let eb = match mn { "VSE32V" => 4, "VSE64V" => 8, _ => 1 }
             let v = self.read_vec(ops[0].reg, line, raw_mn)?
@@ -1150,7 +1134,7 @@ impl Riscv64Lower {
             discard self.write_gpr(ops[1].reg, v_e79, line, raw_mn)?
             return Ok(true)
         }
-        if mn == "VADDVV" || mn == "VSUBVV" || mn == "VXORVV" || mn == "VANDVV" || mn == "VORVV" {
+        if mn.match("VADDVV" | "VSUBVV" | "VXORVV" | "VANDVV" | "VORVV") {
             if nops != 3 {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "RVV binop requires 3 operands"))
             }
@@ -1166,7 +1150,7 @@ impl Riscv64Lower {
             discard self.write_vec(ops[2].reg, r, line, raw_mn)?
             return Ok(true)
         }
-        if mn == "VADDVX" || mn == "VSLLVI" || mn == "VSRLVI" {
+        if mn.match("VADDVX" | "VSLLVI" | "VSRLVI") {
             if nops != 3 {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "RVV scalar-vec op requires 3 operands"))
             }

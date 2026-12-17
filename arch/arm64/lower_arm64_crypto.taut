@@ -146,10 +146,10 @@ impl Arm64Lower {
         let line = ins.line
 
         // ---- 1. System / Barrier / Cache / Hint / Privileged Instructions ----
-        if mn == "DC" || mn == "DSB" || mn == "ISB" || mn == "SB" || mn == "TLBI"
-            || mn == "DCPS1" || mn == "DCPS2" || mn == "DCPS3" || mn == "DRPS"
-            || mn == "ERET" || mn == "HLT" || mn == "HVC" || mn == "SMC" || mn == "SYS"
-        {
+        if mn.match(
+            "DC" | "DSB" | "ISB" | "SB" | "TLBI" | "DCPS1" | "DCPS2" | "DCPS3" | "DRPS" | "ERET"
+            | "HLT" | "HVC" | "SMC" | "SYS"
+        ) {
             self.fb.emit_barrier()
             return Ok(true)
         }
@@ -175,9 +175,7 @@ impl Arm64Lower {
         }
 
         // ---- 1b. Bitfield (`BFI*`/`BFXIL*`/`SBFIZ*`/`UBFIZ*`), Cond (`CSETMW`/`CINCW`/`CINV*`/`CNEGW`) & 128b FP (`FMOVQ*`/`FLDPQ*`/`FSTPQ*`) ----
-        if mn == "BFI" || mn == "BFIW" || mn == "BFXIL" || mn == "BFXILW"
-            || mn == "SBFIZ" || mn == "SBFIZW" || mn == "UBFIZ" || mn == "UBFIZW"
-        {
+        if mn.match("BFI" | "BFIW" | "BFXIL" | "BFXILW" | "SBFIZ" | "SBFIZW" | "UBFIZ" | "UBFIZW") {
             if nops != 4 || ops[3].kind != core.OperandKind.Reg {
                 return Err(core.P9Error.lower(self.ctx.file_name, line, mn, f"{mn} requires $lsb, Rn, $width, Rd"))
             }
@@ -226,7 +224,7 @@ impl Arm64Lower {
             discard self.write_gpr(ops[3].reg, res)?
             return Ok(true)
         }
-        if mn == "CSETMW" || mn == "CINCW" || mn == "CINV" || mn == "CINVW" || mn == "CNEGW" {
+        if mn.match("CSETMW" | "CINCW" | "CINV" | "CINVW" | "CNEGW") {
             let is32 = mn.ends_with("W")
             let cond_i1 = self.eval_cond(ops[0].reg, line, mn)?
             let dst_reg = ops[nops - 1].reg
@@ -251,7 +249,7 @@ impl Arm64Lower {
             discard self.write_gpr(dst_reg, res)?
             return Ok(true)
         }
-        if mn == "FMOVQ" || mn == "FMOVQ.P" || mn == "FMOVQ.W" {
+        if mn.match("FMOVQ" | "FMOVQ.P" | "FMOVQ.W") {
             if nops != 2 { return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FMOVQ requires 2 operands")) }
             let is_p = mn.ends_with(".P")
             let is_w = mn.ends_with(".W")
@@ -285,7 +283,7 @@ impl Arm64Lower {
                 return Ok(true)
             }
         }
-        if mn == "FLDPQ" || mn == "FLDPQ.P" || mn == "FLDPQ.W" {
+        if mn.match("FLDPQ" | "FLDPQ.P" | "FLDPQ.W") {
             if nops != 2 || ops[1].kind != core.OperandKind.RegPair {
                 return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FLDPQ expects mem, (F1, F2)"))
             }
@@ -311,7 +309,7 @@ impl Arm64Lower {
             }
             return Ok(true)
         }
-        if mn == "FSTPQ" || mn == "FSTPQ.P" || mn == "FSTPQ.W" {
+        if mn.match("FSTPQ" | "FSTPQ.P" | "FSTPQ.W") {
             if nops != 2 || ops[0].kind != core.OperandKind.RegPair {
                 return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FSTPQ expects (F1, F2), mem"))
             }
@@ -334,7 +332,7 @@ impl Arm64Lower {
         }
 
         // ---- 2. 32-Bit & FP Register Pairs (`LDPW`/`STPW`, `FLDPD`/`FSTPD` + `.P`/`.W`) ----
-        if mn == "LDPW" || mn == "LDPW.P" || mn == "LDPW.W" {
+        if mn.match("LDPW" | "LDPW.P" | "LDPW.W") {
             if nops != 2 || ops[1].kind != core.OperandKind.RegPair {
                 return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "LDPW expects mem, (R1, R2)"))
             }
@@ -346,7 +344,7 @@ impl Arm64Lower {
             discard self.write_gpr(ops[1].reg2, v2)?
             return Ok(true)
         }
-        if mn == "STPW" || mn == "STPW.P" || mn == "STPW.W" {
+        if mn.match("STPW" | "STPW.P" | "STPW.W") {
             if nops != 2 || ops[0].kind != core.OperandKind.RegPair {
                 return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "STPW expects (R1, R2), mem"))
             }
@@ -358,7 +356,7 @@ impl Arm64Lower {
             self.fb.store_mem_i64(v_e44, v2, 4)
             return Ok(true)
         }
-        if mn == "FLDPD" || mn == "FLDPD.P" || mn == "FLDPD.W" {
+        if mn.match("FLDPD" | "FLDPD.P" | "FLDPD.W") {
             if nops != 2 || ops[1].kind != core.OperandKind.RegPair {
                 return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FLDPD expects mem, (F1, F2)"))
             }
@@ -370,7 +368,7 @@ impl Arm64Lower {
             discard self.write_fp(ops[1].reg2, v2)?
             return Ok(true)
         }
-        if mn == "FSTPD" || mn == "FSTPD.P" || mn == "FSTPD.W" {
+        if mn.match("FSTPD" | "FSTPD.P" | "FSTPD.W") {
             if nops != 2 || ops[0].kind != core.OperandKind.RegPair {
                 return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FSTPD expects (F1, F2), mem"))
             }
@@ -496,7 +494,7 @@ impl Arm64Lower {
         }
 
         // ---- 4. Extended Scalar Floating-Point ----
-        if mn == "FMADDD" || mn == "FMSUBD" || mn == "FNMSUBD" {
+        if mn.match("FMADDD" | "FMSUBD" | "FNMSUBD") {
             // Plan 9 ARM64:
             //   `FMADDD  Fm, Fa, Fn, Fd` => Fd = Fa + Fm*Fn
             //   `FMSUBD  Fm, Fa, Fn, Fd` => Fd = Fa - Fm*Fn
@@ -567,7 +565,7 @@ impl Arm64Lower {
             discard self.write_fp(ops[1].reg, v_e68)?
             return Ok(true)
         }
-        if mn == "FRINTMD" || mn == "FRINTPD" || mn == "FRINTZD" {
+        if mn.match("FRINTMD" | "FRINTPD" | "FRINTZD") {
             if nops != 2 { return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FRINT*D requires Fs, Fd")) }
             let s = self.read_fp(ops[0].reg)?
             let intr = match mn { "FRINTMD" => "ffloor", "FRINTPD" => "fceil", _ => "ftrunc" }
@@ -634,7 +632,7 @@ impl Arm64Lower {
         }
 
         // ---- 6. Extended NEON Vector Instructions (Inline Bit-Exact!) ----
-        if mn == "VMOVS" || mn == "VMOVD" || mn == "VMOVQ" {
+        if mn.match("VMOVS" | "VMOVD" | "VMOVQ") {
             if mn == "VMOVQ" && nops == 3 {
                 let lo = self.fb.const_i64(ops[0].imm)
                 let hi = self.fb.const_i64(ops[1].imm)
@@ -752,7 +750,7 @@ impl Arm64Lower {
             discard self.write_vec(ops[3].reg, r0, r1)?
             return Ok(true)
         }
-        if mn == "VSHL" || mn == "VUSHR" || mn == "VSRI" {
+        if mn.match("VSHL" | "VUSHR" | "VSRI") {
             if nops != 3 {
                 return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VSHL/VUSHR/VSRI requires 3 ops"))
             }
@@ -939,7 +937,7 @@ impl Arm64Lower {
             discard self.write_vec(ops[1].reg, r, v_e129)?
             return Ok(true)
         }
-        if mn == "AESE" || mn == "AESD" || mn == "AESMC" || mn == "AESIMC" {
+        if mn.match("AESE" | "AESD" | "AESMC" | "AESIMC") {
             if nops != 2 { return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "AES op requires 2 vec ops")) }
             let (s0, s1) = self.read_vec(ops[0].reg)?
             let (d0, d1) = self.read_vec(ops[1].reg)?
@@ -959,10 +957,10 @@ impl Arm64Lower {
             let y = if mn == "VPMULL2" { b1 } else { b0 }
             return self.emit_vec_crypto_call("__p9ir_clmul64", [x, y], ops[2].reg, mb)
         }
-        if mn == "SHA1C" || mn == "SHA1P" || mn == "SHA1M" || mn == "SHA1SU0" || mn == "SHA1SU1"
-            || mn == "SHA256H" || mn == "SHA256H2" || mn == "SHA256SU0" || mn == "SHA256SU1"
-            || mn == "SHA512H" || mn == "SHA512H2" || mn == "SHA512SU0" || mn == "SHA512SU1"
-        {
+        if mn.match(
+            "SHA1C" | "SHA1P" | "SHA1M" | "SHA1SU0" | "SHA1SU1" | "SHA256H" | "SHA256H2"
+            | "SHA256SU0" | "SHA256SU1" | "SHA512H" | "SHA512H2" | "SHA512SU0" | "SHA512SU1"
+        ) {
             if nops < 2 || nops > 3 {
                 return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "SHA op requires 2 or 3 vec ops"))
             }
@@ -977,9 +975,10 @@ impl Arm64Lower {
             }
             return self.emit_vec_crypto_call(f"__p9ir_arm64_{mn}", args, dst_reg, mb)
         }
-        if mn == "CRC32B" || mn == "CRC32H" || mn == "CRC32W" || mn == "CRC32X"
-            || mn == "CRC32CB" || mn == "CRC32CH" || mn == "CRC32CW" || mn == "CRC32CX"
-        {
+        if mn.match(
+            "CRC32B" | "CRC32H" | "CRC32W" | "CRC32X" | "CRC32CB" | "CRC32CH" | "CRC32CW"
+            | "CRC32CX"
+        ) {
             if nops < 2 || nops > 3 {
                 return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "CRC32 requires 2 or 3 operands"))
             }

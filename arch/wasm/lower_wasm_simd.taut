@@ -405,7 +405,7 @@ impl WasmLower {
             self.push_v128(lo, hi)
             return Ok(true)
         }
-        if suf == "ExtractLane" || suf == "ExtractLaneS" || suf == "ExtractLaneU" {
+        if suf.match("ExtractLane" | "ExtractLaneS" | "ExtractLaneU") {
             let (lo, hi) = self.pop_v128()
             let lane = if nops >= 1 { ops[0].imm & (nlanes - 1) } else { 0 }
             let raw = self.v128_get_lane(lo, hi, lane_bits, lane, suf == "ExtractLaneS")
@@ -857,7 +857,7 @@ impl WasmLower {
         }
 
         // ---- Unary: Abs / Neg / Popcnt ----
-        if suf == "Abs" || suf == "Neg" || suf == "Popcnt" {
+        if suf.match("Abs" | "Neg" | "Popcnt") {
             let (lo, hi) = self.pop_v128()
             var out List[KirValId] = []
             var i = 0
@@ -881,7 +881,7 @@ impl WasmLower {
         }
 
         // ---- Shifts: Shl / ShrS / ShrU ----
-        if suf == "Shl" || suf == "ShrS" || suf == "ShrU" {
+        if suf.match("Shl" | "ShrS" | "ShrU") {
             let cnt = self.pop_scalar()
             let (lo, hi) = self.pop_v128()
             let sh = self.fb.and_i64_imm(cnt, lane_bits - 1)
@@ -903,11 +903,10 @@ impl WasmLower {
         }
 
         // ---- Binary Arithmetic, Saturating, Min/Max, AvgrU, Q15MulrSatS ----
-        if suf == "Add" || suf == "Sub" || suf == "Mul"
-            || suf == "AddSatS" || suf == "AddSatU" || suf == "SubSatS" || suf == "SubSatU"
-            || suf == "MinS" || suf == "MinU" || suf == "MaxS" || suf == "MaxU"
-            || suf == "AvgrU" || suf == "Q15MulrSatS" || suf == "RelaxedQ15MulrS"
-        {
+        if suf.match(
+            "Add" | "Sub" | "Mul" | "AddSatS" | "AddSatU" | "SubSatS" | "SubSatU" | "MinS" | "MinU"
+            | "MaxS" | "MaxU" | "AvgrU" | "Q15MulrSatS" | "RelaxedQ15MulrS"
+        ) {
             let (b_lo, b_hi) = self.pop_v128()
             let (a_lo, a_hi) = self.pop_v128()
             let is_s = suf.ends_with("S")
@@ -965,9 +964,7 @@ impl WasmLower {
         }
 
         // ---- Integer Comparisons: Eq / Ne / Lt* / Gt* / Le* / Ge* ----
-        if suf == "Eq" || suf == "Ne" || suf == "LtS" || suf == "LtU" || suf == "GtS"
-            || suf == "GtU" || suf == "LeS" || suf == "LeU" || suf == "GeS" || suf == "GeU"
-        {
+        if suf.match("Eq" | "Ne" | "LtS" | "LtU" | "GtS" | "GtU" | "LeS" | "LeU" | "GeS" | "GeU") {
             let (b_lo, b_hi) = self.pop_v128()
             let (a_lo, a_hi) = self.pop_v128()
             let is_s = suf.ends_with("S")

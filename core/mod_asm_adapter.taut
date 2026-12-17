@@ -152,7 +152,7 @@ pure fn adapt_data_val_kind(vk Int) DataValKind {
 
 /// Identifies standard Plan 9 register names across all 6 supported architectures via `kova.mod_asm`.
 pub pure fn is_likely_reg_name(s Text) Bool {
-    if s == "FP" || s == "SB" || s == "SP" || s == "PC" || s == "TLS" || s == "FS" || s == "GS" {
+    if s.match("FP" | "SB" | "SP" | "PC" | "TLS" | "FS" | "GS") {
         return true
     }
     let (ok_a64, _, _, _) = kasm.parse_plan9_a64_reg(s, 8)
@@ -263,7 +263,7 @@ impl AsmFile {
                         if has_cur {
                             let ins = it.inst
                             let pref = ins.prefix
-                            if pref == "REP" || pref == "REPN" || pref == "REPE" || pref == "REPNE" {
+                            if pref.match("REP" | "REPN" | "REPE" | "REPNE") {
                                 cur_td.items.push(AsmItem.make_inst(AsmInst {
                                             mnemonic = pref,
                                             operands = [],

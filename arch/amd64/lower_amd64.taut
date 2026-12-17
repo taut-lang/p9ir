@@ -89,7 +89,7 @@ impl Amd64Lower {
     }
 
     fn read_gpr(inout self, name Text, op_width Int, line LineNo, mn Text) Result[KirValId, P9Error] {
-        if name == "TLS" || name == "FS" || name == "GS" {
+        if name.match("TLS" | "FS" | "GS") {
             return Ok(self.fb.load_slot_i64(self.tls_slot))
         }
         let info = Amd64RegInfo.parse(name)
@@ -101,7 +101,7 @@ impl Amd64Lower {
     }
 
     fn write_gpr(inout self, name Text, op_width Int, val KirValId, line LineNo, mn Text) Result[Bool, P9Error] {
-        if name == "TLS" || name == "FS" || name == "GS" {
+        if name.match("TLS" | "FS" | "GS") {
             self.fb.store_slot_i64(self.tls_slot, val)
             return Ok(true)
         }
@@ -207,9 +207,10 @@ impl Amd64Lower {
     }
 
     pure fn is_mem_op(self, op Operand) Bool {
-        op.kind == OperandKind.Mem || op.kind == OperandKind.FpSlot
-            || op.kind == OperandKind.SpSlot || op.kind == OperandKind.SymRef
-            || op.kind == OperandKind.TlsMem
+        op.kind.match(
+            OperandKind.Mem | OperandKind.FpSlot | OperandKind.SpSlot | OperandKind.SymRef
+            | OperandKind.TlsMem
+        )
     }
 
     fn read_op(inout self, op Operand, width Int, line LineNo, mn Text) Result[KirValId, P9Error] {
@@ -494,10 +495,7 @@ impl Amd64Lower {
     }
 
     fn get_fallthrough_bb(self, cur_idx InstrIdx) KirBlockId {
-        match self.inst_to_bb.get(cur_idx.next()) {
-            Some(bb) => bb
-            None => self.fb.cur_bb
-        }
+        self.inst_to_bb.get(cur_idx.next()) ?? self.fb.cur_bb
     }
 
     fn emit_epilogue_ret(inout self) {
@@ -545,13 +543,13 @@ impl Amd64Lower {
         let nops = len(ops)
         let line = ins.line
 
-        if mn == "PCALIGN" || mn == "NOP" || mn == "NOOP" || mn == "FUNCDATA" || mn == "PCDATA"
-            || mn == "CLD" || mn == "VZEROUPPER"
-            || mn == "PREFETCHT0" || mn == "PREFETCHT1" || mn == "PREFETCHT2" || mn == "PREFETCHNTA"
-        {
+        if mn.match(
+            "PCALIGN" | "NOP" | "NOOP" | "FUNCDATA" | "PCDATA" | "CLD" | "VZEROUPPER" | "PREFETCHT0"
+            | "PREFETCHT1" | "PREFETCHT2" | "PREFETCHNTA"
+        ) {
             return Ok(true)
         }
-        if mn == "MFENCE" || mn == "LFENCE" || mn == "SFENCE" {
+        if mn.match("MFENCE" | "LFENCE" | "SFENCE") {
             self.fb.emit_barrier()
             return Ok(true)
         }
@@ -559,7 +557,7 @@ impl Amd64Lower {
             self.fb.emit_pause()
             return Ok(true)
         }
-        if mn == "BYTE" || mn == "WORD" || mn == "LONG" || mn == "QUAD" {
+        if mn.match("BYTE" | "WORD" | "LONG" | "QUAD") {
             // Raw x86 hint/padding byte passthrough (emits non-eliminable barrier/nop safely on x64)
             self.fb.emit_nop()
             return Ok(true)
@@ -603,7 +601,7 @@ impl Amd64Lower {
         }
 
         // ---- 1. Data Movement (`MOVQ`/`MOVL`/`MOVW`/`MOVB`, sign/zero-extending `MOV*ZX`/`MOV*SX`, `LEAQ`, `PUSHQ`/`POPQ`, `CQO`) ----
-        if mn == "MOVQ" || mn == "MOVL" || mn == "MOVW" || mn == "MOVB" || mn == "MOVD" {
+        if mn.match("MOVQ" | "MOVL" | "MOVW" | "MOVB" | "MOVD") {
             if nops != 2 {
                 return Err(P9Error.lower(self.ctx.file_name, line, mn, "MOV requires 2 operands"))
             }
@@ -651,9 +649,10 @@ impl Amd64Lower {
             discard self.write_op(dst, w, val, line, mn)?
             return Ok(true)
         }
-        if mn == "MOVBQZX" || mn == "MOVBLZX" || mn == "MOVWLZX" || mn == "MOVWQZX" || mn == "MOVLQZX"
-            || mn == "MOVBQSX" || mn == "MOVBLSX" || mn == "MOVWQSX" || mn == "MOVWLSX" || mn == "MOVLQSX"
-        {
+        if mn.match(
+            "MOVBQZX" | "MOVBLZX" | "MOVWLZX" | "MOVWQZX" | "MOVLQZX" | "MOVBQSX" | "MOVBLSX"
+            | "MOVWQSX" | "MOVWLSX" | "MOVLQSX"
+        ) {
             if nops != 2 {
                 return Err(P9Error.lower(self.ctx.file_name, line, mn, "extending MOV requires 2 operands"))
             }
@@ -706,7 +705,7 @@ impl Amd64Lower {
         }
 
         // ---- 2. Atomics (`CMPXCHG*`, `XADD*`, `XCHG*`, `LOCK AND*`/`OR*`) ----
-        if mn == "CMPXCHGQ" || mn == "CMPXCHGL" || mn == "CMPXCHGW" || mn == "CMPXCHGB" {
+        if mn.match("CMPXCHGQ" | "CMPXCHGL" | "CMPXCHGW" | "CMPXCHGB") {
             if nops != 2 {
                 return Err(P9Error.lower(self.ctx.file_name, line, mn, "CMPXCHG requires desired, mem"))
             }
@@ -721,7 +720,7 @@ impl Amd64Lower {
             self.write_gpr_idx(0, w, false, old)
             return Ok(true)
         }
-        if mn == "XADDQ" || mn == "XADDL" || mn == "XADDW" || mn == "XADDB" {
+        if mn.match("XADDQ" | "XADDL" | "XADDW" | "XADDB") {
             if nops != 2 {
                 return Err(P9Error.lower(self.ctx.file_name, line, mn, "XADD requires reg, mem"))
             }
@@ -732,7 +731,7 @@ impl Amd64Lower {
             discard self.write_op(ops[0], w, old, line, mn)?
             return Ok(true)
         }
-        if mn == "XCHGQ" || mn == "XCHGL" || mn == "XCHGW" || mn == "XCHGB" {
+        if mn.match("XCHGQ" | "XCHGL" | "XCHGW" | "XCHGB") {
             if nops != 2 {
                 return Err(P9Error.lower(self.ctx.file_name, line, mn, "XCHG requires 2 operands"))
             }
@@ -757,7 +756,7 @@ impl Amd64Lower {
             discard self.write_op(ops[1], w, a, line, mn)?
             return Ok(true)
         }
-        if ins.has_lock && (mn == "ANDQ" || mn == "ANDL" || mn == "ANDB" || mn == "ORQ" || mn == "ORL" || mn == "ORB") {
+        if ins.has_lock && mn.match("ANDQ" | "ANDL" | "ANDB" | "ORQ" | "ORL" | "ORB") {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "LOCK AND/OR requires 2 operands")) }
             let w = amd64_op_width(mn)
             let v = self.read_op(ops[0], w, line, mn)?
@@ -768,14 +767,11 @@ impl Amd64Lower {
         }
 
         // ---- 3. ALU Arithmetic & Bitwise ----
-        if mn == "ADDQ" || mn == "ADDL" || mn == "ADDW" || mn == "ADDB"
-            || mn == "ADCQ" || mn == "ADCL" || mn == "ADCW" || mn == "ADCB"
-            || mn == "SUBQ" || mn == "SUBL" || mn == "SUBW" || mn == "SUBB"
-            || mn == "SBBQ" || mn == "SBBL" || mn == "SBBW" || mn == "SBBB"
-            || mn == "ANDQ" || mn == "ANDL" || mn == "ANDW" || mn == "ANDB"
-            || mn == "ORQ" || mn == "ORL" || mn == "ORW" || mn == "ORB"
-            || mn == "XORQ" || mn == "XORL" || mn == "XORW" || mn == "XORB"
-        {
+        if mn.match(
+            "ADDQ" | "ADDL" | "ADDW" | "ADDB" | "ADCQ" | "ADCL" | "ADCW" | "ADCB" | "SUBQ" | "SUBL"
+            | "SUBW" | "SUBB" | "SBBQ" | "SBBL" | "SBBW" | "SBBB" | "ANDQ" | "ANDL" | "ANDW"
+            | "ANDB" | "ORQ" | "ORL" | "ORW" | "ORB" | "XORQ" | "XORL" | "XORW" | "XORB"
+        ) {
             if nops != 2 {
                 return Err(P9Error.lower(self.ctx.file_name, line, mn, "ALU binary op requires 2 operands"))
             }
@@ -806,9 +802,7 @@ impl Amd64Lower {
             discard self.write_op(ops[1], w, res, line, mn)?
             return Ok(true)
         }
-        if mn == "INCQ" || mn == "INCL" || mn == "DECQ" || mn == "DECL"
-            || mn == "NEGQ" || mn == "NEGL" || mn == "NOTQ" || mn == "NOTL"
-        {
+        if mn.match("INCQ" | "INCL" | "DECQ" | "DECL" | "NEGQ" | "NEGL" | "NOTQ" | "NOTL") {
             if nops != 1 {
                 return Err(P9Error.lower(self.ctx.file_name, line, mn, "unary ALU op requires 1 operand"))
             }
@@ -923,13 +917,9 @@ impl Amd64Lower {
         }
 
         // ---- 4. Shifts, Rotates & Bit-Manipulation ----
-        if mn == "SHLQ" || mn == "SHLL" || mn == "SHRQ" || mn == "SHRL"
-            || mn == "SARQ" || mn == "SARL" || mn == "ROLQ" || mn == "ROLL"
-            || mn == "RORQ" || mn == "RORL"
-        {
+        if mn.match("SHLQ" | "SHLL" | "SHRQ" | "SHRL" | "SARQ" | "SARL" | "ROLQ" | "ROLL" | "RORQ" | "RORL") {
             if nops == 2 && ops[1].kind == OperandKind.RegPair
-                && (mn == "SHLQ" || mn == "SHRQ" || mn == "SHLL" || mn == "SHRL")
-            {
+                && mn.match("SHLQ" | "SHRQ" | "SHLL" | "SHRL") {
                 // Plan 9 legacy colon double-precision shift: `SHLL CX, dst:src`
                 let w = amd64_op_width(mn)
                 let bits = if w == 4 { 32 } else { 64 }
@@ -958,7 +948,7 @@ impl Amd64Lower {
                 discard self.write_gpr(ops[1].reg, w, res, line, mn)?
                 return Ok(true)
             }
-            if nops == 3 && (mn == "SHLQ" || mn == "SHRQ" || mn == "SHLL" || mn == "SHRL") {
+            if nops == 3 && mn.match("SHLQ" | "SHRQ" | "SHLL" | "SHRL") {
                 // Plan 9 AMD64 3-operand double-precision shift (`SHLD` / `SHRD`):
                 // `SHLQ count, src, dst` => `(dst << c) | (src >>u (64 - c))` (if c != 0 else dst)
                 // `SHRQ count, src, dst` => `(dst >>u c) | (src << (64 - c))` (if c != 0 else dst)
@@ -1052,10 +1042,10 @@ impl Amd64Lower {
             discard self.write_op(ops[0], w, r, line, mn)?
             return Ok(true)
         }
-        if mn == "BSFQ" || mn == "BSFL" || mn == "TZCNTQ" || mn == "TZCNTL"
-            || mn == "BSRQ" || mn == "BSRL" || mn == "LZCNTQ" || mn == "LZCNTL"
-            || mn == "POPCNTQ" || mn == "POPCNTL"
-        {
+        if mn.match(
+            "BSFQ" | "BSFL" | "TZCNTQ" | "TZCNTL" | "BSRQ" | "BSRL" | "LZCNTQ" | "LZCNTL"
+            | "POPCNTQ" | "POPCNTL"
+        ) {
             if nops != 2 {
                 return Err(P9Error.lower(self.ctx.file_name, line, mn, "bit-scan/popcnt requires 2 operands"))
             }
@@ -1112,7 +1102,7 @@ impl Amd64Lower {
         }
 
         // ---- 5. Compare, Test, SETcc, CMOVcc ----
-        if mn == "CMPQ" || mn == "CMPL" || mn == "CMPW" || mn == "CMPB" {
+        if mn.match("CMPQ" | "CMPL" | "CMPW" | "CMPB") {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "CMP requires 2 operands")) }
             let w = amd64_op_width(mn)
             // Plan 9 AMD64: `CMPQ a, b` computes `a - b`!
@@ -1121,7 +1111,7 @@ impl Amd64Lower {
             discard self.set_flags_sub(a, b, false, w)
             return Ok(true)
         }
-        if mn == "TESTQ" || mn == "TESTL" || mn == "TESTW" || mn == "TESTB" {
+        if mn.match("TESTQ" | "TESTL" | "TESTW" | "TESTB") {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "TEST requires 2 operands")) }
             let w = amd64_op_width(mn)
             let a = self.read_op(ops[0], w, line, mn)?
@@ -1166,8 +1156,7 @@ impl Amd64Lower {
                 self.emit_epilogue_ret()
                 return Ok(true)
             }
-            if target.kind == OperandKind.Mem || target.kind == OperandKind.SpSlot
-                || target.kind == OperandKind.FpSlot {
+            if target.kind.match(OperandKind.Mem | OperandKind.SpSlot | OperandKind.FpSlot) {
                 let addr = self.eval_mem_addr(target, line, mn)?
                 let fn_addr = self.fb.load_mem_i64(addr, if self.is_32bit { 4 } else { 8 }, false)
                 let r = self.fb.emit_call_indirect(KirTy.I64, fn_addr, [])

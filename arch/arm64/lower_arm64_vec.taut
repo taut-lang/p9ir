@@ -121,10 +121,8 @@ impl Arm64Lower {
             let dst = ops[1]
             let src_fp = src.kind == core.OperandKind.Reg && core.Arm64FpId.parse(src.reg).is_valid()
             let dst_fp = dst.kind == core.OperandKind.Reg && core.Arm64FpId.parse(dst.reg).is_valid()
-            let src_mem = src.kind == core.OperandKind.Mem || src.kind == core.OperandKind.FpSlot
-                || src.kind == core.OperandKind.SpSlot
-            let dst_mem = dst.kind == core.OperandKind.Mem || dst.kind == core.OperandKind.FpSlot
-                || dst.kind == core.OperandKind.SpSlot
+            let src_mem = src.kind.match(core.OperandKind.Mem | core.OperandKind.FpSlot | core.OperandKind.SpSlot)
+            let dst_mem = dst.kind.match(core.OperandKind.Mem | core.OperandKind.FpSlot | core.OperandKind.SpSlot)
 
             if src_mem && dst_fp {
                 let addr = self.eval_mem_addr(src, false, false, line, mn)?
@@ -164,7 +162,7 @@ impl Arm64Lower {
                 return Ok(true)
             }
         }
-        if mn == "FADDD" || mn == "FSUBD" || mn == "FMULD" || mn == "FDIVD" {
+        if mn.match("FADDD" | "FSUBD" | "FMULD" | "FDIVD") {
             if nops < 2 || nops > 3 || ops[nops - 1].kind != core.OperandKind.Reg {
                 return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FP binop requires 2 or 3 operands"))
             }
@@ -175,7 +173,7 @@ impl Arm64Lower {
             discard self.write_fp(ops[nops - 1].reg, res)?
             return Ok(true)
         }
-        if mn == "FSQRTD" || mn == "FNEGD" || mn == "FABSD" {
+        if mn.match("FSQRTD" | "FNEGD" | "FABSD") {
             if nops != 2 || ops[0].kind != core.OperandKind.Reg || ops[1].kind != core.OperandKind.Reg {
                 return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FP unary op requires 2 FP regs"))
             }
@@ -415,7 +413,7 @@ impl Arm64Lower {
                 return Ok(true)
             }
         }
-        if mn == "VAND" || mn == "VORR" || mn == "VEOR" {
+        if mn.match("VAND" | "VORR" | "VEOR") {
             if nops != 3 {
                 return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "VAND/VORR/VEOR requires 3 operands"))
             }
