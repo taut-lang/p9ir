@@ -4,13 +4,13 @@ version = 1
 [[package]]
 name = "kova"
 version = "1.3.4"
-source = "git:https://github.com/taut-lang/kova.git#419551d921974b82eb7eeb6308357d917589fe5e"
-sha256 = "4399b989356d34ad532d480bf290cbeaeb74784f791c0ae0ee03365727f13a5c"
+source = "git:https://github.com/taut-lang/kova.git#8a5ff0d2618a1023035572d0f1ed74321c2f485d"
+sha256 = "93b9774eec70fd57dcac864ed556b62eb8913c52747d35e76fd7d846c8c65142"
 
 [[package]]
 name = "p9ir"
 version = "0.4.0"
 source = "path:."
-sha256 = "8e8e4b223aa132ad4c831609e740d94a6a4a7db779cce56a2e6122e0aab2b42e"
+sha256 = "13ea7cd79060aeaeccc82cb01f33b2bff3ae79f0488d16aeeecf25ca86900bbc"
 dependencies = ["kova"]
 

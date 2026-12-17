@@ -84,7 +84,7 @@ impl Amd64Lower {
                 return Ok(true)
             }
         }
-        if mn == "ADDSD" || mn == "SUBSD" || mn == "MULSD" || mn == "DIVSD" {
+        if mn.match("ADDSD" | "SUBSD" | "MULSD" | "DIVSD") {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "SSE FP binop requires 2 operands")) }
             let s_lo = if ops[0].kind == OperandKind.Reg && Amd64VecId.parse_xmm(ops[0].reg).is_valid() {
                 let (lo, _) = self.read_xmm(ops[0].reg, line, mn)?
@@ -101,7 +101,7 @@ impl Amd64Lower {
             discard self.write_xmm(ops[1].reg, res, d_hi, line, mn)?
             return Ok(true)
         }
-        if mn == "ADDSS" || mn == "SUBSS" || mn == "MULSS" || mn == "DIVSS" {
+        if mn.match("ADDSS" | "SUBSS" | "MULSS" | "DIVSS") {
             if nops != 2 {
                 return Err(P9Error.lower(self.ctx.file_name, line, mn, "SSE f32 binop requires 2 operands"))
             }
@@ -159,7 +159,7 @@ impl Amd64Lower {
             self.fb.store_slot_i64(self.flag_of, z0)
             return Ok(true)
         }
-        if mn == "MOVOU" || mn == "MOVOA" || mn == "MOVO" || mn == "MOVDQU" || mn == "MOVDQA" {
+        if mn.match("MOVOU" | "MOVOA" | "MOVO" | "MOVDQU" | "MOVDQA") {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "MOVOU requires 2 operands")) }
             let dst_xmm = ops[1].kind == OperandKind.Reg && Amd64VecId.parse_xmm(ops[1].reg).is_valid()
             let src_xmm = ops[0].kind == OperandKind.Reg && Amd64VecId.parse_xmm(ops[0].reg).is_valid()
@@ -185,7 +185,7 @@ impl Amd64Lower {
                 return Ok(true)
             }
         }
-        if mn == "PXOR" || mn == "PAND" || mn == "POR" {
+        if mn.match("PXOR" | "PAND" | "POR") {
             if nops != 2 {
                 return Err(P9Error.lower(self.ctx.file_name, line, mn, "PXOR/PAND/POR requires 2 operands"))
             }
@@ -213,7 +213,7 @@ impl Amd64Lower {
             discard self.write_xmm(ops[1].reg, r_lo, r_hi, line, mn)?
             return Ok(true)
         }
-        if mn == "PADDD" || mn == "PADDL" || mn == "PSUBL" {
+        if mn.match("PADDD" | "PADDL" | "PSUBL") {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "PADDL/PSUBL requires 2 operands")) }
             let s = self.read_vec_qwords(ops[0], 2, line, mn)?
             let (s_lo, s_hi) = (s[0], s[1])
@@ -464,7 +464,7 @@ impl Amd64Lower {
             self.fb.store_slot_i64(self.gpr_slots[0], r)
             return Ok(true)
         }
-        if target.kind == OperandKind.Mem || target.kind == OperandKind.SpSlot || target.kind == OperandKind.FpSlot {
+        if target.kind.match(OperandKind.Mem | OperandKind.SpSlot | OperandKind.FpSlot) {
             let addr = self.eval_mem_addr(target, line, mn)?
             let fn_addr = self.fb.load_mem_i64(addr, if self.is_32bit { 4 } else { 8 }, false)
             let r = self.fb.emit_call_indirect(KirTy.I64, fn_addr, [])

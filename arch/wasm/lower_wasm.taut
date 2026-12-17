@@ -347,7 +347,7 @@ impl WasmLower {
         let line = ins.line
 
         // ---- 0. Directives & Traps ----
-        if mn == "PCALIGN" || mn == "NOP" || mn == "Nop" || mn == "NOOP" || mn == "FUNCDATA" || mn == "PCDATA" {
+        if mn.match("PCALIGN" | "NOP" | "Nop" | "NOOP" | "FUNCDATA" | "PCDATA") {
             return Ok(true)
         }
         if mn == "UNDEF" || mn == "Unreachable" {
@@ -458,7 +458,7 @@ impl WasmLower {
             self.fb.switch_to(cont_bb)
             return Ok(true)
         }
-        if mn == "RET" || mn == "RETUNWIND" || mn == "RetUnwind" {
+        if mn.match("RET" | "RETUNWIND" | "RetUnwind") {
             self.emit_epilogue_ret(false)
             return Ok(true)
         }
@@ -479,7 +479,7 @@ impl WasmLower {
             }
             return Err(P9Error.lower(self.ctx.file_name, line, mn, "unsupported Wasm JMP target"))
         }
-        if mn == "Call" || mn == "CALL" || mn == "CallImport" || mn == "CALLNORESUME" || mn == "CallNoResume" {
+        if mn.match("Call" | "CALL" | "CallImport" | "CALLNORESUME" | "CallNoResume") {
             if nops == 0 {
                 // Go Wasm 0-operand `CALL`: pops function address from stack (indirect call!)
                 let fn_addr = self.pop_scalar()
@@ -541,7 +541,7 @@ impl WasmLower {
             discard self.pop_scalar()
             return Ok(true)
         }
-        if mn == "I32Const" || mn == "I64Const" || mn == "F32Const" || mn == "F64Const" {
+        if mn.match("I32Const" | "I64Const" | "F32Const" | "F64Const") {
             if nops != 1 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "Const requires 1 operand")) }
             let op = ops[0]
             let v = if op.kind == OperandKind.SymAddr {
@@ -560,7 +560,7 @@ impl WasmLower {
             self.push_scalar(v)
             return Ok(true)
         }
-        if mn == "MOVD" || mn == "MOVW" || mn == "MOVB" {
+        if mn.match("MOVD" | "MOVW" | "MOVB") {
             // Go Wasm pseudo-move `MOVD/MOVW/MOVB src, dst`
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "MOV requires 2 operands")) }
             let w = match mn { "MOVB" => 1, "MOVW" => 4, _ => 8 }
@@ -579,10 +579,11 @@ impl WasmLower {
         }
 
         // ---- 3. Linear Memory Load / Store / Bulk Memory ----
-        if mn == "I32Load" || mn == "I32Load8U" || mn == "I32Load8S" || mn == "I32Load16U" || mn == "I32Load16S"
-            || mn == "I64Load" || mn == "I64Load8U" || mn == "I64Load8S" || mn == "I64Load16U" || mn == "I64Load16S"
-            || mn == "I64Load32U" || mn == "I64Load32S" || mn == "F32Load" || mn == "F64Load"
-        {
+        if mn.match(
+            "I32Load" | "I32Load8U" | "I32Load8S" | "I32Load16U" | "I32Load16S" | "I64Load"
+            | "I64Load8U" | "I64Load8S" | "I64Load16U" | "I64Load16S" | "I64Load32U" | "I64Load32S"
+            | "F32Load" | "F64Load"
+        ) {
             let (width, is_signed, mask32) = match mn {
                 "I32Load8U" => (1, false, true)
                 "I32Load8S" => (1, true, true)
@@ -624,10 +625,10 @@ impl WasmLower {
             self.push_scalar(v)
             return Ok(true)
         }
-        if mn == "I32Store" || mn == "I32Store8" || mn == "I32Store16"
-            || mn == "I64Store" || mn == "I64Store8" || mn == "I64Store16" || mn == "I64Store32"
-            || mn == "F32Store" || mn == "F64Store"
-        {
+        if mn.match(
+            "I32Store" | "I32Store8" | "I32Store16" | "I64Store" | "I64Store8" | "I64Store16"
+            | "I64Store32" | "F32Store" | "F64Store"
+        ) {
             let width = match mn {
                 "I32Store8" | "I64Store8" => 1
                 "I32Store16" | "I64Store16" => 2
@@ -719,9 +720,7 @@ impl WasmLower {
             self.push_scalar(v_e35)
             return Ok(true)
         }
-        if mn == "I32Clz" || mn == "I32Ctz" || mn == "I32Popcnt"
-            || mn == "I64Clz" || mn == "I64Ctz" || mn == "I64Popcnt"
-        {
+        if mn.match("I32Clz" | "I32Ctz" | "I32Popcnt" | "I64Clz" | "I64Ctz" | "I64Popcnt") {
             let v = self.pop_scalar()
             let r = match mn {
                 "I32Clz" => self.fb.clz32_in_i64(v)
@@ -740,9 +739,8 @@ impl WasmLower {
         }
 
         // ---- 5. Scalar Floating-Point & Extended Scalar Ops (`F64*` / `F32*` / `I32Extend*` / `Memory*`) ----
-        if mn.starts_with("F64") || mn.starts_with("F32") || mn == "I64TruncF64S" || mn == "I64TruncF64U"
-            || mn == "I64ReinterpretF64"
-        {
+        if mn.starts_with("F64") || mn.starts_with("F32")
+            || mn.match("I64TruncF64S" | "I64TruncF64U" | "I64ReinterpretF64") {
             if self.lower_fp_op(mn) { return Ok(true) }
         }
         if self.lower_wasm_scalar_ext(mn) {

@@ -23,7 +23,7 @@
 import core.*
 
 pub pure fn is_x86_raw_directive(mn Text) Bool {
-    mn == "BYTE" || mn == "WORD" || mn == "LONG" || mn == "QUAD"
+    mn.match("BYTE" | "WORD" | "LONG" | "QUAD")
 }
 
 /// Append the little-endian bytes of a Plan 9 `BYTE`/`WORD`/`LONG`/`QUAD` directive into `out`.
@@ -135,7 +135,7 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
         discard rex_x
 
         // 3. VEX 2-byte (`0xC5`), VEX 3-byte (`0xC4`), EVEX 4-byte (`0x62`)
-        if op == 197 || op == 196 || op == 98 {
+        if op.match(197 | 196 | 98) {
             var map_id = 1 // 1=0F, 2=0F38, 3=0F3A
             var pp = 0     // 0=none, 1=66, 2=F3, 3=F2
             var v_len = 128
@@ -231,7 +231,7 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
                 continue
             }
             // AVX2 / AVX-512 Vector ops
-            if map_id == 1 && pp == 1 && (vop == 239 || vop == 219 || vop == 235 || vop == 254 || vop == 212) {
+            if map_id == 1 && pp == 1 && vop.match(239 | 219 | 235 | 254 | 212) {
                 let vmn = match vop {
                     239 => "VPXOR"
                     219 => "VPAND"
@@ -339,7 +339,7 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
             out.push(mk_x86_inst("INT", [Operand.make_imm(iv)], line, false))
             continue
         }
-        if op == 164 || op == 165 || op == 170 || op == 171 { // MOVSB/W/L/Q, STOSB/W/L/Q
+        if op.match(164 | 165 | 170 | 171) { // MOVSB/W/L/Q, STOSB/W/L/Q
             if has_f3 { out.push(mk_x86_inst("REP", [], line, false)) }
             let mn = if op == 164 { "MOVSB" }
             else if op == 165 { if rex_w { "MOVSQ" } else if has_66 { "MOVSW" } else { "MOVSL" } }
@@ -355,7 +355,7 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
             continue
         }
         // 1-byte ALU/MOV reg, reg: ADD(01), OR(09), AND(21), SUB(29), XOR(31), CMP(39), MOV(89)
-        if op == 1 || op == 9 || op == 33 || op == 41 || op == 49 || op == 57 || op == 137 {
+        if op.match(1 | 9 | 33 | 41 | 49 | 57 | 137) {
             let (ok_rm, reg_i, rm_i) = decode_modrm_reg_only(bytes, pos, rex_r, rex_b)
             if !ok_rm { return None }
             pos += 1
@@ -437,7 +437,7 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
                 continue
             }
             // Bit scan / POPCNT / LZCNT / TZCNT (0F B8 / 0F BC / 0F BD)
-            if op2 == 184 || op2 == 188 || op2 == 189 {
+            if op2.match(184 | 188 | 189) {
                 let (ok_rm, reg_i, rm_i) = decode_modrm_reg_only(bytes, pos, rex_r, rex_b)
                 if !ok_rm { return None }
                 pos += 1
@@ -449,7 +449,7 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
                 continue
             }
             // SSE2 PXOR(EF)/PAND(DB)/POR(EB)
-            if has_66 && (op2 == 239 || op2 == 219 || op2 == 235) {
+            if has_66 && op2.match(239 | 219 | 235) {
                 let (ok_rm, reg_i, rm_i) = decode_modrm_reg_only(bytes, pos, rex_r, rex_b)
                 if !ok_rm { return None }
                 pos += 1

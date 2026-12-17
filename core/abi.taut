@@ -292,7 +292,7 @@ impl Amd64VecId {
     {
         if name.len() >= 2 {
             let b0 = name.byte_at(0)
-            if b0 == 88 || b0 == 89 || b0 == 90 {
+            if b0.match(88 | 89 | 90) {
                 let idx = parse_small_reg_num(name, 1, 31)
                 let r = Amd64VecId.from(idx)
                 return r
@@ -588,7 +588,7 @@ impl FpOff {
     pub pure fn is_valid_slot(self, size Int) Bool
         ensures result == (self.raw() >= 0 && (size == 1 || size == 2 || size == 4 || size == 8) && self.raw() <= MAX_FP_OFFSET - size)
     {
-        if size >= 1 && size <= 8 && (size == 1 || size == 2 || size == 4 || size == 8) {
+        if size >= 1 && size <= 8 && size.match(1 | 2 | 4 | 8) {
             self.raw() >= 0 && self.raw() <= MAX_FP_OFFSET - size
         } else {
             false
@@ -923,8 +923,7 @@ impl TextDecl {
                         if r2.is_valid() { written_regs.insert(r2) }
                     }
                 }
-                if ins.mnemonic == "BL" || ins.mnemonic == "CALL" || ins.mnemonic == "Call"
-                    || ins.mnemonic == "Return" {
+                if ins.mnemonic.match("BL" | "CALL" | "Call" | "Return") {
                     written_regs.insert(ret_reg_idx)
                     returns_val = true
                 }

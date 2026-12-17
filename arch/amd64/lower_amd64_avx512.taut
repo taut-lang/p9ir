@@ -121,7 +121,7 @@ impl Amd64Lower {
             self.fb.store_slot_i64(self.flag_cf, v_e25)
             return Ok(true)
         }
-        if mn == "CBW" || mn == "CWDE" || mn == "CDQE" || mn == "CWD" {
+        if mn.match("CBW" | "CWDE" | "CDQE" | "CWD") {
             if mn == "CBW" {
                 let al = self.read_gpr_idx(0, 1, false)
                 let v_e26 = self.fb.sext8_i64(al)
@@ -192,9 +192,7 @@ impl Amd64Lower {
             }
             return Ok(true)
         }
-        if mn == "INCW" || mn == "INCB" || mn == "DECW" || mn == "DECB"
-            || mn == "NEGW" || mn == "NEGB" || mn == "NOTW" || mn == "NOTB"
-        {
+        if mn.match("INCW" | "INCB" | "DECW" | "DECB" | "NEGW" | "NEGB" | "NOTW" | "NOTB") {
             if nops != 1 { return Err(P9Error.lower(self.ctx.file_name, line, mn, f"{mn} requires 1 operand")) }
             let w = if mn.ends_with("B") { 1 } else { 2 }
             let cur = self.read_op(ops[0], w, line, mn)?
@@ -217,7 +215,7 @@ impl Amd64Lower {
             discard self.write_op(ops[0], w, res, line, mn)?
             return Ok(true)
         }
-        if mn == "IMULW" || mn == "IMULB" || mn == "IMUL3W" || mn == "MULW" || mn == "MULB" {
+        if mn.match("IMULW" | "IMULB" | "IMUL3W" | "MULW" | "MULB") {
             let w = if mn.ends_with("B") { 1 } else { 2 }
             let is_signed = mn.starts_with("IMUL")
             if nops == 3 {
@@ -257,7 +255,7 @@ impl Amd64Lower {
             }
             return Ok(true)
         }
-        if mn == "DIVW" || mn == "IDIVW" || mn == "DIVB" || mn == "IDIVB" {
+        if mn.match("DIVW" | "IDIVW" | "DIVB" | "IDIVB") {
             let w = if mn.ends_with("B") { 1 } else { 2 }
             let is_s = mn.starts_with("IDIV")
             let d_raw = self.read_op(ops[0], w, line, mn)?
@@ -283,9 +281,7 @@ impl Amd64Lower {
             }
             return Ok(true)
         }
-        if mn == "RCLQ" || mn == "RCLL" || mn == "RCLW" || mn == "RCLB"
-            || mn == "RCRQ" || mn == "RCRL" || mn == "RCRW" || mn == "RCRB"
-        {
+        if mn.match("RCLQ" | "RCLL" | "RCLW" | "RCLB" | "RCRQ" | "RCRL" | "RCRW" | "RCRB") {
             let w = amd64_op_width(mn)
             let bits = w * 8
             let dst_op = if nops == 1 { ops[0] } else { ops[1] }
@@ -341,9 +337,7 @@ impl Amd64Lower {
             }
             return Ok(true)
         }
-        if mn == "CMPSB" || mn == "CMPSW" || mn == "CMPSL" || mn == "CMPSQ"
-            || mn == "LODSB" || mn == "LODSW" || mn == "LODSL" || mn == "LODSQ"
-        {
+        if mn.match("CMPSB" | "CMPSW" | "CMPSL" | "CMPSQ" | "LODSB" | "LODSW" | "LODSL" | "LODSQ") {
             let w = amd64_op_width(mn)
             let step = if self.df_is_neg { self.fb.const_i64(0 - w) } else { self.fb.const_i64(w) }
             let rep_mode = self.pending_rep
@@ -398,7 +392,7 @@ impl Amd64Lower {
         }
 
         // ---- 2. Exact Inline BMI1 / BMI2 / ADX (`PDEP`, `PEXT`, `BEXTR`, `BZHI`, `BLSI`, `BLSR`, `BLSMSK`, `MULXL`, `ADCXL`, `ADOXL`) ----
-        if mn == "PDEPQ" || mn == "PDEPL" || mn == "PEXTQ" || mn == "PEXTL" {
+        if mn.match("PDEPQ" | "PDEPL" | "PEXTQ" | "PEXTL") {
             if nops != 3 { return Err(P9Error.lower(self.ctx.file_name, line, mn, f"{mn} requires mask, src, dst")) }
             let w = if mn.ends_with("L") { 4 } else { 8 }
             let v_e82 = self.read_op(ops[0], w, line, mn)?
@@ -459,7 +453,7 @@ impl Amd64Lower {
             discard self.write_op(ops[2], w, res, line, mn)?
             return Ok(true)
         }
-        if mn == "BLSIQ" || mn == "BLSIL" || mn == "BLSRQ" || mn == "BLSRL" || mn == "BLSMSKQ" || mn == "BLSMSKL" {
+        if mn.match("BLSIQ" | "BLSIL" | "BLSRQ" | "BLSRL" | "BLSMSKQ" | "BLSMSKL") {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, f"{mn} requires src, dst")) }
             let w = if mn.ends_with("L") { 4 } else { 8 }
             let v_e99 = self.read_op(ops[0], w, line, mn)?
@@ -534,10 +528,10 @@ impl Amd64Lower {
             let out = if mn == "PUNPCKLQDQ" { [d[0], s[0]] } else { [d[1], s[1]] }
             return self.write_vec_qwords(ops[1], out, false, line, mn)
         }
-        if mn == "PUNPCKHBW" || mn == "PUNPCKLWL" || mn == "PUNPCKHWL"
-            || mn == "PACKSSWB" || mn == "PACKUSWB" || mn == "PACKSSDW" || mn == "PACKUSDW"
-            || mn == "PMADDWD" || mn == "PSADBW"
-        {
+        if mn.match(
+            "PUNPCKHBW" | "PUNPCKLWL" | "PUNPCKHWL" | "PACKSSWB" | "PACKUSWB" | "PACKSSDW"
+            | "PACKUSDW" | "PMADDWD" | "PSADBW"
+        ) {
             let s = self.read_vec_qwords(ops[0], 2, line, mn)?
             let d = self.read_vec_qwords(ops[1], 2, line, mn)?
             return self.emit_x86_crypto_call(f"__p9ir_x86_{mn}", [d[0], d[1], s[0], s[1]], ops[1], 2, mb, line, mn)
@@ -688,7 +682,7 @@ impl Amd64Lower {
         }
 
         // ---- 6. AVX-512 Bitmanip, Rotate, Align, Compress/Expand, VNNI/IFMA/VAES ----
-        if mn == "VPOPCNTW" || mn == "VPOPCNTD" || mn == "VPOPCNTQ" || mn == "VPLZCNTD" || mn == "VPLZCNTQ" {
+        if mn.match("VPOPCNTW" | "VPOPCNTD" | "VPOPCNTQ" | "VPLZCNTD" | "VPLZCNTQ") {
             let nq = amd64_vec_qwords(ops[1].reg)
             let s = self.read_vec_qwords(ops[0], nq, line, mn)?
             var out List[KirValId] = []
@@ -738,7 +732,7 @@ impl Amd64Lower {
             }
             return self.write_vec_qwords(ops[1], out, true, line, mn)
         }
-        if mn == "VPROLD" || mn == "VPROLQ" || mn == "VPRORD" || mn == "VPRORQ" {
+        if mn.match("VPROLD" | "VPROLQ" | "VPRORD" | "VPRORQ") {
             let imm = ops[0].imm
             let dst = ops[nops - 1]
             let nq = amd64_vec_qwords(dst.reg)
@@ -764,13 +758,11 @@ impl Amd64Lower {
             }
             return self.write_vec_qwords(dst, out, true, line, mn)
         }
-        if mn == "SHLW" || mn == "SHLB" || mn == "SHRW" || mn == "SHRB"
-            || mn == "SARW" || mn == "SARB" || mn == "ROLW" || mn == "ROLB"
-            || mn == "RORW" || mn == "RORB"
-            || mn == "SALQ" || mn == "SALL" || mn == "SALW" || mn == "SALB"
-            || mn == "SHLDQ" || mn == "SHLDL" || mn == "SHLDW"
-            || mn == "SHRDQ" || mn == "SHRDL" || mn == "SHRDW"
-        {
+        if mn.match(
+            "SHLW" | "SHLB" | "SHRW" | "SHRB" | "SARW" | "SARB" | "ROLW" | "ROLB" | "RORW" | "RORB"
+            | "SALQ" | "SALL" | "SALW" | "SALB" | "SHLDQ" | "SHLDL" | "SHLDW" | "SHRDQ" | "SHRDL"
+            | "SHRDW"
+        ) {
             let w = amd64_op_width(mn)
             let bits = w * 8
             if nops == 3 {
@@ -851,7 +843,7 @@ impl Amd64Lower {
             discard self.write_op(ops[1], w, res, line, mn)?
             return Ok(true)
         }
-        if mn == "BSFW" || mn == "BSRW" || mn == "TZCNTW" || mn == "LZCNTW" || mn == "POPCNTW" {
+        if mn.match("BSFW" | "BSRW" | "TZCNTW" | "LZCNTW" | "POPCNTW") {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, f"{mn} requires src, dst")) }
             let v_e177 = self.read_op(ops[0], 2, line, mn)?
             let src = self.fb.zext16_i64(v_e177)
@@ -885,12 +877,11 @@ impl Amd64Lower {
             }
             return Ok(true)
         }
-        if mn == "PCMPGTB" || mn == "PCMPGTW" || mn == "PCMPGTD" || mn == "PCMPGTL"
-            || mn == "VPCMPGTB" || mn == "VPCMPGTW" || mn == "VPCMPGTD"
-            || mn == "PCMPEQW" || mn == "PCMPEQD" || mn == "VPCMPEQW" || mn == "VPCMPEQD"
-            || mn == "PADDB" || mn == "PADDW" || mn == "PSUBB" || mn == "PSUBW" || mn == "PSUBD"
-            || mn == "VPADDB" || mn == "VPADDW" || mn == "VPSUBB" || mn == "VPSUBW" || mn == "VPSUBD" || mn == "VPSUBQ"
-        {
+        if mn.match(
+            "PCMPGTB" | "PCMPGTW" | "PCMPGTD" | "PCMPGTL" | "VPCMPGTB" | "VPCMPGTW" | "VPCMPGTD"
+            | "PCMPEQW" | "PCMPEQD" | "VPCMPEQW" | "VPCMPEQD" | "PADDB" | "PADDW" | "PSUBB"
+            | "PSUBW" | "PSUBD" | "VPADDB" | "VPADDW" | "VPSUBB" | "VPSUBW" | "VPSUBD" | "VPSUBQ"
+        ) {
             let is_3 = nops == 3
             let dst = ops[nops - 1]
             let nq = amd64_vec_qwords(dst.reg)
@@ -940,14 +931,11 @@ impl Amd64Lower {
             }
             return self.write_vec_qwords(dst, out, is_3, line, mn)
         }
-        if mn == "PSLLW" || mn == "PSRLW" || mn == "PSRAW"
-            || mn == "PSLLL" || mn == "PSRLL" || mn == "PSRAL"
-            || mn == "PSLLD" || mn == "PSRLD" || mn == "PSRAD"
-            || mn == "PSLLQ" || mn == "PSRLQ"
-            || mn == "VPSLLW" || mn == "VPSRLW" || mn == "VPSRAW"
-            || mn == "VPSLLD" || mn == "VPSRLD" || mn == "VPSRAD"
-            || mn == "VPSLLQ" || mn == "VPSRLQ" || mn == "VPSRAQ"
-        {
+        if mn.match(
+            "PSLLW" | "PSRLW" | "PSRAW" | "PSLLL" | "PSRLL" | "PSRAL" | "PSLLD" | "PSRLD" | "PSRAD"
+            | "PSLLQ" | "PSRLQ" | "VPSLLW" | "VPSRLW" | "VPSRAW" | "VPSLLD" | "VPSRLD" | "VPSRAD"
+            | "VPSLLQ" | "VPSRLQ" | "VPSRAQ"
+        ) {
             let is_3 = nops == 3
             let dst = ops[nops - 1]
             let nq = if dst.kind == OperandKind.Reg
@@ -1015,10 +1003,10 @@ impl Amd64Lower {
             }
             return self.write_vec_qwords(dst, out, mn.starts_with("V"), line, mn)
         }
-        if mn == "VPUNPCKLBW" || mn == "VPUNPCKHBW" || mn == "VPUNPCKLWD" || mn == "VPUNPCKHWD"
-            || mn == "VPUNPCKLDQ" || mn == "VPUNPCKHDQ" || mn == "VPUNPCKLQDQ" || mn == "VPUNPCKHQDQ"
-            || mn == "PUNPCKLWD" || mn == "PUNPCKHWD" || mn == "PUNPCKLDQ" || mn == "PUNPCKHDQ"
-        {
+        if mn.match(
+            "VPUNPCKLBW" | "VPUNPCKHBW" | "VPUNPCKLWD" | "VPUNPCKHWD" | "VPUNPCKLDQ" | "VPUNPCKHDQ"
+            | "VPUNPCKLQDQ" | "VPUNPCKHQDQ" | "PUNPCKLWD" | "PUNPCKHWD" | "PUNPCKLDQ" | "PUNPCKHDQ"
+        ) {
             let is_3 = nops == 3
             let dst = ops[nops - 1]
             let nq = amd64_vec_qwords(dst.reg)
@@ -1069,12 +1057,12 @@ impl Amd64Lower {
             }
             return self.write_vec_qwords(dst, out, is_3, line, mn)
         }
-        if mn == "VALIGND" || mn == "VALIGNQ" || mn == "VPCOMPRESSD" || mn == "VPEXPANDQ" || mn == "VPEXPANDD"
-            || mn == "VPCONFLICTD" || mn == "VPCONFLICTQ"
-            || mn == "VPMADD52LUQ" || mn == "VPMADD52HUQ" || mn == "VPDPBUSD"
-            || mn == "VPERMI2D" || mn == "VPERMI2Q" || mn == "VPERMT2B" || mn == "VPERMT2D" || mn == "VPERMT2Q"
-            || mn == "VAESENC" || mn == "VAESENCLAST" || mn == "VAESDEC" || mn == "VAESDECLAST"
-        {
+        if mn.match(
+            "VALIGND" | "VALIGNQ" | "VPCOMPRESSD" | "VPEXPANDQ" | "VPEXPANDD" | "VPCONFLICTD"
+            | "VPCONFLICTQ" | "VPMADD52LUQ" | "VPMADD52HUQ" | "VPDPBUSD" | "VPERMI2D" | "VPERMI2Q"
+            | "VPERMT2B" | "VPERMT2D" | "VPERMT2Q" | "VAESENC" | "VAESENCLAST" | "VAESDEC"
+            | "VAESDECLAST"
+        ) {
             let dst = ops[nops - 1]
             let nq = if dst.kind == OperandKind.Reg
                 && Amd64VecId.parse(dst.reg).is_valid() { amd64_vec_qwords(dst.reg) } else { 2 }

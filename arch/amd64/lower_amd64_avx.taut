@@ -363,10 +363,10 @@ impl Amd64Lower {
             self.pending_rep = 2
             return Ok(true)
         }
-        if mn == "VZEROUPPER" || mn == "VZEROALL" || mn == "EMMS" || mn == "STMXCSR" || mn == "LDMXCSR" {
+        if mn.match("VZEROUPPER" | "VZEROALL" | "EMMS" | "STMXCSR" | "LDMXCSR") {
             return Ok(true)
         }
-        if mn == "CPUID" || mn == "XGETBV" || mn == "RDTSCP" {
+        if mn.match("CPUID" | "XGETBV" | "RDTSCP") {
             let z0 = self.fb.const_i64(0)
             if mn == "RDTSCP" {
                 let tsc = self.fb.emit_cycle_counter()
@@ -457,7 +457,7 @@ impl Amd64Lower {
             }
             return Ok(true)
         }
-        if mn == "SALQ" || mn == "SALL" || mn == "SALW" || mn == "SALB" {
+        if mn.match("SALQ" | "SALL" | "SALW" | "SALB") {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "SAL requires 2 operands")) }
             let w = amd64_op_width(mn)
             let amt = self.read_op(ops[0], 1, line, mn)?
@@ -528,11 +528,10 @@ impl Amd64Lower {
             discard self.write_op(ops[2], w, res, line, mn)?
             return Ok(true)
         }
-        if mn == "BTQ" || mn == "BTL" || mn == "BTW"
-            || mn == "BTSQ" || mn == "BTSL" || mn == "BTSW"
-            || mn == "BTRQ" || mn == "BTRL" || mn == "BTRW"
-            || mn == "BTCQ" || mn == "BTCL" || mn == "BTCW"
-        {
+        if mn.match(
+            "BTQ" | "BTL" | "BTW" | "BTSQ" | "BTSL" | "BTSW" | "BTRQ" | "BTRL" | "BTRW" | "BTCQ"
+            | "BTCL" | "BTCW"
+        ) {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "BT/BTS/BTR/BTC requires bit, dst")) }
             let w = amd64_op_width(mn)
             let mask_b = w * 8 - 1
@@ -579,10 +578,7 @@ impl Amd64Lower {
             self.write_gpr_idx(2, 4, false, v_e73)
             return Ok(true)
         }
-        if mn == "MOVSB" || mn == "MOVSW" || mn == "MOVSL" || mn == "MOVSQ"
-            || mn == "STOSB" || mn == "STOSW" || mn == "STOSL" || mn == "STOSQ"
-            || mn == "SCASB"
-        {
+        if mn.match("MOVSB" | "MOVSW" | "MOVSL" | "MOVSQ" | "STOSB" | "STOSW" | "STOSL" | "STOSQ" | "SCASB") {
             let rep_mode = self.pending_rep
             self.pending_rep = 0
             let ew = match mn {
@@ -654,7 +650,7 @@ impl Amd64Lower {
         }
 
         // ---- 2. AVX-512 Opmask Registers (`KMOV*`, `KXORQ`) ----
-        if mn == "KMOVB" || mn == "KMOVW" || mn == "KMOVD" || mn == "KMOVQ" {
+        if mn.match("KMOVB" | "KMOVW" | "KMOVD" | "KMOVQ") {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "KMOV requires 2 operands")) }
             let w = match mn { "KMOVB" => 1, "KMOVW" => 2, "KMOVD" => 4, _ => 8 }
             let src_k = ops[0].kind == OperandKind.Reg && Amd64KRegId.parse(ops[0].reg).is_valid()
@@ -670,7 +666,7 @@ impl Amd64Lower {
             }
             return Ok(true)
         }
-        if mn == "KXORQ" || mn == "KANDQ" || mn == "KORQ" {
+        if mn.match("KXORQ" | "KANDQ" | "KORQ") {
             if nops != 3 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "K-op requires 3 opmask regs")) }
             let a = self.read_k_reg(ops[0].reg)
             let b = self.read_k_reg(ops[1].reg)
@@ -680,10 +676,10 @@ impl Amd64Lower {
         }
 
         // ---- 3. 128/256/512-Bit Vector Moves (`MOVUPS`/`MOVAPS`/`VMOVDQA*`/`VMOVDQU*`/`VMOVUPD`/`VMOVAPD`/`VMOVAPS`/`VMOVNTDQ`) ----
-        if mn == "MOVUPS" || mn == "MOVAPS" || mn == "MOVAPD" || mn == "MOVNTDQ"
-            || mn == "VMOVDQA" || mn == "VMOVDQU" || mn == "VMOVDQA64" || mn == "VMOVDQU64"
-            || mn == "VMOVUPD" || mn == "VMOVAPD" || mn == "VMOVAPS" || mn == "VMOVNTDQ"
-        {
+        if mn.match(
+            "MOVUPS" | "MOVAPS" | "MOVAPD" | "MOVNTDQ" | "VMOVDQA" | "VMOVDQU" | "VMOVDQA64"
+            | "VMOVDQU64" | "VMOVUPD" | "VMOVAPD" | "VMOVAPS" | "VMOVNTDQ"
+        ) {
             if nops < 2 || nops > 3 {
                 return Err(P9Error.lower(self.ctx.file_name, line, mn, "vector MOV requires 2 or 3 operands"))
             }
@@ -702,7 +698,7 @@ impl Amd64Lower {
         }
 
         // ---- 4. Scalar AVX FP & Conversions (`VADDSD`/`VFMADD213SD`/`VFNMADD231SD`/`CVT*`/`CMPSD`) ----
-        if mn == "VADDSD" || mn == "VSUBSD" || mn == "VMULSD" || mn == "VDIVSD" {
+        if mn.match("VADDSD" | "VSUBSD" | "VMULSD" | "VDIVSD") {
             if nops != 3 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "V*SD requires 3 operands")) }
             let s0 = self.read_vec_qwords(ops[0], 2, line, mn)?
             let s1 = self.read_vec_qwords(ops[1], 2, line, mn)?
@@ -801,9 +797,10 @@ impl Amd64Lower {
         }
 
         // ---- 5. SSE / AVX2 / AVX-512 Bitwise, Add/Sub, Shift, Compare ----
-        if mn == "VPXOR" || mn == "VPXORQ" || mn == "VPOR" || mn == "VPORQ" || mn == "VPAND" || mn == "VPANDQ"
-            || mn == "PANDN" || mn == "XORPS" || mn == "ORPD" || mn == "ANDPD" || mn == "ANDNPD"
-        {
+        if mn.match(
+            "VPXOR" | "VPXORQ" | "VPOR" | "VPORQ" | "VPAND" | "VPANDQ" | "PANDN" | "XORPS" | "ORPD"
+            | "ANDPD" | "ANDNPD"
+        ) {
             let dst = ops[nops - 1]
             let nq = if dst.kind == OperandKind.Reg
                 && Amd64VecId.parse(dst.reg).is_valid() { amd64_vec_qwords(dst.reg) } else { 2 }
@@ -812,9 +809,9 @@ impl Amd64Lower {
             var res List[KirValId] = []
             var q = 0
             while q < nq {
-                let v = if mn == "VPXOR" || mn == "VPXORQ" || mn == "XORPS" {
+                let v = if mn.match("VPXOR" | "VPXORQ" | "XORPS") {
                     self.fb.xor_i64(b[q], a[q])
-                } else if mn == "VPOR" || mn == "VPORQ" || mn == "ORPD" {
+                } else if mn.match("VPOR" | "VPORQ" | "ORPD") {
                     self.fb.or_i64(b[q], a[q])
                 } else if mn == "PANDN" || mn == "ANDNPD" {
                     let v_e97 = self.fb.not_i64(b[q])
@@ -827,9 +824,7 @@ impl Amd64Lower {
             }
             return self.write_vec_qwords(dst, res, mn.starts_with("V"), line, mn)
         }
-        if mn == "PADDD" || mn == "PADDL" || mn == "PADDQ" || mn == "PSUBL" || mn == "VPADDD" || mn == "VPADDQ"
-            || mn == "PCMPEQL" || mn == "VPCMPEQB"
-        {
+        if mn.match("PADDD" | "PADDL" | "PADDQ" | "PSUBL" | "VPADDD" | "VPADDQ" | "PCMPEQL" | "VPCMPEQB") {
             let dst = ops[nops - 1]
             let nq = if dst.kind == OperandKind.Reg
                 && Amd64VecId.parse(dst.reg).is_valid() { amd64_vec_qwords(dst.reg) } else { 2 }
@@ -854,8 +849,7 @@ impl Amd64Lower {
             }
             return self.write_vec_qwords(dst, res, mn.starts_with("V"), line, mn)
         }
-        if mn == "PSRLDQ" || mn == "PSLLDQ" || mn == "VPSRLDQ" || mn == "VPSLLDQ" || mn == "PALIGNR"
-            || mn == "VPALIGNR" {
+        if mn.match("PSRLDQ" | "PSLLDQ" | "VPSRLDQ" | "VPSLLDQ" | "PALIGNR" | "VPALIGNR") {
             let dst = ops[nops - 1]
             let nq = if dst.kind == OperandKind.Reg
                 && Amd64VecId.parse(dst.reg).is_valid() { amd64_vec_qwords(dst.reg) } else { 2 }
@@ -941,8 +935,7 @@ impl Amd64Lower {
             }
             return self.write_vec_qwords(dst, res, mn.starts_with("V"), line, mn)
         }
-        if mn == "PSHUFD" || mn == "VPSHUFD" || mn == "PSHUFHW" || mn == "SHUFPS" || mn == "PBLENDW"
-            || mn == "VPBLENDD" {
+        if mn.match("PSHUFD" | "VPSHUFD" | "PSHUFHW" | "SHUFPS" | "PBLENDW" | "VPBLENDD") {
             let dst = ops[nops - 1]
             let nq = amd64_vec_qwords(dst.reg)
             let imm = ops[0].imm
@@ -1078,7 +1071,7 @@ impl Amd64Lower {
             }
             return self.write_vec_qwords(ops[1], out, true, line, mn)
         }
-        if mn == "PINSRB" || mn == "PINSRW" || mn == "PINSRD" || mn == "PINSRQ" {
+        if mn.match("PINSRB" | "PINSRW" | "PINSRD" | "PINSRQ") {
             if nops != 3 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "PINSR* requires $lane, src, dst")) }
             let ew = match mn { "PINSRB" => 1, "PINSRW" => 2, "PINSRD" => 4, _ => 8 }
             let ln = ops[0].imm
@@ -1235,7 +1228,7 @@ impl Amd64Lower {
             }
             return self.write_vec_qwords(ops[1], out, true, line, mn)
         }
-        if mn == "VPERMB" || mn == "VPERMB.Z" || mn == "VPERMI2B" || mn == "VPERMI2B.Z" || mn == "VGF2P8AFFINEQB" {
+        if mn.match("VPERMB" | "VPERMB.Z" | "VPERMI2B" | "VPERMI2B.Z" | "VGF2P8AFFINEQB") {
             let dst = ops[nops - 1]
             let nq = amd64_vec_qwords(dst.reg)
             var args List[KirValId] = []
@@ -1285,12 +1278,11 @@ impl Amd64Lower {
             self.fb.store_slot_i64(self.flag_cf, v_e132)
             return Ok(true)
         }
-        if mn == "AESENC" || mn == "AESENCLAST" || mn == "AESDEC" || mn == "AESDECLAST"
-            || mn == "AESIMC" || mn == "AESKEYGENASSIST"
-            || mn == "PCLMULQDQ" || mn == "VPCLMULQDQ"
-            || mn == "SHA1MSG1" || mn == "SHA1MSG2" || mn == "SHA1NEXTE" || mn == "SHA1RNDS4"
-            || mn == "SHA256MSG1" || mn == "SHA256MSG2" || mn == "SHA256RNDS2"
-        {
+        if mn.match(
+            "AESENC" | "AESENCLAST" | "AESDEC" | "AESDECLAST" | "AESIMC" | "AESKEYGENASSIST"
+            | "PCLMULQDQ" | "VPCLMULQDQ" | "SHA1MSG1" | "SHA1MSG2" | "SHA1NEXTE" | "SHA1RNDS4"
+            | "SHA256MSG1" | "SHA256MSG2" | "SHA256RNDS2"
+        ) {
             let dst = ops[nops - 1]
             let nq = if dst.kind == OperandKind.Reg
                 && Amd64VecId.parse(dst.reg).is_valid() { amd64_vec_qwords(dst.reg) } else { 2 }
@@ -1311,7 +1303,7 @@ impl Amd64Lower {
             }
             return self.emit_x86_crypto_call(f"__p9ir_x86_{mn}", args, dst, nq, mb, line, mn)
         }
-        if mn == "CRC32B" || mn == "CRC32W" || mn == "CRC32L" || mn == "CRC32Q" {
+        if mn.match("CRC32B" | "CRC32W" | "CRC32L" | "CRC32Q") {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "CRC32 requires src, dst")) }
             let sw = amd64_op_width(mn)
             let data = self.read_op(ops[0], sw, line, mn)?
