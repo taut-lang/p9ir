@@ -103,182 +103,35 @@ pure fn pp_is_space(b Int) Bool {
     b.match(32 | 9 | 13)
 }
 
-pure fn std_header_content(name Text) Option[Text] {
-    if name == "textflag.h" {
-        let tb = text.TextBuilder.new()
-        tb.push("#define NOPROF 1\n")
-        tb.push("#define DUPOK 2\n")
-        tb.push("#define NOSPLIT 4\n")
-        tb.push("#define RODATA 8\n")
-        tb.push("#define NOPTR 16\n")
-        tb.push("#define WRAPPER 32\n")
-        tb.push("#define NEEDCTXT 64\n")
-        tb.push("#define LOCAL 128\n")
-        tb.push("#define REFLECTMETHOD 256\n")
-        tb.push("#define NOFRAME 512\n")
-        tb.push("#define TOPFRAME 2048\n")
-        tb.push("#define ABIWRAPPER 4096\n")
-        return Some(tb.finish())
+@embed("include/")
+const BUILTIN_HEADERS EmbedDir
+
+pure fn span_to_text(sp mem.Span[UInt8]) Text {
+    let n = sp.len()
+    if n == 0 {
+        return ""
     }
-    if name == "funcdata.h" {
-        let tb = text.TextBuilder.new()
-        tb.push("#define PCDATA_UnsafePoint 0\n")
-        tb.push("#define PCDATA_StackMapIndex 1\n")
-        tb.push("#define PCDATA_InlTreeIndex 2\n")
-        tb.push("#define PCDATA_ArgLiveIndex 3\n")
-        tb.push("#define FUNCDATA_ArgsPointerMaps 0\n")
-        tb.push("#define FUNCDATA_LocalsPointerMaps 1\n")
-        tb.push("#define FUNCDATA_StackObjects 2\n")
-        tb.push("#define FUNCDATA_InlTree 3\n")
-        tb.push("#define FUNCDATA_OpenCodedDeferInfo 4\n")
-        tb.push("#define FUNCDATA_ArgInfo 5\n")
-        tb.push("#define FUNCDATA_ArgLiveInfo 6\n")
-        tb.push("#define FUNCDATA_WrapInfo 7\n")
-        tb.push("#define GO_ARGS FUNCDATA $0, go_args_stackmap(SB)\n")
-        tb.push("#define GO_RESULTS_INITIALIZED PCDATA $1, $1\n")
-        tb.push("#define NO_LOCAL_POINTERS FUNCDATA $1, no_pointers_stackmap(SB)\n")
-        return Some(tb.finish())
+    let tb = text.TextBuilder.new()
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n
+    {
+        tb.push_byte(sp[i].as(Int))
+        i += 1
     }
-    if name == "asm_riscv64.h" {
-        let tb = text.TextBuilder.new()
-        tb.push("#ifdef GORISCV64_rva22u64\n#define hasZba 1\n#define hasZbb 1\n#define hasZbs 1\n#endif\n")
-        tb.push("#ifdef GORISCV64_rva23u64\n#define hasV 1\n#define hasZba 1\n#define hasZbb 1\n#define hasZbs 1\n#endif\n")
-        return Some(tb.finish())
+    tb.finish()
+}
+
+pub pure fn std_header_content(name Text) Option[Text] {
+    let key = if name.match("abi_arm64.h" | "abi_amd64.h" | "abi_riscv64.h") {
+        f"cgo/{name}"
+    } else {
+        name
     }
-    if name == "asm_amd64.h" {
-        let tb = text.TextBuilder.new()
-        tb.push("#ifdef GOAMD64_v2\n#define hasPOPCNT 1\n#define hasSSE42 1\n#endif\n")
-        tb.push("#ifdef GOAMD64_v3\n#define hasAVX 1\n#define hasAVX2 1\n#define hasPOPCNT 1\n#define hasSSE42 1\n#endif\n")
-        tb.push("#ifdef GOAMD64_v4\n#define hasAVX 1\n#define hasAVX2 1\n#define hasAVX512F 1\n#define hasAVX512BW 1\n#define hasAVX512VL 1\n#define hasPOPCNT 1\n#define hasSSE42 1\n#endif\n")
-        return Some(tb.finish())
+    match BUILTIN_HEADERS.get(key) {
+        Some(sp) => Some(span_to_text(sp))
+        None => None
     }
-    if name == "go_tls.h" {
-        let tb = text.TextBuilder.new()
-        tb.push("#ifdef GOARCH_arm\n#define LR R14\n#endif\n")
-        tb.push("#ifdef GOARCH_amd64\n#define get_tls(r) MOVQ TLS, r\n#define g(r) 0(r)(TLS*1)\n#endif\n")
-        tb.push("#ifdef GOARCH_386\n#define get_tls(r) MOVL TLS, r\n#define g(r) 0(r)(TLS*1)\n#endif\n")
-        return Some(tb.finish())
-    }
-    if name == "time_windows.h" {
-        let tb = text.TextBuilder.new()
-        tb.push("#define _INTERRUPT_TIME 0x7ffe0008\n")
-        tb.push("#define _SYSTEM_TIME 0x7ffe0014\n")
-        tb.push("#define time_lo 0\n")
-        tb.push("#define time_hi1 4\n")
-        tb.push("#define time_hi2 8\n")
-        return Some(tb.finish())
-    }
-    if name == "cgo/abi_arm64.h" || name == "abi_arm64.h" {
-        let tb = text.TextBuilder.new()
-        tb.push("#define SAVE_R19_TO_R28(offset) \\\n")
-        tb.push("\tSTP (R19, R20), ((offset)+0*8)(RSP) \\\n")
-        tb.push("\tSTP (R21, R22), ((offset)+2*8)(RSP) \\\n")
-        tb.push("\tSTP (R23, R24), ((offset)+4*8)(RSP) \\\n")
-        tb.push("\tSTP (R25, R26), ((offset)+6*8)(RSP) \\\n")
-        tb.push("\tSTP (R27, g), ((offset)+8*8)(RSP)\n")
-        tb.push("#define RESTORE_R19_TO_R28(offset) \\\n")
-        tb.push("\tLDP ((offset)+0*8)(RSP), (R19, R20) \\\n")
-        tb.push("\tLDP ((offset)+2*8)(RSP), (R21, R22) \\\n")
-        tb.push("\tLDP ((offset)+4*8)(RSP), (R23, R24) \\\n")
-        tb.push("\tLDP ((offset)+6*8)(RSP), (R25, R26) \\\n")
-        tb.push("\tLDP ((offset)+8*8)(RSP), (R27, g)\n")
-        tb.push("#define SAVE_F8_TO_F15(offset) \\\n")
-        tb.push("\tFSTPD (F8, F9), ((offset)+0*8)(RSP) \\\n")
-        tb.push("\tFSTPD (F10, F11), ((offset)+2*8)(RSP) \\\n")
-        tb.push("\tFSTPD (F12, F13), ((offset)+4*8)(RSP) \\\n")
-        tb.push("\tFSTPD (F14, F15), ((offset)+6*8)(RSP)\n")
-        tb.push("#define RESTORE_F8_TO_F15(offset) \\\n")
-        tb.push("\tFLDPD ((offset)+0*8)(RSP), (F8, F9) \\\n")
-        tb.push("\tFLDPD ((offset)+2*8)(RSP), (F10, F11) \\\n")
-        tb.push("\tFLDPD ((offset)+4*8)(RSP), (F12, F13) \\\n")
-        tb.push("\tFLDPD ((offset)+6*8)(RSP), (F14, F15)\n")
-        return Some(tb.finish())
-    }
-    if name == "cgo/abi_amd64.h" || name == "abi_amd64.h" {
-        let tb = text.TextBuilder.new()
-        tb.push("#define REGS_HOST_TO_ABI0_STACK (6*8)\n")
-        tb.push("#define PUSH_REGS_HOST_TO_ABI0() \\\n")
-        tb.push("\tADJSP $(REGS_HOST_TO_ABI0_STACK) \\\n")
-        tb.push("\tMOVQ BP, (5*8)(SP) \\\n")
-        tb.push("\tLEAQ (5*8)(SP), BP \\\n")
-        tb.push("\tMOVQ BX, (0*8)(SP) \\\n")
-        tb.push("\tMOVQ R12, (1*8)(SP) \\\n")
-        tb.push("\tMOVQ R13, (2*8)(SP) \\\n")
-        tb.push("\tMOVQ R14, (3*8)(SP) \\\n")
-        tb.push("\tMOVQ R15, (4*8)(SP)\n")
-        tb.push("#define POP_REGS_HOST_TO_ABI0() \\\n")
-        tb.push("\tMOVQ (0*8)(SP), BX \\\n")
-        tb.push("\tMOVQ (1*8)(SP), R12 \\\n")
-        tb.push("\tMOVQ (2*8)(SP), R13 \\\n")
-        tb.push("\tMOVQ (3*8)(SP), R14 \\\n")
-        tb.push("\tMOVQ (4*8)(SP), R15 \\\n")
-        tb.push("\tMOVQ (5*8)(SP), BP \\\n")
-        tb.push("\tADJSP $-(REGS_HOST_TO_ABI0_STACK)\n")
-        return Some(tb.finish())
-    }
-    if name == "cgo/abi_riscv64.h" || name == "abi_riscv64.h" {
-        let tb = text.TextBuilder.new()
-        tb.push("#define SAVE_GPR(offset) \\\n")
-        tb.push("\tMOV X8, ((offset)+0*8)(X2) \\\n")
-        tb.push("\tMOV X9, ((offset)+1*8)(X2) \\\n")
-        tb.push("\tMOV X18, ((offset)+2*8)(X2) \\\n")
-        tb.push("\tMOV X19, ((offset)+3*8)(X2) \\\n")
-        tb.push("\tMOV X20, ((offset)+4*8)(X2) \\\n")
-        tb.push("\tMOV X21, ((offset)+5*8)(X2) \\\n")
-        tb.push("\tMOV X22, ((offset)+6*8)(X2) \\\n")
-        tb.push("\tMOV X23, ((offset)+7*8)(X2) \\\n")
-        tb.push("\tMOV X24, ((offset)+8*8)(X2) \\\n")
-        tb.push("\tMOV X25, ((offset)+9*8)(X2) \\\n")
-        tb.push("\tMOV X26, ((offset)+10*8)(X2) \\\n")
-        tb.push("\tMOV g, ((offset)+11*8)(X2)\n")
-        tb.push("#define RESTORE_GPR(offset) \\\n")
-        tb.push("\tMOV ((offset)+0*8)(X2), X8 \\\n")
-        tb.push("\tMOV ((offset)+1*8)(X2), X9 \\\n")
-        tb.push("\tMOV ((offset)+2*8)(X2), X18 \\\n")
-        tb.push("\tMOV ((offset)+3*8)(X2), X19 \\\n")
-        tb.push("\tMOV ((offset)+4*8)(X2), X20 \\\n")
-        tb.push("\tMOV ((offset)+5*8)(X2), X21 \\\n")
-        tb.push("\tMOV ((offset)+6*8)(X2), X22 \\\n")
-        tb.push("\tMOV ((offset)+7*8)(X2), X23 \\\n")
-        tb.push("\tMOV ((offset)+8*8)(X2), X24 \\\n")
-        tb.push("\tMOV ((offset)+9*8)(X2), X25 \\\n")
-        tb.push("\tMOV ((offset)+10*8)(X2), X26 \\\n")
-        tb.push("\tMOV ((offset)+11*8)(X2), g\n")
-        tb.push("#define SAVE_FPR(offset) \\\n")
-        tb.push("\tMOVD F8, ((offset)+0*8)(X2) \\\n")
-        tb.push("\tMOVD F9, ((offset)+1*8)(X2) \\\n")
-        tb.push("\tMOVD F18, ((offset)+2*8)(X2) \\\n")
-        tb.push("\tMOVD F19, ((offset)+3*8)(X2) \\\n")
-        tb.push("\tMOVD F20, ((offset)+4*8)(X2) \\\n")
-        tb.push("\tMOVD F21, ((offset)+5*8)(X2) \\\n")
-        tb.push("\tMOVD F22, ((offset)+6*8)(X2) \\\n")
-        tb.push("\tMOVD F23, ((offset)+7*8)(X2) \\\n")
-        tb.push("\tMOVD F24, ((offset)+8*8)(X2) \\\n")
-        tb.push("\tMOVD F25, ((offset)+9*8)(X2) \\\n")
-        tb.push("\tMOVD F26, ((offset)+10*8)(X2) \\\n")
-        tb.push("\tMOVD F27, ((offset)+11*8)(X2)\n")
-        tb.push("#define RESTORE_FPR(offset) \\\n")
-        tb.push("\tMOVD ((offset)+0*8)(X2), F8 \\\n")
-        tb.push("\tMOVD ((offset)+1*8)(X2), F9 \\\n")
-        tb.push("\tMOVD ((offset)+2*8)(X2), F18 \\\n")
-        tb.push("\tMOVD ((offset)+3*8)(X2), F19 \\\n")
-        tb.push("\tMOVD ((offset)+4*8)(X2), F20 \\\n")
-        tb.push("\tMOVD ((offset)+5*8)(X2), F21 \\\n")
-        tb.push("\tMOVD ((offset)+6*8)(X2), F22 \\\n")
-        tb.push("\tMOVD ((offset)+7*8)(X2), F23 \\\n")
-        tb.push("\tMOVD ((offset)+8*8)(X2), F24 \\\n")
-        tb.push("\tMOVD ((offset)+9*8)(X2), F25 \\\n")
-        tb.push("\tMOVD ((offset)+10*8)(X2), F26 \\\n")
-        tb.push("\tMOVD ((offset)+11*8)(X2), F27\n")
-        return Some(tb.finish())
-    }
-    if name.match(
-        "go_asm.h" | "asm_arm64.h" | "asm_arm.h" | "asm_386.h" | "asm_wasm.h" | "cgo/abi_arm.h"
-        | "cgo/abi_386.h"
-    ) {
-        return Some("")
-    }
-    None
 }
 
 // Strip `//` and `/* ... */` comments while preserving exact line count (`\n`) and capturing `//go:build`.

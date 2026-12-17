@@ -1,0 +1,18 @@
+#define REGS_HOST_TO_ABI0_STACK (6*8)
+#define PUSH_REGS_HOST_TO_ABI0() \
+	ADJSP $(REGS_HOST_TO_ABI0_STACK) \
+	MOVQ BP, (5*8)(SP) \
+	LEAQ (5*8)(SP), BP \
+	MOVQ BX, (0*8)(SP) \
+	MOVQ R12, (1*8)(SP) \
+	MOVQ R13, (2*8)(SP) \
+	MOVQ R14, (3*8)(SP) \
+	MOVQ R15, (4*8)(SP)
+#define POP_REGS_HOST_TO_ABI0() \
+	MOVQ (0*8)(SP), BX \
+	MOVQ (1*8)(SP), R12 \
+	MOVQ (2*8)(SP), R13 \
+	MOVQ (3*8)(SP), R14 \
+	MOVQ (4*8)(SP), R15 \
+	MOVQ (5*8)(SP), BP \
+	ADJSP $-(REGS_HOST_TO_ABI0_STACK)
