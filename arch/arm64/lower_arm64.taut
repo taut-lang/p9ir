@@ -8,7 +8,6 @@
 //   - Core NEON 128-bit vector ops (`VLD1`/`VST1`/`VMOV`/`VCMEQ`/`VAND`/`VORR`/`VEOR`/`VADDP`/`VUADDLV`/`VADD`/`VREV32`)
 //   - Explicit fail-closed `Err(UnsupportedOp)` on hardware crypto (SHA256H/AESE) or unimplemented opcodes
 
-import std.collections
 import std.text
 import core
 
@@ -31,9 +30,7 @@ pub record Arm64Lower {
     pred_slots   List[core.KirSlotId] // lazy 16 SVE predicate masks (P0..P15)
     ffr_slot     core.KirSlotId       // lazy SVE First-Fault Register
     excl         core.ExclusiveTracker
-    label_to_bb  collections.Map[Text, core.KirBlockId]
-    inst_to_bb   collections.Map[core.InstrIdx, core.KirBlockId]
-    insts        List[core.AsmInst]
+    cfg          core.BranchCfg
     data_refs    List[Text]
 }
 
@@ -539,31 +536,6 @@ impl Arm64Lower {
                 Ok(self.fb.icmp("eq", z0, z0))
             }
             _ => Err(core.P9Error.lower(self.ctx.file_name, line, mn, f"unknown ARM64 condition `{cond}`"))
-        }
-    }
-
-    fn resolve_branch_bb(
-        self,
-        op core.Operand,
-        cur_idx core.InstrIdx,
-        line core.LineNo,
-        mn Text
-    ) Result[core.KirBlockId, core.P9Error] {
-        match op.kind {
-            core.OperandKind.LabelRef | core.OperandKind.Reg => {
-                match self.label_to_bb.get(op.reg) {
-                    Some(bb) => Ok(bb)
-                    None => Err(core.P9Error.lower(self.ctx.file_name, line, mn, f"undefined branch label `{op.reg}`"))
-                }
-            }
-            core.OperandKind.PcRel => {
-                let target_idx = cur_idx.offset(op.imm)
-                match self.inst_to_bb.get(target_idx) {
-                    Some(bb) => Ok(bb)
-                    None => Err(core.P9Error.lower(self.ctx.file_name, line, mn, f"PC-relative target `{op.imm}(PC)` (idx {target_idx.raw()}) out of range"))
-                }
-            }
-            _ => Err(core.P9Error.lower(self.ctx.file_name, line, mn, f"invalid branch target `{op.reg}`"))
         }
     }
 
@@ -1134,7 +1106,7 @@ impl Arm64Lower {
                 self.emit_epilogue_ret()
                 return Ok(true)
             }
-            let dst_bb = self.resolve_branch_bb(target, idx, line, mn)?
+            let dst_bb = self.cfg.resolve_branch_bb(target, idx, line, mn, self.ctx.file_name)?
             self.fb.emit_jmp(dst_bb)
             return Ok(true)
         }
@@ -1153,8 +1125,8 @@ impl Arm64Lower {
             let z0 = self.fb.const_i64(0)
             let pred = if mn == "CBZ" || mn == "CBZW" { "eq" } else { "ne" }
             let cond = self.fb.icmp(pred, v, z0)
-            let t_bb = self.resolve_branch_bb(ops[1], idx, line, mn)?
-            let f_bb = self.get_fallthrough_bb(idx)
+            let t_bb = self.cfg.resolve_branch_bb(ops[1], idx, line, mn, self.ctx.file_name)?
+            let f_bb = self.cfg.fallthrough_bb(idx, self.fb.cur_bb)
             self.fb.emit_br(cond, t_bb, f_bb)
             return Ok(true)
         }
@@ -1169,8 +1141,8 @@ impl Arm64Lower {
             let z0 = self.fb.const_i64(0)
             let pred = if mn == "TBZ" { "eq" } else { "ne" }
             let cond = self.fb.icmp(pred, bit, z0)
-            let t_bb = self.resolve_branch_bb(ops[2], idx, line, mn)?
-            let f_bb = self.get_fallthrough_bb(idx)
+            let t_bb = self.cfg.resolve_branch_bb(ops[2], idx, line, mn, self.ctx.file_name)?
+            let f_bb = self.cfg.fallthrough_bb(idx, self.fb.cur_bb)
             self.fb.emit_br(cond, t_bb, f_bb)
             return Ok(true)
         }
@@ -1178,8 +1150,8 @@ impl Arm64Lower {
             let cond_code = mn[1..3]
             if is_arm64_cond_name(cond_code) && nops == 1 {
                 let cond = self.eval_cond(cond_code, line, mn)?
-                let t_bb = self.resolve_branch_bb(ops[0], idx, line, mn)?
-                let f_bb = self.get_fallthrough_bb(idx)
+                let t_bb = self.cfg.resolve_branch_bb(ops[0], idx, line, mn, self.ctx.file_name)?
+                let f_bb = self.cfg.fallthrough_bb(idx, self.fb.cur_bb)
                 self.fb.emit_br(cond, t_bb, f_bb)
                 return Ok(true)
             }
@@ -1284,10 +1256,6 @@ impl Arm64Lower {
                 mn,
                 f"ARM64 {spec.family.name()} instruction `{mn}` is not lowered by p9ir (fallback to *_generic.go)",
         ))
-    }
-
-    fn get_fallthrough_bb(self, cur_idx core.InstrIdx) core.KirBlockId {
-        self.inst_to_bb.get(cur_idx.next()) ?? self.fb.cur_bb
     }
 }
 
@@ -1428,85 +1396,19 @@ impl Arm64Lower {
             }
         }
 
-        // Flatten instructions and map labels + PC-relative targets to basic blocks!
-        var insts List[core.AsmInst] = []
-        var label_to_inst = collections.Map[Text, core.InstrIdx].new()
-        var block_starts = collections.Set[core.InstrIdx].new()
-
-        var ii = 0
-        while ii < len(td.items) {
-            let it = td.items[ii]
-            if it.kind == core.AsmItemKind.Label {
-                let cur_i = core.InstrIdx.from(len(insts))
-                label_to_inst.set(it.label, cur_i)
-                block_starts.insert(cur_i)
-            } else {
-                let mn = it.inst.mnemonic
-                // Skip non-emitting directives when numbering PC-relative instruction indices!
-                if mn != "PCALIGN" && mn != "FUNCDATA" && mn != "PCDATA" {
-                    insts.push(it.inst)
-                }
-            }
-            ii += 1
-        }
-
-        let ninst = len(insts)
-        // Mark branch fallthroughs and `N(PC)` targets as basic-block boundaries
+        // Flatten instructions and map labels + PC-relative targets to basic blocks via shared `BranchCfg`
+        var plan = core.BranchCfgPlan.flatten(td.items)
         var k = 0
-        while k < ninst {
-            let ins = insts[k]
-            let mn = ins.mnemonic
+        while k < plan.len() {
+            let mn = plan.insts[k].mnemonic
             let is_br = mn.match("B" | "JMP" | "RET" | "CBZ" | "CBZW" | "CBNZ" | "CBNZW" | "TBZ" | "TBNZ")
                 || (mn.starts_with("B") && mn.len() == 3 && is_arm64_cond_name(mn[1..3]))
             if is_br {
-                if k + 1 <= ninst {
-                    block_starts.insert(core.InstrIdx.from(k + 1))
-                }
-                var oi = 0
-                while oi < len(ins.operands) {
-                    if ins.operands[oi].kind == core.OperandKind.PcRel {
-                        let tgt = k + ins.operands[oi].imm
-                        if tgt >= 0 && tgt <= ninst {
-                            block_starts.insert(core.InstrIdx.from(tgt))
-                        }
-                    }
-                    oi += 1
-                }
+                plan.mark_branch(core.InstrIdx.from(k))
             }
             k += 1
         }
-
-        // Create basic blocks for every block-start instruction index `0..=ninst`
-        var inst_to_bb = collections.Map[core.InstrIdx, core.KirBlockId].new()
-        var label_to_bb = collections.Map[Text, core.KirBlockId].new()
-        var first_bb = fb.new_block("body_0")
-        inst_to_bb.set(core.InstrIdx.zero(), first_bb)
-        fb.emit_jmp(first_bb)
-
-        k = 1
-        while k <= ninst {
-            let ki = core.InstrIdx.from(k)
-            if block_starts.contains(ki) {
-                let b = fb.new_block(f"i_{k}")
-                inst_to_bb.set(ki, b)
-            }
-            k += 1
-        }
-        let lkeys = label_to_inst.keys()
-        var li = 0
-        while li < len(lkeys) {
-            let lnm = lkeys[li]
-            match label_to_inst.get(lnm) {
-                Some(idx_v) => {
-                    match inst_to_bb.get(idx_v) {
-                        Some(bb) => label_to_bb.set(lnm, bb)
-                        None => {}
-                    }
-                }
-                None => {}
-            }
-            li += 1
-        }
+        let cfg = plan.build(fb)
 
         var st = Arm64Lower {
             ctx,
@@ -1527,42 +1429,22 @@ impl Arm64Lower {
             pred_slots = [],
             ffr_slot = core.KirSlotId.none(),
             excl,
-            label_to_bb,
-            inst_to_bb,
-            insts,
+            cfg,
             data_refs = [],
         }
 
-        st.fb.switch_to(first_bb)
+        let ninst = st.cfg.len()
+        st.fb.switch_to(st.cfg.first_bb)
         k = 0
         while k < ninst {
             let ki = core.InstrIdx.from(k)
-            if k > 0 {
-                match st.inst_to_bb.get(ki) {
-                    Some(new_bb) => {
-                        if !st.fb.cur_terminated() {
-                            st.fb.emit_jmp(new_bb)
-                        }
-                        st.fb.switch_to(new_bb)
-                    }
-                    None => {}
-                }
-            }
-            let ins_k = st.insts[k]
+            st.cfg.enter_inst_block(ki, st.fb)
+            let ins_k = st.cfg.insts[k]
             discard st.lower_inst(ki, ins_k, mb)?
             k += 1
         }
 
-        // Handle optional end-of-function label block (`ninst`)
-        match st.inst_to_bb.get(core.InstrIdx.from(ninst)) {
-            Some(end_bb) => {
-                if !st.fb.cur_terminated() {
-                    st.fb.emit_jmp(end_bb)
-                }
-                st.fb.switch_to(end_bb)
-            }
-            None => {}
-        }
+        st.cfg.enter_end_block(st.fb)
         if !st.fb.cur_terminated() {
             st.emit_epilogue_ret()
         }

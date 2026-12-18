@@ -1463,3 +1463,328 @@ fn test_embedded_builtin_headers_resolve_and_preprocess() {
         Err(_) => { assert false }
     }
 }
+
+fn assert_lower_err_contains(res Result[TranslateResult, P9Error], needle1 Text, needle2 Text) {
+    match res {
+        Ok(_) => { assert false }
+        Err(err) => {
+            assert err.kind == P9ErrKind.LowerError
+            assert err.message.contains(needle1)
+            assert err.message.contains(needle2)
+        }
+    }
+}
+
+@test
+fn test_branch_cfg_verified_primitives_and_boundaries() {
+    // 1. `@verify.unique_result` + `@verify.checkfree` PC-relative & fallthrough index helpers
+    assert pc_rel_target_idx(0, 0, 0) == 0
+    assert pc_rel_target_idx(0, 1, 0) == -1
+    assert pc_rel_target_idx(0, -1, 0) == -1
+    assert pc_rel_target_idx(2, 0, 5) == 2
+    assert pc_rel_target_idx(2, -2, 5) == 0
+    assert pc_rel_target_idx(2, 3, 5) == 5
+    assert pc_rel_target_idx(2, -3, 5) == -1
+    assert pc_rel_target_idx(2, 4, 5) == -1
+    // Extreme 64-bit offsets must fail closed to -1 without signed overflow trap
+    let int_max = 9223372036854775807
+    let int_min = -9223372036854775807 - 1
+    assert pc_rel_target_idx(3, int_max, 5) == -1
+    assert pc_rel_target_idx(3, int_min, 5) == -1
+    assert pc_rel_target_idx(0, int_min, 0) == -1
+
+    assert fallthrough_target_idx(0, 0) == -1
+    assert fallthrough_target_idx(0, 1) == 1
+    assert fallthrough_target_idx(4, 5) == 5
+    assert fallthrough_target_idx(5, 5) == -1
+
+    assert end_block_target_idx(0) == -1
+    assert end_block_target_idx(1) == 1
+    assert end_block_target_idx(7) == 7
+
+    assert is_non_emitting_directive("PCALIGN")
+    assert is_non_emitting_directive("FUNCDATA")
+    assert is_non_emitting_directive("PCDATA")
+    assert !is_non_emitting_directive("NOP")
+    assert !is_non_emitting_directive("JMP")
+
+    // 2. Direct `BranchCfgPlan` -> `BranchCfg`: directive filtering, multi-label aliasing, end label
+    let ln = LineNo.first()
+    var pc2 = Operand.empty(OperandKind.PcRel)
+    pc2.imm = 2
+    var pc_oob_hi = Operand.empty(OperandKind.PcRel)
+    pc_oob_hi.imm = 99
+    var pc_oob_lo = Operand.empty(OperandKind.PcRel)
+    pc_oob_lo.imm = -99
+    var pc_ovf = Operand.empty(OperandKind.PcRel)
+    pc_ovf.imm = int_max
+
+    let items List[AsmItem] = [
+        AsmItem.make_label("start_a", ln),
+        AsmItem.make_label("start_b", ln),
+        AsmItem.make_inst(AsmInst { mnemonic = "PCALIGN", operands = [], has_lock = false, line = ln }),
+        AsmItem.make_inst(AsmInst { mnemonic = "JMP", operands = [pc2], has_lock = false, line = ln }),
+        AsmItem.make_label("mid_a", ln),
+        AsmItem.make_label("mid_b", ln),
+        AsmItem.make_inst(AsmInst { mnemonic = "FUNCDATA", operands = [], has_lock = false, line = ln }),
+        AsmItem.make_inst(AsmInst { mnemonic = "NOP", operands = [], has_lock = false, line = ln }),
+        AsmItem.make_inst(AsmInst { mnemonic = "PCDATA", operands = [], has_lock = false, line = ln }),
+        AsmItem.make_label("end_a", ln),
+        AsmItem.make_label("end_b", ln),
+    ]
+
+    var plan = BranchCfgPlan.flatten(items)
+    assert plan.len() == 2 // PCALIGN, FUNCDATA, PCDATA excluded
+    plan.mark_branch(InstrIdx.zero())
+
+    var fb = KirFuncBuilder.new("cfg_unit", false, [], [], "c", false)
+    let cfg = plan.build(fb)
+
+    assert cfg.len() == 2
+    assert cfg.has_label("start_a") && cfg.has_label("start_b")
+    assert cfg.has_label("mid_a") && cfg.has_label("mid_b")
+    assert cfg.has_label("end_a") && cfg.has_label("end_b")
+    assert !cfg.has_label("missing")
+    assert cfg.label_bb("start_a") == Some(cfg.first_bb)
+    assert cfg.label_bb("start_a") == cfg.label_bb("start_b")
+    assert cfg.label_bb("mid_a") == cfg.label_bb("mid_b")
+    assert cfg.label_bb("end_a") == cfg.label_bb("end_b")
+    assert cfg.is_block_start(InstrIdx.zero())
+    assert cfg.is_block_start(InstrIdx.from(1))
+    assert cfg.is_block_start(InstrIdx.from(2))
+
+    // Valid resolutions (LabelRef, Reg-lexed label, in-bounds PcRel targeting end_bb)
+    let mid_bb = match cfg.resolve_branch_bb(Operand.make_label("mid_a"), InstrIdx.zero(), ln, "JMP", "u.s") {
+        Ok(b) => b
+        Err(_) => {
+            assert false
+            KirBlockId.none()
+        }
+    }
+    let mid_bb2 = match cfg.resolve_branch_bb(Operand.make_label("mid_b"), InstrIdx.zero(), ln, "JMP", "u.s") {
+        Ok(b) => b
+        Err(_) => {
+            assert false
+            KirBlockId.none()
+        }
+    }
+    assert mid_bb.is_valid() && mid_bb == mid_bb2 && Some(mid_bb) == cfg.block_at(InstrIdx.from(1))
+
+    let end_bb_reg = match cfg.resolve_branch_bb(Operand.make_reg("end_a"), InstrIdx.zero(), ln, "JMP", "u.s") {
+        Ok(b) => b
+        Err(_) => {
+            assert false
+            KirBlockId.none()
+        }
+    }
+    let end_bb_pc = match cfg.resolve_branch_bb(pc2, InstrIdx.zero(), ln, "JMP", "u.s") {
+        Ok(b) => b
+        Err(_) => {
+            assert false
+            KirBlockId.none()
+        }
+    }
+    assert end_bb_reg.is_valid() && end_bb_reg == end_bb_pc && Some(end_bb_reg) == cfg.block_at(InstrIdx.from(2))
+
+    // Negative controls on `resolve_branch_bb`
+    match cfg.resolve_branch_bb(Operand.make_label("ghost"), InstrIdx.zero(), ln, "JMP", "u.s") {
+        Ok(_) => { assert false }
+        Err(e) => { assert e.kind == P9ErrKind.LowerError && e.message.contains("undefined branch label `ghost`") }
+    }
+    match cfg.resolve_branch_bb(pc_oob_hi, InstrIdx.zero(), ln, "JMP", "u.s") {
+        Ok(_) => { assert false }
+        Err(e) => { assert e.kind == P9ErrKind.LowerError && e.message.contains("PC-relative target `99(PC)` out of range") }
+    }
+    match cfg.resolve_branch_bb(pc_oob_lo, InstrIdx.zero(), ln, "JMP", "u.s") {
+        Ok(_) => { assert false }
+        Err(e) => { assert e.kind == P9ErrKind.LowerError && e.message.contains("PC-relative target `-99(PC)` out of range") }
+    }
+    match cfg.resolve_branch_bb(pc_ovf, InstrIdx.from(1), ln, "JMP", "u.s") {
+        Ok(_) => { assert false }
+        Err(e) => { assert e.kind == P9ErrKind.LowerError && e.message.contains("out of range") }
+    }
+    match cfg.resolve_branch_bb(Operand.make_imm(42), InstrIdx.zero(), ln, "JMP", "u.s") {
+        Ok(_) => { assert false }
+        Err(e) => { assert e.kind == P9ErrKind.LowerError && e.message.contains("invalid branch target") }
+    }
+}
+
+@test
+fn test_branch_cfg_four_arch_parity_and_negative_controls() {
+    // 1. Positive boundary cases across all 4 machine arches:
+    //    - multi-label aliasing to the same instruction (`alias1:`/`alias2:`)
+    //    - end-of-function `ninst` label (`eof_lbl:` after final inst with no trailing RET)
+    //    - `PCALIGN`/`FUNCDATA`/`PCDATA` ignored in `N(PC)` offsets + arch-specific branch ops
+    let amd64_ok = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·BranchOk(SB), NOSPLIT, $0-16",
+            "    MOVQ x+0(FP), AX",
+            "    TESTQ AX, AX",
+            "    JEQ alias1",
+            "    CMPQ AX, $1",
+            "    JEQ alias2",
+            "    CMPQ AX, $2",
+            "    JEQ 2(PC)",
+            "    PCALIGN $16",
+            "    JMP eof_lbl",
+            "alias1:",
+            "alias2:",
+            "    ADDQ $10, AX",
+            "    MOVQ AX, ret+8(FP)",
+            "eof_lbl:",
+    ])
+    let arm64_ok = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·BranchOk(SB), NOSPLIT, $0-16",
+            "    MOVD x+0(FP), R0",
+            "    CBZ R0, alias1",
+            "    TBZ $0, R0, alias2",
+            "    CBNZ R0, 2(PC)",
+            "    PCALIGN $16",
+            "    B eof_lbl",
+            "alias1:",
+            "alias2:",
+            "    ADD $10, R0, R0",
+            "    MOVD R0, ret+8(FP)",
+            "eof_lbl:",
+    ])
+    let arm32_ok = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·BranchOk(SB), NOSPLIT, $0-8",
+            "    MOVW x+0(FP), R0",
+            "    CMP $0, R0",
+            "    B.EQ alias1",
+            "    CMP $1, R0",
+            "    BEQ alias2",
+            "    BNE 2(PC)",
+            "    PCALIGN $16",
+            "    B eof_lbl",
+            "alias1:",
+            "alias2:",
+            "    ADD $10, R0, R0",
+            "    MOVW R0, ret+4(FP)",
+            "eof_lbl:",
+    ])
+    let riscv64_ok = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·BranchOk(SB), NOSPLIT, $0-16",
+            "    MOV x+0(FP), X10",
+            "    BEQZ X10, alias1",
+            "    MOV $1, X11",
+            "    BEQ X10, X11, alias2",
+            "    BNEZ X10, 2(PC)",
+            "    PCALIGN $16",
+            "    JAL X0, eof_lbl",
+            "alias1:",
+            "alias2:",
+            "    ADD $10, X10, X10",
+            "    MOV X10, ret+8(FP)",
+            "eof_lbl:",
+    ])
+
+    let ok_arches List[Arch] = [Arch.Amd64, Arch.Arm64, Arch.Arm32, Arch.Riscv64]
+    let ok_srcs List[Text] = [amd64_ok, arm64_ok, arm32_ok, riscv64_ok]
+    var ai = 0
+    while ai < len(ok_arches) {
+        let tr = Translator.new(TranslateConfig.for_arch(ok_arches[ai], "branch_ok"))
+        match tr.translate_source("branch_ok.s", ok_srcs[ai]) {
+            Ok(res) => {
+                assert len(res.fn_blocks) == 1
+                assert res.kir.contains("br ")
+                assert res.kir.contains("ret ")
+            }
+            Err(_) => { assert false }
+        }
+        ai += 1
+    }
+
+    // 2. Empty function (`ninst == 0`, with directive + label) must NOT emit self-loop `jmp bb1()` inside `bb1`
+    let empty_s = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·EmptyFn(SB), NOSPLIT, $0-0",
+            "    PCALIGN $16",
+            "only_lbl:",
+    ])
+    ai = 0
+    while ai < len(ok_arches) {
+        let tr = Translator.new(TranslateConfig.for_arch(ok_arches[ai], "empty_fn"))
+        match tr.translate_source("empty_fn.s", empty_s) {
+            Ok(res) => {
+                assert len(res.fn_blocks) == 1
+                // Entry `bb0` jumps to `bb1`, and `bb1` must immediately `ret` (never `jmp bb1()`!)
+                assert res.kir.contains("bb1():\n    ret\n")
+            }
+            Err(_) => { assert false }
+        }
+        ai += 1
+    }
+
+    // 3. AMD64 register-named label vs indirect `JMP AX` disambiguation preserved
+    let amd64_reg_lbl = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·RegLbl(SB), NOSPLIT, $0-8",
+            "    JMP AX",
+            "AX:",
+            "    MOVQ $7, ret+0(FP)",
+            "    RET",
+    ])
+    match Translator.translate_amd64("reg_lbl", amd64_reg_lbl) {
+        Ok(res) => {
+            // `AX:` is a defined label, so `JMP AX` must branch to label (not `call_indirect`)!
+            assert !res.kir.contains("call_indirect")
+        }
+        Err(_) => { assert false }
+    }
+
+    // 4. Negative controls across ALL 4 machine arches:
+    //    (a) negative out-of-bounds `N(PC)`
+    //    (b) past-`ninst` out-of-bounds `N(PC)`
+    //    (c) undefined named label
+    //    (d) invalid branch target operand kind (`$42`)
+    let neg_neg_pc List[Text] = [
+        join_lines(["#include \"textflag.h\"", "TEXT ·Neg(SB), NOSPLIT, $0-0", "    JMP -5(PC)", "    RET"]),
+        join_lines(["#include \"textflag.h\"", "TEXT ·Neg(SB), NOSPLIT, $0-0", "    B -5(PC)", "    RET"]),
+        join_lines(["#include \"textflag.h\"", "TEXT ·Neg(SB), NOSPLIT, $0-0", "    B -5(PC)", "    RET"]),
+        join_lines(["#include \"textflag.h\"", "TEXT ·Neg(SB), NOSPLIT, $0-0", "    JMP -5(PC)", "    RET"]),
+    ]
+    let neg_past_pc List[Text] = [
+        join_lines(["#include \"textflag.h\"", "TEXT ·Past(SB), NOSPLIT, $0-0", "    JEQ 20(PC)", "    RET"]),
+        join_lines(["#include \"textflag.h\"", "TEXT ·Past(SB), NOSPLIT, $0-0", "    CBZ R0, 20(PC)", "    RET"]),
+        join_lines(["#include \"textflag.h\"", "TEXT ·Past(SB), NOSPLIT, $0-0", "    B.EQ 20(PC)", "    RET"]),
+        join_lines(["#include \"textflag.h\"", "TEXT ·Past(SB), NOSPLIT, $0-0", "    BEQZ X10, 20(PC)", "    RET"]),
+    ]
+    let neg_undef_lbl List[Text] = [
+        join_lines(["#include \"textflag.h\"", "TEXT ·Undef(SB), NOSPLIT, $0-0", "    JEQ no_such_lbl", "    RET"]),
+        join_lines(["#include \"textflag.h\"", "TEXT ·Undef(SB), NOSPLIT, $0-0", "    TBZ $1, R0, no_such_lbl", "    RET"]),
+        join_lines(["#include \"textflag.h\"", "TEXT ·Undef(SB), NOSPLIT, $0-0", "    BEQ no_such_lbl", "    RET"]),
+        join_lines(["#include \"textflag.h\"", "TEXT ·Undef(SB), NOSPLIT, $0-0", "    BEQ X10, X11, no_such_lbl", "    RET"]),
+    ]
+    let neg_bad_kind List[Text] = [
+        join_lines(["#include \"textflag.h\"", "TEXT ·BadKind(SB), NOSPLIT, $0-0", "    JEQ $42", "    RET"]),
+        join_lines(["#include \"textflag.h\"", "TEXT ·BadKind(SB), NOSPLIT, $0-0", "    BEQ $42", "    RET"]),
+        join_lines(["#include \"textflag.h\"", "TEXT ·BadKind(SB), NOSPLIT, $0-0", "    BEQ $42", "    RET"]),
+        join_lines(["#include \"textflag.h\"", "TEXT ·BadKind(SB), NOSPLIT, $0-0", "    BEQZ X10, $42", "    RET"]),
+    ]
+
+    ai = 0
+    while ai < len(ok_arches) {
+        let tr = Translator.new(TranslateConfig.for_arch(ok_arches[ai], "neg_ctrl"))
+        assert_lower_err_contains(
+            tr.translate_source("neg.s", neg_neg_pc[ai]),
+            "PC-relative target `-5(PC)`",
+            "out of range"
+        )
+        assert_lower_err_contains(
+            tr.translate_source("past.s", neg_past_pc[ai]),
+            "PC-relative target `20(PC)`",
+            "out of range"
+        )
+        assert_lower_err_contains(
+            tr.translate_source("undef.s", neg_undef_lbl[ai]),
+            "undefined branch label",
+            "no_such_lbl"
+        )
+        assert_lower_err_contains(tr.translate_source("bad.s", neg_bad_kind[ai]), "invalid branch target", "")
+        ai += 1
+    }
+}
