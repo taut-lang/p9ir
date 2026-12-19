@@ -341,7 +341,7 @@ impl Amd64X87Id {
             let r = Amd64X87Id.from(idx)
             return r
         }
-        if name.len() == 3 && name.starts_with("ST") {
+        if name.len() == 3 && name.byte_at(0) == 83 && name.byte_at(1) == 84 {
             let idx = parse_small_reg_num(name, 2, 7)
             let r = Amd64X87Id.from(idx)
             return r
