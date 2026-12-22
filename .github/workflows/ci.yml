@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   verify-and-test:
     name: Taut Verify + AOT/Kova/JIT Tests + 200 Alive2 Z3 Proofs (${{ matrix.os }})
@@ -21,16 +25,17 @@ jobs:
 
       - name: Setup Taut & Kova Toolchain (taut-kit shared action)
         id: toolchain
-        uses: taut-lang/taut-kit/.github/actions/setup-taut-kova@be63f91c7ba97a1e140188fe0cdc05b1d894d38e
+        uses: taut-lang/taut-kit/.github/actions/setup-taut-kova@9703a8cbeb9bc98f25dfeb20dadbe2f2aa9d7271
 
       - name: Restore Taut incremental verification & build cache
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/taut-cache
-          key: taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_sha_short }}-${{ hashFiles('taut.toml') }}-${{ github.sha }}
+          key: taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-${{ hashFiles('taut.toml') }}-${{ github.sha }}
           restore-keys: |
-            taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_sha_short }}-${{ hashFiles('taut.toml') }}-
-            taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_sha_short }}-
+            taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-${{ hashFiles('taut.toml') }}-
+            taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-
+            taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Policy & OOP / D-54 / D-76 Anti-Backsliding Lint Gate
         shell: bash
