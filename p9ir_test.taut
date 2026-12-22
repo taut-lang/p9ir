@@ -11,6 +11,7 @@
 
 import std.collections
 import std.text
+import taut_kit.kova_sdk as ksdk
 import core.*
 
 pure fn join_lines(lines List[Text]) Text {
@@ -1940,4 +1941,260 @@ fn test_exhaustive_arch_abi_invariants_and_distinct_reg_assignments() {
     }
     assert abi0_sig.params[3].offset.raw() + abi0_sig.params[3].size <= abi0_sig.rets[0].offset.raw()
     assert abi0_sig.rets[0].offset.raw() + abi0_sig.rets[0].size <= abi0_sig.rets[1].offset.raw()
+}
+
+@test
+fn test_kova_sdk_kbc_emit_multi_arch_and_relocs() {
+    // 1. ARM64: scalar math + loop + bit intrinsics + atomic RMW + RODATA/DATA/BSS + Darwin trampoline
+    let arm64_src = join_lines([
+            "#include \"textflag.h\"",
+            "DATA ·kbc_tbl<>+0(SB)/8, $0x1122334455667788",
+            "DATA ·kbc_tbl<>+8(SB)/8, $·KbcSumLoop(SB)",
+            "GLOBL ·kbc_tbl<>(SB), RODATA|NOPTR, $16",
+            "GLOBL ·kbc_bss(SB), NOPTR, $32",
+            "TEXT ·KbcSumLoop(SB), NOSPLIT, $0-24",
+            "    MOVD a+0(FP), R0",
+            "    MOVD n+8(FP), R1",
+            "    MOVD $0, R2",
+            "loop:",
+            "    CBZ R1, done",
+            "    ADD R0, R2, R2",
+            "    SUB $1, R1, R1",
+            "    B loop",
+            "done:",
+            "    MOVD R2, ret+16(FP)",
+            "    RET",
+            "TEXT ·KbcAtomicXadd(SB), NOSPLIT, $0-24",
+            "    MOVD ptr+0(FP), R0",
+            "    MOVD delta+8(FP), R1",
+            "    LDADDALD R1, (R0), R2",
+            "    ADD R1, R2, R2",
+            "    MOVD R2, ret+16(FP)",
+            "    RET",
+            "TEXT ·KbcLoadTbl(SB), NOSPLIT, $0-8",
+            "    MOVD ·kbc_tbl<>+0(SB), R0",
+            "    MOVD R0, ret+0(FP)",
+            "    RET",
+            "TEXT ·libc_getpid_trampoline(SB), NOSPLIT, $0-0",
+            "    JMP libc_getpid(SB)",
+    ])
+    match Translator.translate_arm64_kbc("kbc_arm64", arm64_src) {
+        Ok(res) => {
+            assert len(res.funcs) == 4
+            assert len(res.data_blobs) == 2
+            assert res.darwin_trampolines == 1
+            assert len(res.externs) == 1 && res.externs[0] == "getpid"
+            match ksdk.KbcHeaderInfo.validate(res.kbc) {
+                Ok(hdr) => {
+                    assert hdr.version == ksdk.KBC_VER_VAL
+                    assert hdr.fn_count == 5 // 1 extern + 4 defined
+                    assert (hdr.flags & ksdk.KBC_FLAG_EXT_META) != 0
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 2. AMD64: scalar + FP + branches + bitops -> direct KBC v1
+    let amd64_src = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·Amd64Abs(SB), NOSPLIT, $0-16",
+            "    MOVQ x+0(FP), AX",
+            "    MOVQ AX, CX",
+            "    NEGQ CX",
+            "    CMPQ AX, $0",
+            "    CMOVQLT CX, AX",
+            "    MOVQ AX, ret+8(FP)",
+            "    RET",
+            "TEXT ·Amd64Rev(SB), NOSPLIT, $0-16",
+            "    MOVQ x+0(FP), AX",
+            "    BSWAPQ AX",
+            "    MOVQ AX, ret+8(FP)",
+            "    RET",
+    ])
+    match Translator.translate_amd64_kbc("kbc_amd64", amd64_src) {
+        Ok(res) => {
+            assert len(res.funcs) == 2
+            match ksdk.KbcHeaderInfo.validate(res.kbc) {
+                Ok(hdr) => { assert hdr.fn_count == 2 }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 3. RISC-V64: Zbb + branches + atomic swap -> direct KBC v1
+    let rv_src = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·RvMin(SB), NOSPLIT, $0-24",
+            "    MOV a+0(FP), A0",
+            "    MOV b+8(FP), A1",
+            "    BLT A0, A1, done",
+            "    MOV A1, A0",
+            "done:",
+            "    MOV A0, ret+16(FP)",
+            "    RET",
+            "TEXT ·RvXchg(SB), NOSPLIT, $0-24",
+            "    MOV ptr+0(FP), A0",
+            "    MOV val+8(FP), A1",
+            "    AMOSWAPD A1, (A0), A2",
+            "    MOV A2, ret+16(FP)",
+            "    RET",
+    ])
+    match Translator.translate_riscv64_kbc("kbc_rv64", rv_src) {
+        Ok(res) => {
+            assert len(res.funcs) == 2
+            match ksdk.KbcHeaderInfo.validate(res.kbc) {
+                Ok(hdr) => { assert hdr.fn_count == 2 }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 4. WebAssembly: structured If/Else/End + I64Rotl -> direct KBC v1
+    let wasm_src = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·WasmMin(SB), NOSPLIT, $0-24",
+            "    I64Load a+0(FP)",
+            "    Set R0",
+            "    I64Load b+8(FP)",
+            "    Set R1",
+            "    Get R0",
+            "    Get R1",
+            "    I64LtS",
+            "    If",
+            "        Get SP",
+            "        Get R0",
+            "        I64Store ret+16(FP)",
+            "    Else",
+            "        Get SP",
+            "        Get R1",
+            "        I64Store ret+16(FP)",
+            "    End",
+            "    RET",
+    ])
+    match Translator.translate_wasm_kbc("kbc_wasm", wasm_src) {
+        Ok(res) => {
+            assert len(res.funcs) == 1
+            match ksdk.KbcHeaderInfo.validate(res.kbc) {
+                Ok(hdr) => { assert hdr.fn_count == 1 }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 5. Type & target triple bridges to `taut_kit.kova_sdk`
+    assert KirTy.Void.to_kbc_tag() == ksdk.K_TY_VOID
+    assert KirTy.I64.to_kbc_tag() == ksdk.K_TY_I64
+    assert KirTy.F64.to_kbc_tag() == ksdk.K_TY_F64
+    assert KirTy.Ptr.to_kbc_tag() == ksdk.K_TY_PTR
+    assert KirTy.V128.to_kbc_tag() == ksdk.K_TY_V128
+    assert KirTy.I32.to_kbc_type() == ksdk.KbcType.KbcI32
+    match Arch.Arm64.to_kova_target("darwin") {
+        Ok(t) => { assert t.name() == "aarch64-macos" }
+        Err(_) => { assert false }
+    }
+    match Arch.Amd64.to_kova_target("linux") {
+        Ok(t) => { assert t.name() == "x86_64-linux" }
+        Err(_) => { assert false }
+    }
+    match Arch.Riscv64.to_kova_target("linux") {
+        Ok(t) => { assert t.name() == "riscv64-linux" }
+        Err(_) => { assert false }
+    }
+    match Arch.Wasm.to_kova_target("js") {
+        Ok(t) => { assert t.name() == "wasm32" }
+        Err(_) => { assert false }
+    }
+    // 32-bit architectures fail closed on `to_kova_target`
+    match Arch.X86_32.to_kova_target("linux") {
+        Ok(_) => { assert false }
+        Err(_) => {}
+    }
+    match Arch.Arm32.to_kova_target("linux") {
+        Ok(_) => { assert false }
+        Err(_) => {}
+    }
+}
+
+@test
+fn test_kbc_emit_fail_closed_negatives() {
+    // 1. `atomic_cas` (CASALD) succeeds on text KIR (`--emit-kir`) but MUST fail closed on KBC v1
+    //    because `taut_kit.kova_sdk` KbcBuilder does not yet implement `K_OP_ATOMIC_CAS`.
+    let cas_src = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·Cas64(SB), NOSPLIT, $0-32",
+            "    MOVD ptr+0(FP), R0",
+            "    MOVD old+8(FP), R1",
+            "    MOVD new+16(FP), R2",
+            "    MOVD R1, R3",
+            "    CASALD R3, (R0), R2",
+            "    CMP R1, R3",
+            "    CSET EQ, R0",
+            "    MOVD R0, ret+24(FP)",
+            "    RET",
+    ])
+    match Translator.translate_arm64("cas_kir", cas_src) {
+        Ok(kir_res) => { assert kir_res.kir.contains("atomic_cas.acq_rel.i64") }
+        Err(_) => { assert false }
+    }
+    match Translator.translate_arm64_kbc("cas_kbc", cas_src) {
+        Ok(_) => { assert false }
+        Err(e) => {
+            assert e.is_unsupported_op()
+            assert e.message.contains("atomic_cas")
+        }
+    }
+
+    // 2. Legacy text-only `KirModuleBuilder.add_func` MUST fail closed on `emit_kbc`
+    var mb_legacy = KirModuleBuilder.new("legacy_only")
+    mb_legacy.add_func("f", "fn @f() -> () cc(c) {\nbb0():\n    ret\n}\n", 1)
+    match mb_legacy.emit_kbc() {
+        Ok(_) => { assert false }
+        Err(e) => { assert e.message.contains("legacy") }
+    }
+
+    // 3. Variadic extern MUST fail closed on `emit_kbc`
+    var mb_var = KirModuleBuilder.new("var_ext")
+    mb_var.add_extern(KirExternDecl {
+            name = "printf",
+            param_tys = [KirTy.Ptr],
+            ret_tys = [KirTy.I32],
+            cc = "c",
+            is_variadic = true,
+    })
+    match mb_var.emit_kbc() {
+        Ok(_) => { assert false }
+        Err(e) => {
+            assert e.is_unsupported_op()
+            assert e.message.contains("variadic")
+        }
+    }
+
+    // 4. Unknown calling convention MUST fail closed on `emit_kbc`
+    var mb_cc = KirModuleBuilder.new("bad_cc")
+    var fb_cc = KirFuncBuilder.new("bad_fn", false, [], [], "bogus_cc", false)
+    fb_cc.emit_ret([])
+    mb_cc.add_func_builder(fb_cc)
+    match mb_cc.emit_kbc() {
+        Ok(_) => { assert false }
+        Err(e) => { assert e.message.contains("bogus_cc") }
+    }
+
+    // 5. Malformed float literal fails closed via `try_parse_f64_lit_bits`
+    match try_parse_f64_lit_bits("not_a_float") {
+        Ok(_) => { assert false }
+        Err(_) => {}
+    }
+    match try_parse_f64_lit_bits("0x") {
+        Ok(_) => { assert false }
+        Err(_) => {}
+    }
+    match try_parse_f64_lit_bits("0x1.8p+1") {
+        Ok(bits) => { assert bits == (3.0).to_bits() }
+        Err(_) => { assert false }
+    }
 }

@@ -66,7 +66,7 @@ impl Amd64Lower {
             }
             if dst_xmm {
                 let bits = if ops[0].kind == OperandKind.FloatImm {
-                    self.fb.const_f64_lit_bits(ops[0].reg)
+                    self.fb.try_const_f64_lit_bits(ops[0].reg, self.ctx.file_name, line, mn)?
                 } else if ops[0].kind == OperandKind.Imm {
                     self.fb.const_i64(ops[0].imm)
                 } else {
@@ -90,7 +90,7 @@ impl Amd64Lower {
                 let (lo, _) = self.read_xmm(ops[0].reg, line, mn)?
                 lo
             } else if ops[0].kind == OperandKind.FloatImm {
-                self.fb.const_f64_lit_bits(ops[0].reg)
+                self.fb.try_const_f64_lit_bits(ops[0].reg, self.ctx.file_name, line, mn)?
             } else {
                 let addr = self.eval_mem_addr(ops[0], line, mn)?
                 self.fb.load_mem_i64(addr, 8, false)

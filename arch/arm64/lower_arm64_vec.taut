@@ -152,7 +152,7 @@ impl Arm64Lower {
                 return Ok(true)
             }
             if src.kind == core.OperandKind.FloatImm && dst_fp {
-                let v_e21 = self.fb.const_f64_lit_bits(src.reg)
+                let v_e21 = self.fb.try_const_f64_lit_bits(src.reg, self.ctx.file_name, line, mn)?
                 discard self.write_fp(dst.reg, v_e21)?
                 return Ok(true)
             }
@@ -191,7 +191,7 @@ impl Arm64Lower {
                 return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "FCMPD requires 2 operands"))
             }
             let s1 = if ops[0].kind == core.OperandKind.FloatImm {
-                self.fb.const_f64_lit_bits(ops[0].reg)
+                self.fb.try_const_f64_lit_bits(ops[0].reg, self.ctx.file_name, line, mn)?
             } else if ops[0].kind == core.OperandKind.Imm {
                 self.fb.const_i64(ops[0].imm)
             } else {

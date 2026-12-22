@@ -178,7 +178,7 @@ impl KirModuleBuilder {
             pi += 1
         }
         fb.emit_tailcall(sig.c_sym, args)
-        self.add_func(tramp_kir_name, fb.finish(), fb.inst_count)
+        self.add_func_builder(fb)
         self.trampolines += 1
     }
 }

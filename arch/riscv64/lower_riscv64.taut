@@ -213,98 +213,6 @@ impl Riscv64Lower {
         self.fb.emit_ret(rvals)
     }
 
-    // Safe `vl`-bounded byte load (0..8 bytes packed little-endian into an i64) for `VLE8V`.
-    fn emit_rvv_load_bytes(inout self, addr_i64 KirValId, elem_bytes Int) KirValId {
-        let vl = self.fb.load_slot_i64(self.vl_slot)
-        let nbytes = if elem_bytes == 1 { vl } else { self.fb.mul_i64_imm(vl, elem_bytes) }
-        let acc_slot = self.fb.alloc_slot(8, 8)
-        let idx_slot = self.fb.alloc_slot(8, 8)
-        self.fb.store_slot_const(acc_slot, 0)
-        self.fb.store_slot_const(idx_slot, 0)
-
-        let hdr = self.fb.new_block("rvv_ld_hdr")
-        let body = self.fb.new_block("rvv_ld_body")
-        let done = self.fb.new_block("rvv_ld_done")
-        self.fb.emit_jmp(hdr)
-
-        self.fb.switch_to(hdr)
-        let i = self.fb.load_slot_i64(idx_slot)
-        let cond = self.fb.icmp("ult", i, nbytes)
-        self.fb.emit_br(cond, body, done)
-
-        self.fb.switch_to(body)
-        let bi = self.fb.load_slot_i64(idx_slot)
-        let baddr = self.fb.add_i64(addr_i64, bi)
-        let bv = self.fb.load_mem_i64(baddr, 1, false)
-        let sh = self.fb.shl_i64_imm(bi, 3)
-        let old = self.fb.load_slot_i64(acc_slot)
-        let v_e0 = self.fb.shl_i64(bv, sh)
-        let nxt_acc = self.fb.or_i64(old, v_e0)
-        self.fb.store_slot_i64(acc_slot, nxt_acc)
-        let v_e1 = self.fb.add_i64_imm(bi, 1)
-        self.fb.store_slot_i64(idx_slot, v_e1)
-        self.fb.emit_jmp(hdr)
-
-        self.fb.switch_to(done)
-        self.fb.load_slot_i64(acc_slot)
-    }
-
-    // Safe `vl`-bounded byte store for `VSE8V`/`VSE32V`/`VSE64V`.
-    fn emit_rvv_store_bytes(inout self, addr_i64 KirValId, val_i64 KirValId, elem_bytes Int) {
-        let vl = self.fb.load_slot_i64(self.vl_slot)
-        let nbytes = if elem_bytes == 1 { vl } else { self.fb.mul_i64_imm(vl, elem_bytes) }
-        let idx_slot = self.fb.alloc_slot(8, 8)
-        self.fb.store_slot_const(idx_slot, 0)
-
-        let hdr = self.fb.new_block("rvv_st_hdr")
-        let body = self.fb.new_block("rvv_st_body")
-        let done = self.fb.new_block("rvv_st_done")
-        self.fb.emit_jmp(hdr)
-
-        self.fb.switch_to(hdr)
-        let i = self.fb.load_slot_i64(idx_slot)
-        let cond = self.fb.icmp("ult", i, nbytes)
-        self.fb.emit_br(cond, body, done)
-
-        self.fb.switch_to(body)
-        let bi = self.fb.load_slot_i64(idx_slot)
-        let sh = self.fb.shl_i64_imm(bi, 3)
-        let v_e2 = self.fb.lshr_i64(val_i64, sh)
-        let bv = self.fb.zext8_i64(v_e2)
-        let v_e3 = self.fb.add_i64(addr_i64, bi)
-        self.fb.store_mem_i64(v_e3, bv, 1)
-        let v_e4 = self.fb.add_i64_imm(bi, 1)
-        self.fb.store_slot_i64(idx_slot, v_e4)
-        self.fb.emit_jmp(hdr)
-
-        self.fb.switch_to(done)
-    }
-
-    // Compute active-lane 8-bit RVV mask for `VMSEQ`/`VMSNE` across `vl` byte lanes.
-    fn emit_rvv_cmp_bytes_mask(inout self, a_i64 KirValId, b_i64 KirValId, is_ne Bool) KirValId {
-        let vl = self.fb.load_slot_i64(self.vl_slot)
-        let m8 = self.fb.const_i64(255)
-        let z0 = self.fb.const_i64(0)
-        let pred = if is_ne { "ne" } else { "eq" }
-        var mask = z0
-        var lane = 0
-        while lane < 8 {
-            let v_e5 = self.fb.const_i64(lane)
-            let active = self.fb.icmp("ult", v_e5, vl)
-            let v_e6 = self.fb.lshr_i64_imm(a_i64, lane * 8)
-            let la = self.fb.and_i64(v_e6, m8)
-            let v_e7 = self.fb.lshr_i64_imm(b_i64, lane * 8)
-            let lb = self.fb.and_i64(v_e7, m8)
-            let v_e8 = self.fb.i1_to_i64(active)
-            let v_e9 = self.fb.icmp_i64(pred, la, lb)
-            let hit = self.fb.and_i64(v_e8, v_e9)
-            let v_e10 = self.fb.shl_i64_imm(hit, lane)
-            mask = self.fb.or_i64(mask, v_e10)
-            lane += 1
-        }
-        mask
-    }
-
     // =========================================================================
     // Single RISC-V64 Instruction Lowering
     // =========================================================================
@@ -1449,7 +1357,7 @@ impl Riscv64Lower {
             mb.register_data_ref(st.data_refs[dri])
             dri += 1
         }
-        mb.add_func(st.sig.name, st.fb.finish(), st.fb.inst_count)
+        mb.add_func_builder(st.fb)
         Ok(true)
     }
 }

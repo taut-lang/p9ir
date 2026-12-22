@@ -1,0 +1,237 @@
+// arch/arm64/lower_arm64_flags.taut — ARM64 NZCV Flag Computation & Condition Evaluation Helpers
+//
+// Extracted from `arch/arm64/lower_arm64.taut` to keep every production lowering module
+// cohesive and well under the ecosystem `1,450 LOC` modularity cap.
+
+import std.text
+import core
+
+impl Arm64Lower {
+    // =========================================================================
+    // ARM64 NZCV Flag Computation & Condition Evaluation
+    // =========================================================================
+
+    fn set_flags_logic(inout self, res core.KirValId, is32 Bool) {
+        let v = if is32 { self.fb.sext32_i64(res) } else { res }
+        let z0 = self.fb.const_i64(0)
+        let n_i1 = self.fb.icmp("slt", v, z0)
+        let z_i1 = self.fb.icmp("eq", v, z0)
+        let v_e14 = self.fb.i1_to_i64(n_i1)
+        self.fb.store_slot_i64(self.flag_n, v_e14)
+        let v_e15 = self.fb.i1_to_i64(z_i1)
+        self.fb.store_slot_i64(self.flag_z, v_e15)
+        self.fb.store_slot_i64(self.flag_c, z0)
+        self.fb.store_slot_i64(self.flag_v, z0)
+    }
+
+    // `ADDS`: computes `a + b` (and optional `cin` 0/1) setting N, Z, C, V
+    fn set_flags_add(inout self, a_in core.KirValId, b_in core.KirValId, cin core.KirValId, is32 Bool) core.KirValId {
+        let a = if is32 { self.fb.zext32_i64(a_in) } else { a_in }
+        let b = if is32 { self.fb.zext32_i64(b_in) } else { b_in }
+        let ab = self.fb.add_i64(a, b)
+        let sum_raw = if cin.is_valid() { self.fb.add_i64(ab, cin) } else { ab }
+        let res = if is32 { self.fb.zext32_i64(sum_raw) } else { sum_raw }
+        let res_s = if is32 { self.fb.sext32_i64(res) } else { res }
+        let a_s = if is32 { self.fb.sext32_i64(a) } else { a }
+        let b_s = if is32 { self.fb.sext32_i64(b) } else { b }
+
+        let z0 = self.fb.const_i64(0)
+        let n_i1 = self.fb.icmp("slt", res_s, z0)
+        let z_i1 = self.fb.icmp("eq", res_s, z0)
+
+        // Unsigned carry:
+        // For 32-bit: `sum_raw >= 0x1_0000_0000` (since a, b in [0, 2^32-1], cin in {0,1}, sum_raw fits in i64!)
+        // For 64-bit: `(ab <u a) || (cin != 0 && sum_raw <u ab)`
+        let c_i1 = if is32 {
+            let hi32 = self.fb.lshr_i64_imm(sum_raw, 32)
+            self.fb.icmp("ne", hi32, z0)
+        } else {
+            let c1 = self.fb.icmp("ult", ab, a)
+            if cin.is_valid() {
+                let c2 = self.fb.icmp("ult", sum_raw, ab)
+                let v_e16 = self.fb.i1_to_i64(c1)
+                let v_e17 = self.fb.i1_to_i64(c2)
+                let both = self.fb.or_i64(v_e16, v_e17)
+                self.fb.i64_to_i1(both)
+            } else {
+                c1
+            }
+        }
+
+        // Signed overflow: `((a_s ^ res_s) & (b_s ^ res_s)) < 0`
+        let x1 = self.fb.xor_i64(a_s, res_s)
+        let x2 = self.fb.xor_i64(b_s, res_s)
+        let ov = self.fb.and_i64(x1, x2)
+        let v_i1 = self.fb.icmp("slt", ov, z0)
+
+        let v_e18 = self.fb.i1_to_i64(n_i1)
+        self.fb.store_slot_i64(self.flag_n, v_e18)
+        let v_e19 = self.fb.i1_to_i64(z_i1)
+        self.fb.store_slot_i64(self.flag_z, v_e19)
+        let v_e20 = self.fb.i1_to_i64(c_i1)
+        self.fb.store_slot_i64(self.flag_c, v_e20)
+        let v_e21 = self.fb.i1_to_i64(v_i1)
+        self.fb.store_slot_i64(self.flag_v, v_e21)
+        res
+    }
+
+    // `SUBS` / `CMP`: computes `lhs - rhs` (ARM64 C = 1 when NO borrow, i.e., `lhs >=u rhs`!)
+    // For `SBCS` (`use_carry = true`): computes `lhs - rhs - (1 - C_in)` = `lhs + (~rhs) + C_in`!
+    fn set_flags_sub(inout self, lhs_in core.KirValId, rhs_in core.KirValId, use_carry Bool, is32 Bool) core.KirValId {
+        let lhs = if is32 { self.fb.zext32_i64(lhs_in) } else { lhs_in }
+        let rhs = if is32 { self.fb.zext32_i64(rhs_in) } else { rhs_in }
+        let z0 = self.fb.const_i64(0)
+        let c1 = self.fb.const_i64(1)
+
+        var borrow = z0
+        if use_carry {
+            let cin = self.fb.load_slot_i64(self.flag_c)
+            borrow = self.fb.sub_i64(c1, cin) // borrow = 1 - C
+        }
+        let d1 = self.fb.sub_i64(lhs, rhs)
+        let diff_raw = if use_carry { self.fb.sub_i64(d1, borrow) } else { d1 }
+        let res = if is32 { self.fb.zext32_i64(diff_raw) } else { diff_raw }
+        let res_s = if is32 { self.fb.sext32_i64(res) } else { res }
+        let lhs_s = if is32 { self.fb.sext32_i64(lhs) } else { lhs }
+        let rhs_s = if is32 { self.fb.sext32_i64(rhs) } else { rhs }
+
+        let n_i1 = self.fb.icmp("slt", res_s, z0)
+        let z_i1 = self.fb.icmp("eq", res_s, z0)
+
+        // ARM64 Carry on subtraction = NOT borrow:
+        // Without carry-in: `lhs >=u rhs`
+        // With borrow `b in {0,1}`: `!(lhs <u rhs || (b != 0 && d1 == 0))`
+        let c_i1 = if !use_carry {
+            self.fb.icmp("uge", lhs, rhs)
+        } else {
+            let b1 = self.fb.icmp("ult", lhs, rhs)
+            let b2_a = self.fb.icmp("ne", borrow, z0)
+            let b2_b = self.fb.icmp("eq", d1, z0)
+            let v_e22 = self.fb.i1_to_i64(b2_a)
+            let v_e23 = self.fb.i1_to_i64(b2_b)
+            let b2 = self.fb.and_i64(v_e22, v_e23)
+            let v_e24 = self.fb.i1_to_i64(b1)
+            let any_b = self.fb.or_i64(v_e24, b2)
+            self.fb.icmp("eq", any_b, z0)
+        }
+
+        // Signed overflow on sub: `((lhs_s ^ rhs_s) & (lhs_s ^ res_s)) < 0`
+        let x1 = self.fb.xor_i64(lhs_s, rhs_s)
+        let x2 = self.fb.xor_i64(lhs_s, res_s)
+        let ov = self.fb.and_i64(x1, x2)
+        let v_i1 = self.fb.icmp("slt", ov, z0)
+
+        let v_e25 = self.fb.i1_to_i64(n_i1)
+        self.fb.store_slot_i64(self.flag_n, v_e25)
+        let v_e26 = self.fb.i1_to_i64(z_i1)
+        self.fb.store_slot_i64(self.flag_z, v_e26)
+        let v_e27 = self.fb.i1_to_i64(c_i1)
+        self.fb.store_slot_i64(self.flag_c, v_e27)
+        let v_e28 = self.fb.i1_to_i64(v_i1)
+        self.fb.store_slot_i64(self.flag_v, v_e28)
+        res
+    }
+
+    fn eval_cond(inout self, cond Text, line core.LineNo, mn Text) Result[core.KirValId, core.P9Error] {
+        let z0 = self.fb.const_i64(0)
+        let c1 = self.fb.const_i64(1)
+        match cond {
+            "EQ" => {
+                let z = self.fb.load_slot_i64(self.flag_z)
+                Ok(self.fb.icmp("ne", z, z0))
+            }
+            "NE" => {
+                let z = self.fb.load_slot_i64(self.flag_z)
+                Ok(self.fb.icmp("eq", z, z0))
+            }
+            "HS" | "CS" => {
+                let c = self.fb.load_slot_i64(self.flag_c)
+                Ok(self.fb.icmp("ne", c, z0))
+            }
+            "LO" | "CC" => {
+                let c = self.fb.load_slot_i64(self.flag_c)
+                Ok(self.fb.icmp("eq", c, z0))
+            }
+            "MI" => {
+                let n = self.fb.load_slot_i64(self.flag_n)
+                Ok(self.fb.icmp("ne", n, z0))
+            }
+            "PL" => {
+                let n = self.fb.load_slot_i64(self.flag_n)
+                Ok(self.fb.icmp("eq", n, z0))
+            }
+            "VS" => {
+                let v = self.fb.load_slot_i64(self.flag_v)
+                Ok(self.fb.icmp("ne", v, z0))
+            }
+            "VC" => {
+                let v = self.fb.load_slot_i64(self.flag_v)
+                Ok(self.fb.icmp("eq", v, z0))
+            }
+            "HI" => {
+                // C == 1 && Z == 0
+                let c = self.fb.load_slot_i64(self.flag_c)
+                let z = self.fb.load_slot_i64(self.flag_z)
+                let nz = self.fb.xor_i64(z, c1)
+                let both = self.fb.and_i64(c, nz)
+                Ok(self.fb.icmp("ne", both, z0))
+            }
+            "LS" => {
+                // C == 0 || Z == 1
+                let c = self.fb.load_slot_i64(self.flag_c)
+                let z = self.fb.load_slot_i64(self.flag_z)
+                let nc = self.fb.xor_i64(c, c1)
+                let either = self.fb.or_i64(nc, z)
+                Ok(self.fb.icmp("ne", either, z0))
+            }
+            "GE" => {
+                let n = self.fb.load_slot_i64(self.flag_n)
+                let v = self.fb.load_slot_i64(self.flag_v)
+                Ok(self.fb.icmp("eq", n, v))
+            }
+            "LT" => {
+                let n = self.fb.load_slot_i64(self.flag_n)
+                let v = self.fb.load_slot_i64(self.flag_v)
+                Ok(self.fb.icmp("ne", n, v))
+            }
+            "GT" => {
+                // Z == 0 && N == V
+                let z = self.fb.load_slot_i64(self.flag_z)
+                let n = self.fb.load_slot_i64(self.flag_n)
+                let v = self.fb.load_slot_i64(self.flag_v)
+                let nv = self.fb.icmp_i64("eq", n, v)
+                let nz = self.fb.xor_i64(z, c1)
+                let both = self.fb.and_i64(nz, nv)
+                Ok(self.fb.icmp("ne", both, z0))
+            }
+            "LE" => {
+                // Z == 1 || N != V
+                let z = self.fb.load_slot_i64(self.flag_z)
+                let n = self.fb.load_slot_i64(self.flag_n)
+                let v = self.fb.load_slot_i64(self.flag_v)
+                let nv = self.fb.icmp_i64("ne", n, v)
+                let either = self.fb.or_i64(z, nv)
+                Ok(self.fb.icmp("ne", either, z0))
+            }
+            "AL" => {
+                Ok(self.fb.icmp("eq", z0, z0))
+            }
+            _ => Err(core.P9Error.lower(self.ctx.file_name, line, mn, f"unknown ARM64 condition `{cond}`"))
+        }
+    }
+}
+
+pure fn is_arm64_cond_name(c Text) Bool {
+    match c {
+        "EQ" | "NE" | "HS" | "CS" | "LO" | "CC" | "MI" | "PL"
+            | "VS" | "VC" | "HI" | "LS" | "GE" | "LT" | "GT" | "LE" | "AL" => true
+        _ => false
+    }
+}
+
+pure fn arm64_atomic_width(mn Text) Int {
+    if mn.ends_with("B") { 1 }
+    else if mn.ends_with("H") { 2 }
+    else if mn.ends_with("W") { 4 }
+    else { 8 }
+}

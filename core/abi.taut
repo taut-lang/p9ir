@@ -1227,7 +1227,10 @@ impl AsmFile {
                             relocs.push(KirDataReloc { offset = d.offset, target_sym = target })
                         }
                         DataValKind.FloatVal => {
-                            let bits = parse_f64_lit_bits(d.str_val)
+                            let bits = match try_parse_f64_lit_bits(d.str_val) {
+                                Ok(b) => b
+                                Err(msg) => return Err(P9Error.abi(self.file_name, d.line, msg))
+                            }
                             var bi = 0
                             while bi < d.width && bi < 8 && doff + bi < total_size {
                                 buf[doff + bi] = ((bits >> (bi * 8)) & 255).as(UInt8)

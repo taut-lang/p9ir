@@ -494,6 +494,7 @@ pure fn parse_pp_int(s Text) Int {
     }
     match s.parse_int() {
         Ok(v) => v
+        // @allow(silent_err_swallow: C99/Plan9 #if evaluates non-numeric macro tokens to 0)
         Err(_) => 0
     }
 }

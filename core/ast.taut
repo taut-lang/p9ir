@@ -281,7 +281,8 @@ pub const TF_NOFRAME       TextFlagMask = TextFlagMask.from(512)
 pub const TF_TOPFRAME      TextFlagMask = TextFlagMask.from(2048)
 pub const TF_ABIWRAPPER    TextFlagMask = TextFlagMask.from(4096)
 
-// Verified architectural limits
+// Verified architectural register-file capacities & frame/data bounds (non-enum scalar limits)
+// lint_style:allow(S047)
 pub const MAX_ARM64_GPRS   Int = 31 // R0..R30 (31 = ZR/SP)
 pub const MAX_AMD64_GPRS   Int = 16 // AX..R15
 pub const MAX_RISCV64_GPRS Int = 32 // X0..X31

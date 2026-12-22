@@ -1264,7 +1264,7 @@ impl WasmLower {
             mb.register_data_ref(st.data_refs[dri])
             dri += 1
         }
-        mb.add_func(st.sig.name, st.fb.finish(), st.fb.inst_count)
+        mb.add_func_builder(st.fb)
         Ok(true)
     }
 }

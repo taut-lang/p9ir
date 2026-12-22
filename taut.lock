@@ -11,6 +11,12 @@ sha256 = "92b227d674f0442f4878b507f472e3ac88d39ced166cbcbb6911a1f9452debf0"
 name = "p9ir"
 version = "0.4.0"
 source = "path:."
-sha256 = "730ff37ca72310424f7cb080995d1be4308b5e05af935bc8626a1a2df499e55d"
-dependencies = ["kova"]
+sha256 = "e1f44a230489c277d0125816147913edb855443b92132b8f167cb7e9c0b8afa1"
+dependencies = ["kova", "taut_kit"]
+
+[[package]]
+name = "taut_kit"
+version = "0.0.0"
+source = "git:https://github.com/taut-lang/taut-kit.git#891b6a8f2e0cda860e254873146028917495e761"
+sha256 = "b7728ae2d85051531684dd2413736698cfe7b3d37688966fac1d1e3c259b4f0f"
 
