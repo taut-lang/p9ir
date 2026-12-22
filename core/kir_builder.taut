@@ -1027,6 +1027,7 @@ impl KirFuncBuilder {
     }
 
     /// Coerce a KIR parameter value of type `ty` into a canonical `i64` virtual-register value.
+    @deny(wildcard_match)
     pub fn coerce_ty_to_i64(inout self, val KirValId, ty KirTy) KirValId {
         match ty {
             KirTy.I64 => val
@@ -1036,11 +1037,12 @@ impl KirFuncBuilder {
                 let v_e54 = self.bitcast("i32", val)
                 self.zext("i64", v_e54)
             }
-            _ => val
+            KirTy.Void | KirTy.V128 => val
         }
     }
 
     /// Coerce a canonical `i64` virtual-register value into the declared KIR return/argument type `ty`.
+    @deny(wildcard_match)
     pub fn coerce_i64_to_ty(inout self, val KirValId, ty KirTy) KirValId {
         match ty {
             KirTy.I64 => val
@@ -1054,7 +1056,7 @@ impl KirFuncBuilder {
                 let v_e55 = self.trunc("i32", val)
                 self.bitcast("f32", v_e55)
             }
-            _ => val
+            KirTy.Void | KirTy.V128 => val
         }
     }
 

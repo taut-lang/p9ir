@@ -7,6 +7,7 @@
 import std.text
 
 impl Arch {
+    @deny(wildcard_match)
     pure fn is_vec_reg_name(self, name Text) Bool {
         if name.len() < 2 { return false }
         let c0 = name.byte_at(0)
@@ -14,10 +15,11 @@ impl Arch {
             Arch.Arm64 => c0 == 86 || c0 == 90 // V0..V31, Z0..Z31 (SVE)
             Arch.Riscv64 => c0 == 86 // V0..V31
             Arch.Amd64 | Arch.X86_32 => c0.match(88 | 89 | 90) // X/Y/Z
-            _ => false
+            Arch.Arm32 | Arch.Wasm => false
         }
     }
 
+    @deny(wildcard_match)
     pure fn is_fp_reg_name(self, name Text) Bool {
         if name.len() < 2 { return false }
         let c0 = name.byte_at(0)
@@ -28,11 +30,13 @@ impl Arch {
         }
     }
 
+    @deny(wildcard_match)
     pure fn is_mask_reg_name(self, name Text) Bool {
-        if self == Arch.Arm64 {
-            return name.len() >= 2 && name.len() <= 3 && name.byte_at(0) == 80
+        match self {
+            Arch.Arm64 => name.len() >= 2 && name.len() <= 3 && name.byte_at(0) == 80
+            Arch.Amd64 | Arch.X86_32 => name.len() == 2 && name.byte_at(0) == 75
+            Arch.Riscv64 | Arch.Arm32 | Arch.Wasm => false
         }
-        (self == Arch.Amd64 || self == Arch.X86_32) && name.len() == 2 && name.byte_at(0) == 75
     }
 }
 
@@ -45,6 +49,7 @@ pure fn is_sys_reg_name(name Text) Bool {
 
 impl Operand {
     /// Classify a single Plan 9 operand into its canonical shape token.
+    @deny(wildcard_match)
     pub pure fn describe_shape(self, arch Arch) Text {
         match self.kind {
             OperandKind.Reg => {

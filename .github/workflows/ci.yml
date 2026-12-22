@@ -26,6 +26,8 @@ jobs:
       - name: Setup Taut & Kova Toolchain (taut-kit shared action)
         id: toolchain
         uses: taut-lang/taut-kit/.github/actions/setup-taut-kova@9703a8cbeb9bc98f25dfeb20dadbe2f2aa9d7271
+        with:
+          install-taut-lean: 'true'
 
       - name: Restore Taut incremental verification & build cache
         uses: actions/cache@v4
@@ -41,7 +43,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          BAD_LANG=$(find . -not -path './.git/*' -not -path './build/*' \( -name '*.c' -o -name '*.cpp' -o -name '*.py' \))
+          BAD_LANG=$(find . -not -path './.git/*' -not -path './build/*' -not -path './proofs/lean4/.lake/*' \( -name '*.c' -o -name '*.cpp' -o -name '*.py' \))
           if [ -n "$BAD_LANG" ]; then
             echo "ERROR: non-Taut source/script files are forbidden in p9ir:"
             echo "$BAD_LANG"
@@ -178,6 +180,16 @@ jobs:
               exit 1
             fi
           done
+
+      - name: Lean 4 Metatheory Verification (`taut-lean verify-file --strict`, 61 Theorems, 0 sorry, 0 axioms)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x "$TAUT_LEAN_BIN"
+          OUT=$("$TAUT_LEAN_BIN" verify-file --strict --no-cache --verbose proofs/lean4/P9IrMetatheory.lean)
+          echo "$OUT"
+          grep -Fq 'mode=strict-zero-axiom' <<< "$OUT"
+          grep -Fq 'axioms=0 certified=0 transitive_axioms=[]' <<< "$OUT"
 
       - name: Idiomatic Style Lint Gate (`lint_style` S001–S048)
         shell: bash

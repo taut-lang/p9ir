@@ -5,6 +5,7 @@
 import kova.asm_parse as kasm
 
 impl Arch {
+    @deny(wildcard_match)
     pure fn to_kova_asm_arch(self) kasm.AsmArch {
         match self {
             Arch.Arm64 => kasm.AsmArch.AArch64
@@ -43,6 +44,7 @@ pure fn adapt_shift_kind(op Text) ShiftKind {
     }
 }
 
+@deny(wildcard_match)
 pure fn adapt_operand(op kasm.AsmOperand, arch Arch) Operand {
     match op.kind {
         kasm.AsmOpKind.Reg => Operand.make_reg(op.raw_reg)
@@ -134,7 +136,7 @@ pure fn adapt_operand(op kasm.AsmOperand, arch Arch) Operand {
             o.reg2 = op.raw_reg2
             o
         }
-        _ => Operand.make_label(op.sym_name)
+        kasm.AsmOpKind.None | kasm.AsmOpKind.Shift | kasm.AsmOpKind.SysReg => Operand.make_label(op.sym_name)
     }
 }
 
@@ -169,6 +171,7 @@ pub pure fn is_likely_reg_name(s Text) Bool {
 
 impl AsmFile {
     /// Parse preprocessed Plan 9 assembly source for a specific target `Arch` via `kova.asm_parse`.
+    @deny(wildcard_match)
     pub fn parse_plan9_for_arch(file Text, src Text, arch Arch) Result[AsmFile, P9Error] {
         let karch = arch.to_kova_asm_arch()
         // Pass SVE vector/predicate length constants (`VL=16`, `PL=2`) alongside Plan 9 textflags
@@ -329,7 +332,8 @@ impl AsmFile {
                             }))
                         }
                     }
-                    _ => {}
+                    kasm.AsmItemKind.DataBytes | kasm.AsmItemKind.DataZero | kasm.AsmItemKind.DataSym64
+                        | kasm.AsmItemKind.DataExpr | kasm.AsmItemKind.GloblDecl => {}
                 }
                 ii += 1
             }

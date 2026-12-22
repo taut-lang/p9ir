@@ -1,0 +1,6 @@
+name = "p9ir_proofs"
+version = "0.1.0"
+defaultTargets = ["P9IrMetatheory"]
+
+[[lean_lib]]
+name = "P9IrMetatheory"

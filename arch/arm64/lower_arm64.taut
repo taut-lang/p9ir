@@ -137,6 +137,7 @@ impl Arm64Lower {
         Err(core.P9Error.lower(self.ctx.file_name, self.td.line, "", f"unknown ARM64 destination vector reg `{name}`"))
     }
 
+    @deny(wildcard_match)
     fn eval_mem_addr(
         inout self,
         op core.Operand,
@@ -216,10 +217,17 @@ impl Arm64Lower {
                     Ok(base)
                 }
             }
-            _ => Err(core.P9Error.lower(self.ctx.file_name, line, mn, f"expected memory operand, got {op.kind.name()}"))
+            core.OperandKind.Reg | core.OperandKind.VecReg | core.OperandKind.RegShift | core.OperandKind.Imm
+                | core.OperandKind.FloatImm | core.OperandKind.SymAddr | core.OperandKind.PcRel
+                | core.OperandKind.LabelRef | core.OperandKind.RegPair | core.OperandKind.VecList
+                | core.OperandKind.FpAddr | core.OperandKind.SpAddr | core.OperandKind.RegList
+                | core.OperandKind.MemAddr => {
+                Err(core.P9Error.lower(self.ctx.file_name, line, mn, f"expected memory operand, got {op.kind.name()}"))
+            }
         }
     }
 
+    @deny(wildcard_match)
     fn eval_scalar_op(inout self, op core.Operand, line core.LineNo, mn Text) Result[core.KirValId, core.P9Error] {
         match op.kind {
             core.OperandKind.Imm => Ok(self.fb.const_i64(op.imm))
@@ -322,7 +330,12 @@ impl Arm64Lower {
                     Ok(base)
                 }
             }
-            _ => Err(core.P9Error.lower(self.ctx.file_name, line, mn, f"expected scalar operand, got {op.kind.name()}"))
+            core.OperandKind.VecReg | core.OperandKind.FloatImm | core.OperandKind.SymRef | core.OperandKind.FpSlot
+                | core.OperandKind.SpSlot | core.OperandKind.Mem | core.OperandKind.PcRel | core.OperandKind.LabelRef
+                | core.OperandKind.RegPair | core.OperandKind.VecList | core.OperandKind.TlsMem
+                | core.OperandKind.RegList => {
+                Err(core.P9Error.lower(self.ctx.file_name, line, mn, f"expected scalar operand, got {op.kind.name()}"))
+            }
         }
     }
 
