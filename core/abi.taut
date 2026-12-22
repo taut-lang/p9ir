@@ -617,6 +617,28 @@ pub record FuncSig {
     pub cc     Text // "c" or "fast"
 }
 
+impl Arch {
+    /// Map Go ABIInternal integer parameter/return slot `slot_idx` (`0..`) to its architectural
+    /// register ID, or `AbiRegId.none()` when the slot spills to the stack.
+    @verify.checkfree
+    @deny(wildcard_match)
+    pub pure fn abi_internal_reg(self, slot_idx Int) AbiRegId
+        ensures result.raw() >= -1 && result.raw() <= 25
+    {
+        if slot_idx < 0 {
+            return AbiRegId.none()
+        }
+        match self {
+            Arch.Arm64 => if slot_idx <= 15 { AbiRegId.from_arm64(Arm64GprId.abi_internal(slot_idx)) } else { AbiRegId.none() }
+            Arch.Amd64 => if slot_idx <= 8 { AbiRegId.from_amd64(Amd64GprId.abi_internal(slot_idx)) } else { AbiRegId.none() }
+            Arch.X86_32 => if slot_idx <= 4 { AbiRegId.from_amd64(Amd64GprId.abi_internal(slot_idx)) } else { AbiRegId.none() }
+            Arch.Riscv64 => if slot_idx <= 15 { AbiRegId.from_riscv64(Riscv64GprId.abi_internal(slot_idx)) } else { AbiRegId.none() }
+            Arch.Arm32 => if slot_idx <= 3 { AbiRegId.from(slot_idx) } else { AbiRegId.none() }
+            Arch.Wasm => if slot_idx <= 15 { AbiRegId.from(slot_idx) } else { AbiRegId.none() }
+        }
+    }
+}
+
 impl FuncSig {
     pub pure fn new(name Text, abi GoAbi, params List[AbiSlot], rets List[AbiSlot]) FuncSig {
         FuncSig { name, abi, params, rets, cc = "c" }
@@ -712,13 +734,7 @@ impl FuncSig {
         while i < len(param_tys) {
             let ty = param_tys[i]
             let sz = ty.byte_width()
-            let ridx = match arch {
-                Arch.Arm64 => if i <= 15 { AbiRegId.from_arm64(Arm64GprId.abi_internal(i)) } else { AbiRegId.none() }
-                Arch.Riscv64 => if i <= 15 { AbiRegId.from_riscv64(Riscv64GprId.abi_internal(i)) } else { AbiRegId.none() }
-                Arch.Arm32 => if i <= 3 { AbiRegId.from(i) } else { AbiRegId.none() }
-                Arch.Wasm => if i <= 15 { AbiRegId.from(i) } else { AbiRegId.none() }
-                _ => if i <= 8 { AbiRegId.from_amd64(Amd64GprId.abi_internal(i)) } else { AbiRegId.none() }
-            }
+            let ridx = arch.abi_internal_reg(i)
             ps.push(AbiSlot {
                     name = f"p{i}",
                     offset = FpOff.from(i * 8),
@@ -734,13 +750,7 @@ impl FuncSig {
         while j < len(ret_tys) {
             let ty = ret_tys[j]
             let sz = ty.byte_width()
-            let ridx = match arch {
-                Arch.Arm64 => if j <= 15 { AbiRegId.from_arm64(Arm64GprId.abi_internal(j)) } else { AbiRegId.none() }
-                Arch.Riscv64 => if j <= 15 { AbiRegId.from_riscv64(Riscv64GprId.abi_internal(j)) } else { AbiRegId.none() }
-                Arch.Arm32 => if j <= 3 { AbiRegId.from(j) } else { AbiRegId.none() }
-                Arch.Wasm => if j <= 15 { AbiRegId.from(j) } else { AbiRegId.none() }
-                _ => if j <= 8 { AbiRegId.from_amd64(Amd64GprId.abi_internal(j)) } else { AbiRegId.none() }
-            }
+            let ridx = arch.abi_internal_reg(j)
             rs.push(AbiSlot {
                     name = f"r{j}",
                     offset = FpOff.from((len(param_tys) + j) * 8),
@@ -790,7 +800,10 @@ pure fn infer_access_width(mn Text, arch Arch) (KirTy, Int) {
         "FMOVD" | "MOVSD" | "F64Load" | "F64Store" => (KirTy.F64, 8)
         "FMOVS" | "FMOVF" | "MOVSS" | "F32Load" | "F32Store" => (KirTy.F32, 4)
         "MOVD" => {
-            if arch == Arch.Arm32 { (KirTy.F64, 8) } else { (KirTy.I64, 8) }
+            match arch {
+                Arch.Arm32 => (KirTy.F64, 8)
+                Arch.Arm64 | Arch.Amd64 | Arch.X86_32 | Arch.Riscv64 | Arch.Wasm => (KirTy.I64, 8)
+            }
         }
         _ => (KirTy.I64, arch.word_bytes())
     }
@@ -867,13 +880,8 @@ impl TextDecl {
         var max_param = -1
         var written_regs = collections.Set[AbiRegId].new()
         var returns_val = false
-        let max_arg_regs = match arch {
-            Arch.Arm64 | Arch.Riscv64 => 8
-            Arch.Arm32 => 4
-            Arch.Wasm => 8
-            _ => 6
-        }
-        let ret_reg_idx = if arch == Arch.Riscv64 { AbiRegId.from(10) } else { AbiRegId.from(0) }
+        let max_arg_regs = arch.infer_max_arg_regs()
+        let ret_reg_idx = arch.ret_reg_id()
 
         ii = 0
         while ii < len(self.items) {
@@ -945,12 +953,47 @@ impl TextDecl {
     }
 }
 
+pure fn amd64_raw_arg_pos(raw Int) Int {
+    match raw {
+        0 => 0
+        3 => 1
+        1 => 2
+        7 => 3
+        6 => 4
+        8 => 5
+        9 => 6
+        10 => 7
+        11 => 8
+        _ => -1
+    }
+}
+
+pure fn x86_32_raw_arg_pos(raw Int) Int {
+    match raw {
+        0 => 0
+        3 => 1
+        1 => 2
+        7 => 3
+        6 => 4
+        _ => -1
+    }
+}
+
 impl AbiRegId {
-    pure fn for_arch(name Text, arch Arch) AbiRegId {
+    @deny(wildcard_match)
+    pub pure fn for_arch(name Text, arch Arch) AbiRegId {
         match arch {
             Arch.Arm64 => {
                 let idx = Arm64GprId.parse(name)
                 if idx.is_gp() { return AbiRegId.from_arm64(idx) }
+            }
+            Arch.Amd64 => {
+                let r = Amd64RegInfo.parse(name).idx.raw()
+                if r >= 0 && r <= 15 { return AbiRegId.from(r) }
+            }
+            Arch.X86_32 => {
+                let r = Amd64RegInfo.parse(name).idx.raw()
+                if r >= 0 && r <= 7 { return AbiRegId.from(r) }
             }
             Arch.Riscv64 => {
                 let idx = Riscv64GprId.parse(name)
@@ -964,15 +1007,12 @@ impl AbiRegId {
                 let idx = WasmLocalId.parse(name)
                 if idx.raw() >= 0 && idx.raw() <= 15 { return AbiRegId.from_wasm(idx) }
             }
-            _ => {
-                let r = Amd64RegInfo.parse(name).idx.raw()
-                if r >= 0 && r <= 15 { return AbiRegId.from(r) }
-            }
         }
         AbiRegId.none()
     }
 
-    pure fn abi_internal_arg_pos(self, arch Arch, max_n Int) Int {
+    @deny(wildcard_match)
+    pub pure fn abi_internal_arg_pos(self, arch Arch, max_n Int) Int {
         let raw = self.raw()
         match arch {
             Arch.Arm64 | Arch.Arm32 | Arch.Wasm => {
@@ -981,23 +1021,22 @@ impl AbiRegId {
             Arch.Riscv64 => {
                 if raw >= 10 && raw < 10 + max_n { raw - 10 } else { -1 }
             }
-            _ => {
-                // Go ABIInternal order on AMD64: AX(0), BX(3), CX(1), DI(7), SI(6), R8(8)
-                match raw {
-                    0 => 0
-                    3 => 1
-                    1 => 2
-                    7 => 3
-                    6 => 4
-                    8 => 5
-                    _ => -1
-                }
+            Arch.Amd64 => {
+                // Go ABIInternal order on AMD64: AX(0), BX(3), CX(1), DI(7), SI(6), R8(8), R9(9), R10(10), R11(11)
+                let pos = amd64_raw_arg_pos(raw)
+                if pos >= 0 && pos < max_n { pos } else { -1 }
+            }
+            Arch.X86_32 => {
+                // 32-bit x86 register order restricted strictly to 8 architectural GPRs (AX, BX, CX, DI, SI)
+                let pos = x86_32_raw_arg_pos(raw)
+                if pos >= 0 && pos < max_n { pos } else { -1 }
             }
         }
     }
 }
 
 impl Operand {
+    @deny(wildcard_match)
     pure fn collect_regs(self) List[Text] {
         var out List[Text] = []
         match self.kind {
@@ -1013,7 +1052,10 @@ impl Operand {
                 if self.reg.len() > 0 { out.push(self.reg) }
                 if self.reg2.len() > 0 { out.push(self.reg2) }
             }
-            _ => {}
+            OperandKind.VecReg | OperandKind.Imm | OperandKind.FloatImm | OperandKind.SymAddr
+                | OperandKind.SymRef | OperandKind.FpSlot | OperandKind.SpSlot | OperandKind.PcRel
+                | OperandKind.LabelRef | OperandKind.VecList | OperandKind.FpAddr | OperandKind.SpAddr
+                | OperandKind.TlsMem | OperandKind.RegList | OperandKind.MemAddr => {}
         }
         out
     }

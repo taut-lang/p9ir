@@ -960,6 +960,7 @@ impl WasmLower {
         }
     }
 
+    @deny(wildcard_match)
     fn eval_pseudo_read(inout self, op Operand, w Int, line LineNo, mn Text) Result[KirValId, P9Error] {
         match op.kind {
             OperandKind.Imm => Ok(self.fb.const_i64(op.imm))
@@ -1007,10 +1008,14 @@ impl WasmLower {
                 Ok(self.fb.load_mem_i64(addr, w, false))
             }
             OperandKind.LabelRef => Ok(self.fb.const_i64(0))
-            _ => Err(P9Error.lower(self.ctx.file_name, line, mn, f"unsupported Wasm MOV src {op.kind.name()}"))
+            OperandKind.VecReg | OperandKind.RegShift | OperandKind.FloatImm | OperandKind.PcRel
+                | OperandKind.RegPair | OperandKind.VecList | OperandKind.TlsMem | OperandKind.RegList => {
+                Err(P9Error.lower(self.ctx.file_name, line, mn, f"unsupported Wasm MOV src {op.kind.name()}"))
+            }
         }
     }
 
+    @deny(wildcard_match)
     fn eval_pseudo_write(inout self, op Operand, w Int, val KirValId, line LineNo, mn Text) Result[Bool, P9Error] {
         match op.kind {
             OperandKind.Reg => self.write_local(op.reg, val, KirValId.none(), line, mn)
@@ -1039,7 +1044,12 @@ impl WasmLower {
                 self.fb.store_mem_i64(addr, val, w)
                 Ok(true)
             }
-            _ => Err(P9Error.lower(self.ctx.file_name, line, mn, f"unsupported Wasm MOV dst {op.kind.name()}"))
+            OperandKind.VecReg | OperandKind.RegShift | OperandKind.Imm | OperandKind.FloatImm
+                | OperandKind.SymAddr | OperandKind.PcRel | OperandKind.LabelRef | OperandKind.RegPair
+                | OperandKind.VecList | OperandKind.FpAddr | OperandKind.SpAddr | OperandKind.TlsMem
+                | OperandKind.RegList | OperandKind.MemAddr => {
+                Err(P9Error.lower(self.ctx.file_name, line, mn, f"unsupported Wasm MOV dst {op.kind.name()}"))
+            }
         }
     }
 

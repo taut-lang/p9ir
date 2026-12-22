@@ -217,6 +217,7 @@ impl BranchCfg {
     /// Resolve a branch target operand (`LabelRef`, register-lexed label `Reg`, or `N(PC)` `PcRel`)
     /// to its pre-allocated Kova KIR basic block ID, failing closed with `P9Error.lower` on any
     /// undefined label, out-of-range PC-relative target, or non-branch operand kind.
+    @deny(wildcard_match)
     pub pure fn resolve_branch_bb(
         self,
         op Operand,
@@ -246,7 +247,12 @@ impl BranchCfg {
                 }
                 Err(P9Error.lower(file_name, line, mn, f"PC-relative target `{op.imm}(PC)` out of range"))
             }
-            _ => Err(P9Error.lower(file_name, line, mn, f"invalid branch target `{op.reg}`"))
+            OperandKind.VecReg | OperandKind.RegShift | OperandKind.Imm | OperandKind.FloatImm
+                | OperandKind.SymAddr | OperandKind.SymRef | OperandKind.FpSlot | OperandKind.SpSlot
+                | OperandKind.Mem | OperandKind.RegPair | OperandKind.VecList | OperandKind.FpAddr
+                | OperandKind.SpAddr | OperandKind.TlsMem | OperandKind.RegList | OperandKind.MemAddr => {
+                Err(P9Error.lower(file_name, line, mn, f"invalid branch target `{op.reg}`"))
+            }
         }
     }
 

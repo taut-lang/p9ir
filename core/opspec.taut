@@ -212,6 +212,7 @@ pub pure fn strip_mnemonic_suffixes(mn Text) Text {
 // =========================================================================
 
 impl OpSpec {
+    @deny(wildcard_match)
     pub pure fn lookup(arch Arch, mn Text) OpSpec {
         match arch {
             Arch.Arm64 => lookup_arm64_spec(mn)

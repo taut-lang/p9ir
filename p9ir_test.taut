@@ -9,6 +9,7 @@
 //   5. ARM64 & AMD64 lowering of `math/bits`, `internal/bytealg`, `sync/atomic`, scalar FP, and NEON/SSE2
 //   6. Fail-closed `Err(UnsupportedOp)` on hardware crypto (`SHA256H`, `AESE`) and AVX2/AVX-512 (`VPBROADCASTB`)
 
+import std.collections
 import std.text
 import core.*
 
@@ -1787,4 +1788,156 @@ fn test_branch_cfg_four_arch_parity_and_negative_controls() {
         assert_lower_err_contains(tr.translate_source("bad.s", neg_bad_kind[ai]), "invalid branch target", "")
         ai += 1
     }
+}
+
+@test
+fn test_exhaustive_arch_abi_invariants_and_distinct_reg_assignments() {
+    let arches List[Arch] = [Arch.Arm64, Arch.Amd64, Arch.X86_32, Arch.Riscv64, Arch.Arm32, Arch.Wasm]
+    var ai = 0
+    while ai < len(arches) {
+        let a = arches[ai]
+        let wb = a.word_bytes()
+        let sa = a.stack_align_bytes()
+        let gprs = a.gpr_count()
+        let max_abi = a.abi_internal_max_regs()
+        let max_inf = a.infer_max_arg_regs()
+        let ret_r = a.ret_reg_id()
+
+        // 1. Word size & power-of-2 stack alignment invariants
+        assert wb == 4 || wb == 8
+        assert sa.match(4 | 8 | 16)
+        assert sa >= wb && sa % wb == 0
+        assert max_inf > 0 && max_inf <= max_abi && max_abi <= gprs
+
+        // 2. Return register validity & match with ABIInternal slot 0
+        assert ret_r.is_valid() && ret_r.raw() < gprs
+        assert a.is_caller_saved_gpr(ret_r.raw())
+        assert !a.is_callee_saved_gpr(ret_r.raw())
+        assert a.abi_internal_reg(0) == ret_r
+
+        // 3. Strict caller-saved / callee-saved disjointness across all register IDs 0..=40
+        var r = 0
+        while r <= 40 {
+            assert !(a.is_caller_saved_gpr(r) && a.is_callee_saved_gpr(r))
+            r += 1
+        }
+
+        // 4. Exhaustive ABIInternal slot assignment: valid, caller-saved, pairwise non-overlapping, exact spill boundary
+        var seen = collections.Set[AbiRegId].new()
+        var ptys List[KirTy] = []
+        var i = 0
+        while i < max_abi + 2 {
+            ptys.push(KirTy.I64)
+            i += 1
+        }
+        let sig = FuncSig.abi_internal("abi_probe", a, ptys, [KirTy.I64, KirTy.I64])
+        assert len(sig.params) == max_abi + 2
+        assert len(sig.rets) == 2
+
+        i = 0
+        while i < max_abi {
+            let rid = a.abi_internal_reg(i)
+            assert rid.is_valid() && rid.raw() < gprs
+            assert sig.params[i].reg_idx == rid
+            assert a.is_caller_saved_gpr(rid.raw())
+            assert !a.is_callee_saved_gpr(rid.raw())
+            assert !seen.contains(rid)
+            seen.insert(rid)
+            // Exact round-trip bijection between slot -> reg -> arg_pos within infer_max_arg_regs
+            if i < max_inf {
+                assert rid.abi_internal_arg_pos(a, max_inf) == i
+            }
+            i += 1
+        }
+        // Spill slots & negative slots must map to AbiRegId.none()
+        assert !a.abi_internal_reg(-1).is_valid()
+        assert !a.abi_internal_reg(max_abi).is_valid()
+        assert !a.abi_internal_reg(max_abi + 1).is_valid()
+        assert !sig.params[max_abi].reg_idx.is_valid()
+        assert !sig.params[max_abi + 1].reg_idx.is_valid()
+
+        // Return slots use the same non-overlapping register assignment
+        assert sig.rets[0].reg_idx == ret_r
+        assert sig.rets[1].reg_idx == a.abi_internal_reg(1)
+        assert sig.rets[0].reg_idx != sig.rets[1].reg_idx
+
+        ai += 1
+    }
+
+    // 5. Distinct per-architecture ABI register profiles & regression lock against silent Amd64 fallback
+    // Amd64: AX(0), BX(3), CX(1), DI(7), SI(6), R8(8), R9(9), R10(10), R11(11)
+    assert Arch.Amd64.abi_internal_max_regs() == 9
+    assert Arch.Amd64.infer_max_arg_regs() == 6
+    assert Arch.Amd64.abi_internal_reg(0) == AbiRegId.from(0)
+    assert Arch.Amd64.abi_internal_reg(1) == AbiRegId.from(3)
+    assert Arch.Amd64.abi_internal_reg(2) == AbiRegId.from(1)
+    assert Arch.Amd64.abi_internal_reg(5) == AbiRegId.from(8)
+    assert Arch.Amd64.abi_internal_reg(8) == AbiRegId.from(11)
+    assert AbiRegId.for_arch("R8", Arch.Amd64) == AbiRegId.from(8)
+
+    // X86_32 (386): strictly 5 GPR slots AX/BX/CX/DI/SI (< 8), never Amd64's R8..R11!
+    assert Arch.X86_32.abi_internal_max_regs() == 5
+    assert Arch.X86_32.infer_max_arg_regs() == 5
+    assert Arch.X86_32.abi_internal_reg(4) == AbiRegId.from(6)
+    assert !Arch.X86_32.abi_internal_reg(5).is_valid()
+    assert !AbiRegId.for_arch("R8", Arch.X86_32).is_valid()
+    assert AbiRegId.from(8).abi_internal_arg_pos(Arch.X86_32, 6) == -1
+
+    // Arm64: R0..R15 (0..15), 16-byte stack align, 8-byte word
+    assert Arch.Arm64.abi_internal_max_regs() == 16
+    assert Arch.Arm64.infer_max_arg_regs() == 8
+    assert Arch.Arm64.abi_internal_reg(1) == AbiRegId.from(1)
+    assert Arch.Arm64.abi_internal_reg(1) != Arch.Amd64.abi_internal_reg(1)
+    assert Arch.Arm64.stack_align_bytes() == 16
+
+    // Riscv64: A0..A7, S2..S9 (10..25), return reg A0 (10)
+    assert Arch.Riscv64.abi_internal_max_regs() == 16
+    assert Arch.Riscv64.ret_reg_id() == AbiRegId.from(10)
+    assert Arch.Riscv64.abi_internal_reg(0) == AbiRegId.from(10)
+    assert Arch.Riscv64.abi_internal_reg(15) == AbiRegId.from(25)
+    assert Arch.Riscv64.abi_internal_reg(0) != Arch.Arm64.abi_internal_reg(0)
+
+    // Arm32: R0..R3 (0..3), 4-byte word, 8-byte AAPCS stack align, slot 4 spills
+    assert Arch.Arm32.word_bytes() == 4
+    assert Arch.Arm32.stack_align_bytes() == 8
+    assert Arch.Arm32.abi_internal_max_regs() == 4
+    assert Arch.Arm32.abi_internal_reg(3) == AbiRegId.from(3)
+    assert !Arch.Arm32.abi_internal_reg(4).is_valid()
+
+    // Wasm: virtual locals R0..R15 (0..15), 8-byte word, 16-byte stack align
+    assert Arch.Wasm.word_bytes() == 8
+    assert Arch.Wasm.stack_align_bytes() == 16
+    assert Arch.Wasm.abi_internal_max_regs() == 16
+    assert Arch.Wasm.abi_internal_reg(7) == AbiRegId.from(7)
+
+    // 6. ABI0 slot layout: alignment, monotonic non-overlap, 8-byte return area & frame alignment
+    let abi0_sig = FuncSig.abi0_typed(
+        "mixed_abi0",
+        [KirTy.I8, KirTy.I32, KirTy.I16, KirTy.I64],
+        [KirTy.I8, KirTy.I64],
+    )
+    assert len(abi0_sig.params) == 4
+    assert len(abi0_sig.rets) == 2
+    assert abi0_sig.params[0].offset.raw() == 0
+    assert abi0_sig.params[1].offset.raw() == 4
+    assert abi0_sig.params[2].offset.raw() == 8
+    assert abi0_sig.params[3].offset.raw() == 16
+    assert abi0_sig.rets[0].offset.raw() == 24
+    assert abi0_sig.rets[1].offset.raw() == 32
+    assert abi0_sig.fp_frame_bytes() == 40
+    assert abi0_sig.fp_frame_bytes() % 8 == 0
+    var pi = 0
+    while pi < len(abi0_sig.params) {
+        let s = abi0_sig.params[pi]
+        assert s.size > 0
+        if s.size > 0 {
+            assert s.offset.raw() % s.size == 0
+        }
+        if pi + 1 < len(abi0_sig.params) {
+            assert s.offset.raw() + s.size <= abi0_sig.params[pi + 1].offset.raw()
+        }
+        pi += 1
+    }
+    assert abi0_sig.params[3].offset.raw() + abi0_sig.params[3].size <= abi0_sig.rets[0].offset.raw()
+    assert abi0_sig.rets[0].offset.raw() + abi0_sig.rets[0].size <= abi0_sig.rets[1].offset.raw()
 }

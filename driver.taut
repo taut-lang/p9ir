@@ -134,6 +134,7 @@ impl TranslateConfig {
         }
     }
 
+    @deny(wildcard_match)
     pub pure fn for_arch(arch Arch, module_name Text) TranslateConfig {
         match arch {
             Arch.Arm64 => TranslateConfig.arm64(module_name)

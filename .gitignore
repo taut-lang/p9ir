@@ -1,6 +1,8 @@
 .taut-cache/
 build/
 target/
+proofs/lean4/.lake/
+proofs/lean4/.taut/
 *.o
 *.a
 *.kbc

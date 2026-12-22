@@ -94,6 +94,7 @@ impl Riscv64Lower {
         )
     }
 
+    @deny(wildcard_match)
     fn eval_mem_addr(inout self, op Operand, line LineNo, mn Text) Result[KirValId, P9Error] {
         match op.kind {
             OperandKind.Mem => {
@@ -132,10 +133,16 @@ impl Riscv64Lower {
                 let base = self.fb.sym_addr_i64(sym)
                 if op.imm != 0 { Ok(self.fb.add_i64_imm(base, op.imm)) } else { Ok(base) }
             }
-            _ => Err(P9Error.lower(self.ctx.file_name, line, mn, f"expected memory operand, got {op.kind.name()}"))
+            OperandKind.Reg | OperandKind.VecReg | OperandKind.RegShift | OperandKind.Imm
+                | OperandKind.FloatImm | OperandKind.SymAddr | OperandKind.PcRel | OperandKind.LabelRef
+                | OperandKind.RegPair | OperandKind.VecList | OperandKind.FpAddr | OperandKind.SpAddr
+                | OperandKind.RegList | OperandKind.MemAddr => {
+                Err(P9Error.lower(self.ctx.file_name, line, mn, f"expected memory operand, got {op.kind.name()}"))
+            }
         }
     }
 
+    @deny(wildcard_match)
     fn eval_scalar(inout self, op Operand, line LineNo, mn Text) Result[KirValId, P9Error] {
         match op.kind {
             OperandKind.Imm => Ok(self.fb.const_i64(op.imm))
@@ -161,7 +168,12 @@ impl Riscv64Lower {
                 let base = self.fb.sym_addr_i64(sym)
                 if op.imm != 0 { Ok(self.fb.add_i64_imm(base, op.imm)) } else { Ok(base) }
             }
-            _ => Err(P9Error.lower(self.ctx.file_name, line, mn, f"unsupported scalar operand {op.kind.name()}"))
+            OperandKind.VecReg | OperandKind.RegShift | OperandKind.FloatImm | OperandKind.SymRef
+                | OperandKind.FpSlot | OperandKind.SpSlot | OperandKind.Mem | OperandKind.PcRel
+                | OperandKind.LabelRef | OperandKind.RegPair | OperandKind.VecList | OperandKind.TlsMem
+                | OperandKind.RegList => {
+                Err(P9Error.lower(self.ctx.file_name, line, mn, f"unsupported scalar operand {op.kind.name()}"))
+            }
         }
     }
 

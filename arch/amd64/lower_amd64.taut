@@ -131,6 +131,7 @@ impl Amd64Lower {
         Err(P9Error.lower(self.ctx.file_name, line, mn, f"unknown dest XMM reg `{name}`"))
     }
 
+    @deny(wildcard_match)
     fn eval_mem_addr(inout self, op Operand, line LineNo, mn Text) Result[KirValId, P9Error] {
         match op.kind {
             OperandKind.Mem => {
@@ -199,7 +200,12 @@ impl Amd64Lower {
                 // Absolute memory literal e.g. `MOVL $0xf1, 0xf1` (crash stub)
                 Ok(self.fb.const_i64(op.imm))
             }
-            _ => Err(P9Error.lower(self.ctx.file_name, line, mn, f"expected memory operand, got {op.kind.name()}"))
+            OperandKind.Reg | OperandKind.VecReg | OperandKind.RegShift | OperandKind.FloatImm
+                | OperandKind.SymAddr | OperandKind.PcRel | OperandKind.LabelRef | OperandKind.RegPair
+                | OperandKind.VecList | OperandKind.FpAddr | OperandKind.SpAddr | OperandKind.RegList
+                | OperandKind.MemAddr => {
+                Err(P9Error.lower(self.ctx.file_name, line, mn, f"expected memory operand, got {op.kind.name()}"))
+            }
         }
     }
 
@@ -210,6 +216,7 @@ impl Amd64Lower {
         )
     }
 
+    @deny(wildcard_match)
     fn read_op(inout self, op Operand, width Int, line LineNo, mn Text) Result[KirValId, P9Error] {
         match op.kind {
             OperandKind.Imm => {
@@ -246,7 +253,10 @@ impl Amd64Lower {
                 let addr = self.eval_mem_addr(op, line, mn)?
                 Ok(self.fb.load_mem_i64(addr, width, false))
             }
-            _ => Err(P9Error.lower(self.ctx.file_name, line, mn, f"unsupported source operand {op.kind.name()}"))
+            OperandKind.VecReg | OperandKind.RegShift | OperandKind.FloatImm | OperandKind.PcRel
+                | OperandKind.LabelRef | OperandKind.RegPair | OperandKind.VecList | OperandKind.RegList => {
+                Err(P9Error.lower(self.ctx.file_name, line, mn, f"unsupported source operand {op.kind.name()}"))
+            }
         }
     }
 

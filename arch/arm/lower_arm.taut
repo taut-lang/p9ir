@@ -165,6 +165,7 @@ impl Arm32Lower {
         )
     }
 
+    @deny(wildcard_match)
     fn eval_mem_addr(
         inout self,
         op Operand,
@@ -223,7 +224,12 @@ impl Arm32Lower {
                 let base = self.fb.sym_addr_i64(sym)
                 if op.imm != 0 { Ok(self.fb.add_i64_imm(base, op.imm)) } else { Ok(base) }
             }
-            _ => Err(P9Error.lower(self.ctx.file_name, line, mn, f"expected memory operand, got {op.kind.name()}"))
+            OperandKind.Reg | OperandKind.VecReg | OperandKind.RegShift | OperandKind.Imm
+                | OperandKind.FloatImm | OperandKind.SymAddr | OperandKind.PcRel | OperandKind.LabelRef
+                | OperandKind.RegPair | OperandKind.VecList | OperandKind.FpAddr | OperandKind.SpAddr
+                | OperandKind.RegList | OperandKind.MemAddr => {
+                Err(P9Error.lower(self.ctx.file_name, line, mn, f"expected memory operand, got {op.kind.name()}"))
+            }
         }
     }
 
@@ -231,6 +237,7 @@ impl Arm32Lower {
     // (0 for LSL/LSR, sign-bit fill for ASR; ROR rotates mod 32).
     // When `update_c` is true (`.S` move/logical/shift/TST/TEQ), updates `flag_c`
     // with the exact ARMv7 shifter carry-out (preserving `flag_c` when `amt8 == 0`).
+    @deny(wildcard_match)
     fn arm32_shift_sat_c(inout self, base KirValId, amt KirValId, kind ShiftKind, update_c Bool) KirValId {
         let z0 = self.fb.const_i64(0)
         let c1 = self.fb.const_i64(1)
@@ -261,7 +268,8 @@ impl Arm32Lower {
                 self.fb.select_i64(ovf, z0, v_e16)
             }
             ShiftKind.Asr => self.fb.ashr32_in_i64(base, safe_amt)
-            _ => base
+            ShiftKind.NoShift | ShiftKind.Ror | ShiftKind.Uxtb | ShiftKind.Uxth | ShiftKind.Uxtw
+                | ShiftKind.Uxtx | ShiftKind.Sxtb | ShiftKind.Sxth | ShiftKind.Sxtw | ShiftKind.Sxtx => base
         }
         if update_c {
             let old_c = self.fb.load_slot_i64(self.flag_c)
@@ -285,7 +293,8 @@ impl Arm32Lower {
                 ShiftKind.Lsl => self.fb.select_i64(is_eq32, b0, z0)
                 ShiftKind.Lsr => self.fb.select_i64(is_eq32, b31, z0)
                 ShiftKind.Asr => b31
-                _ => old_c
+                ShiftKind.NoShift | ShiftKind.Ror | ShiftKind.Uxtb | ShiftKind.Uxth | ShiftKind.Uxtw
+                    | ShiftKind.Uxtx | ShiftKind.Sxtb | ShiftKind.Sxth | ShiftKind.Sxtw | ShiftKind.Sxtx => old_c
             }
             let c_nz = self.fb.select_i64(ovf, c_big, c_in_range)
             let new_c = self.fb.select_i64(is_zero, old_c, c_nz)
@@ -298,6 +307,7 @@ impl Arm32Lower {
         self.eval_scalar32_c(op, false, line, mn)
     }
 
+    @deny(wildcard_match)
     fn eval_scalar32_c(inout self, op Operand, update_c Bool, line LineNo, mn Text) Result[KirValId, P9Error] {
         match op.kind {
             OperandKind.Imm => {
@@ -340,7 +350,11 @@ impl Arm32Lower {
                 let base = self.fb.sym_addr_i64(sym)
                 if op.imm != 0 { Ok(self.fb.add_i64_imm(base, op.imm)) } else { Ok(base) }
             }
-            _ => Err(P9Error.lower(self.ctx.file_name, line, mn, f"unsupported scalar operand {op.kind.name()}"))
+            OperandKind.VecReg | OperandKind.FloatImm | OperandKind.SymRef | OperandKind.FpSlot
+                | OperandKind.SpSlot | OperandKind.Mem | OperandKind.PcRel | OperandKind.LabelRef
+                | OperandKind.RegPair | OperandKind.VecList | OperandKind.TlsMem | OperandKind.RegList => {
+                Err(P9Error.lower(self.ctx.file_name, line, mn, f"unsupported scalar operand {op.kind.name()}"))
+            }
         }
     }
 

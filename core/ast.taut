@@ -26,15 +26,120 @@ pub enum Arch {
 
 impl Arch {
     @verify.checkfree
+    @deny(wildcard_match)
     pub pure fn word_bytes(self) Int
         ensures result == 4 || result == 8
     {
         match self {
             Arch.X86_32 | Arch.Arm32 => 4
-            _ => 8
+            Arch.Arm64 | Arch.Amd64 | Arch.Riscv64 | Arch.Wasm => 8
         }
     }
 
+    /// Architectural ABI stack alignment in bytes (power of 2, multiple of `word_bytes()`).
+    @verify.checkfree
+    @deny(wildcard_match)
+    pub pure fn stack_align_bytes(self) Int
+        ensures result == 4 || result == 8 || result == 16
+        ensures result >= self.word_bytes()
+    {
+        match self {
+            Arch.Arm64 | Arch.Amd64 | Arch.Riscv64 | Arch.Wasm => 16
+            Arch.Arm32 => 8
+            Arch.X86_32 => 4
+        }
+    }
+
+    /// Number of addressable general-purpose integer registers in the target ISA model.
+    @verify.checkfree
+    @deny(wildcard_match)
+    pub pure fn gpr_count(self) Int
+        ensures result >= 8 && result <= 32
+    {
+        match self {
+            Arch.Arm64 => 31
+            Arch.Amd64 => 16
+            Arch.X86_32 => 8
+            Arch.Riscv64 => 32
+            Arch.Arm32 => 16
+            Arch.Wasm => 16
+        }
+    }
+
+    /// Maximum Go ABIInternal integer parameter/return register slots before stack spill.
+    @verify.checkfree
+    @deny(wildcard_match)
+    pub pure fn abi_internal_max_regs(self) Int
+        ensures result >= 4 && result <= 16
+    {
+        match self {
+            Arch.Arm64 => 16
+            Arch.Amd64 => 9
+            Arch.X86_32 => 5
+            Arch.Riscv64 => 16
+            Arch.Arm32 => 4
+            Arch.Wasm => 16
+        }
+    }
+
+    /// Maximum register-passed integer arguments scanned by `TextDecl.infer_sig`.
+    @verify.checkfree
+    @deny(wildcard_match)
+    pub pure fn infer_max_arg_regs(self) Int
+        ensures result >= 4 && result <= 8
+    {
+        match self {
+            Arch.Arm64 => 8
+            Arch.Amd64 => 6
+            Arch.X86_32 => 5
+            Arch.Riscv64 => 8
+            Arch.Arm32 => 4
+            Arch.Wasm => 8
+        }
+    }
+
+    /// Canonical primary integer return register ID (`R0`/`AX` = `0`, RISC-V `A0`/`X10` = `10`).
+    @verify.checkfree
+    @deny(wildcard_match)
+    pub pure fn ret_reg_id(self) AbiRegId
+        ensures result.raw() == 0 || result.raw() == 10
+    {
+        match self {
+            Arch.Arm64 | Arch.Amd64 | Arch.X86_32 | Arch.Arm32 | Arch.Wasm => AbiRegId.from(0)
+            Arch.Riscv64 => AbiRegId.from(10)
+        }
+    }
+
+    /// True iff GPR index `reg` is caller-saved (volatile / ABIInternal arg) on `self`.
+    @verify.checkfree
+    @deny(wildcard_match)
+    pub pure fn is_caller_saved_gpr(self, reg Int) Bool {
+        match self {
+            Arch.Arm64 => reg >= 0 && reg <= 18
+            Arch.Amd64 => reg.match(0 | 1 | 2 | 3 | 6 | 7 | 8 | 9 | 10 | 11)
+            Arch.X86_32 => reg.match(0 | 1 | 2 | 3 | 6 | 7)
+            Arch.Riscv64 => (reg >= 5 && reg <= 7) || (reg >= 10 && reg <= 25) || (reg >= 28 && reg <= 31)
+            Arch.Arm32 => (reg >= 0 && reg <= 3) || reg == 12
+            Arch.Wasm => reg >= 0 && reg <= 15
+        }
+    }
+
+    /// True iff GPR index `reg` is callee-saved (preserved across calls) on `self`.
+    /// Strictly disjoint from `is_caller_saved_gpr(reg)` for every `Arch` and `reg`.
+    @verify.checkfree
+    @deny(wildcard_match)
+    pub pure fn is_callee_saved_gpr(self, reg Int) Bool {
+        match self {
+            Arch.Arm64 => reg >= 19 && reg <= 28
+            Arch.Amd64 => reg == 5 || (reg >= 12 && reg <= 15)
+            Arch.X86_32 => reg == 5
+            Arch.Riscv64 => reg.match(8 | 9 | 26 | 27)
+            Arch.Arm32 => reg >= 4 && reg <= 11
+            Arch.Wasm => reg.match(32 | 34)
+        }
+    }
+
+    @deny(wildcard_match)
     pub pure fn goarch_name(self) Text {
         match self {
             Arch.Arm64 => "arm64"
@@ -221,6 +326,7 @@ pub pure fn is_valid_data_width(w Int) Bool
 
 impl KirTy {
     @verify.checkfree
+    @deny(wildcard_match)
     pub pure fn kir_name(self) Text {
         match self {
             KirTy.Void => "void"
@@ -241,6 +347,7 @@ impl KirTy {
     }
 
     @verify.checkfree
+    @deny(wildcard_match)
     pub pure fn byte_width(self) Int
         ensures result >= 0 && result <= 16
     {
