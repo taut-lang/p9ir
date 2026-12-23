@@ -42,6 +42,19 @@ pub record TranslateResult {
     pub build_match        Bool
 }
 
+/// Direct binary Kova `.kbc` v1 translation output produced via `taut_kit.kova_sdk`
+/// (zero KIR text formatting/re-parsing round-trip).
+pub record KbcTranslateResult {
+    pub kbc                Bytes
+    pub funcs              List[Text]
+    pub data_blobs         List[Text]
+    pub externs            List[Text]
+    pub inst_count         Int
+    pub darwin_trampolines Int
+    pub build_exprs        List[Text]
+    pub build_match        Bool
+}
+
 pub record ScanFileReport {
     pub file_name         Text
     pub arch              Arch
@@ -195,8 +208,27 @@ impl Translator {
         })
     }
 
-    /// Translate a parsed `AsmFile` AST directly to verified Kova KIR v0.1.
-    pub fn translate_ast(self, asm AsmFile) Result[TranslateResult, P9Error] {
+    /// Translate raw Go Plan 9 `.s` source text directly to binary Kova `.kbc` v1 via `taut_kit.kova_sdk`
+    /// (skipping KIR text formatting and text parsing completely; fails closed on unsupported KBC ops).
+    pub fn translate_to_kbc(self, file_name Text, src Text) Result[KbcTranslateResult, P9Error] {
+        let pp = self.cfg.preproc.preprocess(file_name, src)?
+        var asm = AsmFile.parse_plan9_for_arch(file_name, pp.source, self.cfg.arch)?
+        asm.build_tags = pp.build_exprs
+        let res = self.translate_ast_to_kbc(asm)?
+        Ok(KbcTranslateResult {
+                kbc = res.kbc,
+                funcs = res.funcs,
+                data_blobs = res.data_blobs,
+                externs = res.externs,
+                inst_count = res.inst_count,
+                darwin_trampolines = res.darwin_trampolines,
+                build_exprs = pp.build_exprs,
+                build_match = pp.build_match,
+        })
+    }
+
+    @deny(wildcard_match)
+    fn lower_ast_to_module(self, asm AsmFile) Result[(KirModuleBuilder, List[Text]), P9Error] {
         var mb = KirModuleBuilder.new(self.cfg.module_name)
 
         // 1. Assemble DATA / GLOBL tables into Kova KIR data/bss blobs
@@ -314,6 +346,12 @@ impl Translator {
             ti += 1
         }
 
+        Ok((mb, blob_names))
+    }
+
+    /// Translate a parsed `AsmFile` AST directly to verified Kova KIR v0.1.
+    pub fn translate_ast(self, asm AsmFile) Result[TranslateResult, P9Error] {
+        let (mb, blob_names) = self.lower_ast_to_module(asm)?
         let emitted = mb.finish_sections()
         var ext_names List[Text] = []
         var ei = 0
@@ -337,7 +375,23 @@ impl Translator {
         })
     }
 
-    /// Convenience associated translators for all 6 supported Go Plan 9 targets.
+    /// Translate a parsed `AsmFile` AST directly to binary Kova `.kbc` v1 bytes via `taut_kit.kova_sdk`.
+    pub fn translate_ast_to_kbc(self, asm AsmFile) Result[KbcTranslateResult, P9Error] {
+        let (mb, blob_names) = self.lower_ast_to_module(asm)?
+        let kbc = mb.emit_kbc()?
+        Ok(KbcTranslateResult {
+                kbc,
+                funcs = mb.func_names,
+                data_blobs = blob_names,
+                externs = mb.active_extern_names(),
+                inst_count = mb.total_insts,
+                darwin_trampolines = mb.trampolines,
+                build_exprs = asm.build_tags,
+                build_match = true,
+        })
+    }
+
+    /// Convenience associated translators for all 6 supported Go Plan 9 targets (KIR text).
     pub fn translate_arm64(name Text, src Text) Result[TranslateResult, P9Error] {
         Translator.new(TranslateConfig.arm64(name)).translate_source(f"{name}.s", src)
     }
@@ -360,6 +414,31 @@ impl Translator {
 
     pub fn translate_wasm(name Text, src Text) Result[TranslateResult, P9Error] {
         Translator.new(TranslateConfig.wasm(name)).translate_source(f"{name}.s", src)
+    }
+
+    /// Convenience associated direct binary `.kbc` v1 translators via `taut_kit.kova_sdk`.
+    pub fn translate_arm64_kbc(name Text, src Text) Result[KbcTranslateResult, P9Error] {
+        Translator.new(TranslateConfig.arm64(name)).translate_to_kbc(f"{name}.s", src)
+    }
+
+    pub fn translate_amd64_kbc(name Text, src Text) Result[KbcTranslateResult, P9Error] {
+        Translator.new(TranslateConfig.amd64(name)).translate_to_kbc(f"{name}.s", src)
+    }
+
+    pub fn translate_386_kbc(name Text, src Text) Result[KbcTranslateResult, P9Error] {
+        Translator.new(TranslateConfig.x86_32(name)).translate_to_kbc(f"{name}.s", src)
+    }
+
+    pub fn translate_riscv64_kbc(name Text, src Text) Result[KbcTranslateResult, P9Error] {
+        Translator.new(TranslateConfig.riscv64(name)).translate_to_kbc(f"{name}.s", src)
+    }
+
+    pub fn translate_arm32_kbc(name Text, src Text) Result[KbcTranslateResult, P9Error] {
+        Translator.new(TranslateConfig.arm32(name)).translate_to_kbc(f"{name}.s", src)
+    }
+
+    pub fn translate_wasm_kbc(name Text, src Text) Result[KbcTranslateResult, P9Error] {
+        Translator.new(TranslateConfig.wasm(name)).translate_to_kbc(f"{name}.s", src)
     }
 }
 

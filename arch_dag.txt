@@ -1,0 +1,58 @@
+# p9ir 1-Way Module Layering Architecture DAG (`lint_style --dag-config arch_dag.txt`)
+#
+# Strict downward 5-arch Plan 9 `.s` -> Kova KIR / `.kbc` compiler layering:
+#   Layer 0: core                   -> std.*, kova.asm_parse, taut_kit.kova_sdk (zero arch/driver/cmd imports)
+#            proofs                 -> std.verify (standalone @verify.checkfree proof kernels)
+#   Layer 1: arch.{arm64,amd64,riscv64,arm,wasm} -> core (strictly isolated from sibling arches & upper layers)
+#   Layer 2: . (`driver.taut` / `p9ir`)          -> core, arch.*
+#   Layer 3: cmd.p9ir                            -> p9ir (.), core (CLI driver entrypoint)
+
+forbid_cycles
+
+# Layer 0 (`core`, `proofs`): shared AST, ABI, CFG, KIR/KBC builders & standalone proofs
+forbid core -> arch      # shared core IR/ABI must stay independent of target architecture backends
+forbid core -> p9ir      # shared core must not depend on top-level driver facade
+forbid core -> driver    # shared core must not depend on top-level driver
+forbid core -> cmd       # shared core must not depend on CLI entrypoint
+forbid core -> proofs    # shared core must not depend on standalone verification proofs
+
+forbid proofs -> core    # standalone @verify.checkfree proofs stay decoupled from compiler implementation
+forbid proofs -> arch    # standalone proofs must not depend on arch backends
+forbid proofs -> p9ir    # standalone proofs must not depend on driver facade
+forbid proofs -> cmd     # standalone proofs must not depend on CLI entrypoint
+
+# Layer 1 (`arch.*`): per-architecture lowering backends cannot depend on upper layers or sibling arches
+forbid arch -> p9ir      # arch lowering backends must stay strictly below top-level driver facade
+forbid arch -> driver    # arch lowering backends must stay strictly below driver
+forbid arch -> cmd       # arch lowering backends must not depend on CLI entrypoint
+forbid arch -> proofs    # arch lowering backends must not depend on standalone proofs
+
+forbid arch.arm64 -> arch.amd64     # ARM64 backend must stay isolated from AMD64 backend
+forbid arch.arm64 -> arch.riscv64   # ARM64 backend must stay isolated from RISC-V64 backend
+forbid arch.arm64 -> arch.arm       # ARM64 backend must stay isolated from ARM32 backend
+forbid arch.arm64 -> arch.wasm      # ARM64 backend must stay isolated from Wasm backend
+
+forbid arch.amd64 -> arch.arm64     # AMD64 backend must stay isolated from ARM64 backend
+forbid arch.amd64 -> arch.riscv64   # AMD64 backend must stay isolated from RISC-V64 backend
+forbid arch.amd64 -> arch.arm       # AMD64 backend must stay isolated from ARM32 backend
+forbid arch.amd64 -> arch.wasm      # AMD64 backend must stay isolated from Wasm backend
+
+forbid arch.riscv64 -> arch.arm64   # RISC-V64 backend must stay isolated from ARM64 backend
+forbid arch.riscv64 -> arch.amd64   # RISC-V64 backend must stay isolated from AMD64 backend
+forbid arch.riscv64 -> arch.arm     # RISC-V64 backend must stay isolated from ARM32 backend
+forbid arch.riscv64 -> arch.wasm    # RISC-V64 backend must stay isolated from Wasm backend
+
+forbid arch.arm -> arch.arm64       # ARM32 backend must stay isolated from ARM64 backend
+forbid arch.arm -> arch.amd64       # ARM32 backend must stay isolated from AMD64 backend
+forbid arch.arm -> arch.riscv64     # ARM32 backend must stay isolated from RISC-V64 backend
+forbid arch.arm -> arch.wasm        # ARM32 backend must stay isolated from Wasm backend
+
+forbid arch.wasm -> arch.arm64      # Wasm backend must stay isolated from ARM64 backend
+forbid arch.wasm -> arch.amd64      # Wasm backend must stay isolated from AMD64 backend
+forbid arch.wasm -> arch.riscv64    # Wasm backend must stay isolated from RISC-V64 backend
+forbid arch.wasm -> arch.arm        # Wasm backend must stay isolated from ARM32 backend
+
+# Layer 2 (root `.` / `driver.taut`): driver facade stays strictly below CLI entrypoint
+forbid . -> cmd          # library driver facade must not depend on CLI entrypoint
+forbid . -> proofs       # library driver facade must not depend on standalone proofs
+forbid cmd -> proofs     # CLI entrypoint must not depend on standalone proofs

@@ -16,13 +16,13 @@ import p9ir
 import core.*
 
 fn print_usage() {
-    io.println(f"p9ir {p9ir.P9IR_VERSION} — Pure-Taut 5-Arch Go Plan 9 (.s) Assembly -> Kova KIR v0.1 Translator")
+    io.println(f"p9ir {p9ir.P9IR_VERSION} — Pure-Taut 5-Arch Go Plan 9 (.s) Assembly -> Kova KIR / Binary KBC v1 Translator")
     io.println("Architectures: arm64, amd64, 386, riscv64, arm (ARMv7), wasm (SIMD128)")
     io.println("")
     io.println("USAGE:")
-    io.println("  p9ir translate <input.s> [--arch arm64|amd64|386|riscv64|arm|wasm] [-o <out.kir>]")
+    io.println("  p9ir translate <input.s> [--arch arm64|amd64|386|riscv64|arm|wasm] [--emit-kir|--emit-kbc] [-o <out.kir|.kbc>]")
     io.println("                           [--pkg <prefix>] [-D NAME[=VAL]] [--tv] [--no-darwin-libc]")
-    io.println("  p9ir check     <input.s> [--arch arm64|amd64|386|riscv64|arm|wasm] [-D NAME[=VAL]] [--tv]")
+    io.println("  p9ir check     <input.s> [--arch arm64|amd64|386|riscv64|arm|wasm] [--emit-kir|--emit-kbc] [-D NAME[=VAL]] [--tv]")
     io.println("  p9ir scan      <dir>     [--arch all|arm64|amd64|386|riscv64|arm|wasm] [--verbose]")
     io.println("  p9ir --version | version")
 }
@@ -72,6 +72,7 @@ fn run_translate_or_check(is_check Bool, argv List[Text]) Int {
     var out_path = ""
     var pkg_prefix = ""
     var tv_mode = false
+    var emit_kbc = false
     var darwin_libc_set = false
     var darwin_libc = true
     var defines List[(Text, Text)] = []
@@ -96,6 +97,12 @@ fn run_translate_or_check(is_check Bool, argv List[Text]) Int {
             i += 2
         } else if a == "--tv" || a == "--expand-tv" {
             tv_mode = true
+            i += 1
+        } else if a == "--emit-kbc" {
+            emit_kbc = true
+            i += 1
+        } else if a == "--emit-kir" {
+            emit_kbc = false
             i += 1
         } else if a == "--no-darwin-libc" {
             darwin_libc_set = true
@@ -135,19 +142,23 @@ fn run_translate_or_check(is_check Bool, argv List[Text]) Int {
     }
 
     let tr = p9ir.Translator.new(cfg)
-    match tr.translate_source(in_path, src) {
-        Ok(res) => {
-            if is_check {
-                io.println(
-                    f"OK  {in_path} (arch={arch.goarch_name()}, fns={len(res.funcs)}, blobs={len(res.data_blobs)}, externs={len(res.externs)}, trampolines={res.darwin_trampolines}, kir_insts={res.inst_count})"
-                )
-                return 0
-            }
-            if out_path.len() > 0 {
-                match fs.write_bytes(out_path, res.kir.to_bytes()) {
+    if emit_kbc {
+        match tr.translate_to_kbc(in_path, src) {
+            Ok(res) => {
+                if is_check {
+                    io.println(
+                        f"OK  {in_path} (arch={arch.goarch_name()}, format=kbc, bytes={len(res.kbc)}, fns={len(res.funcs)}, blobs={len(res.data_blobs)}, externs={len(res.externs)}, trampolines={res.darwin_trampolines}, kir_insts={res.inst_count})"
+                    )
+                    return 0
+                }
+                if out_path.len() == 0 {
+                    io.eprintln("ERR: `--emit-kbc` requires `-o <out.kbc>` (refusing to dump raw binary `.kbc` to stdout)")
+                    return 1
+                }
+                match fs.write_bytes(out_path, res.kbc) {
                     Ok(_) => {
                         io.println(
-                            f"OK  {in_path} -> {out_path} (arch={arch.goarch_name()}, fns={len(res.funcs)}, blobs={len(res.data_blobs)}, kir_insts={res.inst_count})"
+                            f"OK  {in_path} -> {out_path} (arch={arch.goarch_name()}, format=kbc, bytes={len(res.kbc)}, fns={len(res.funcs)}, blobs={len(res.data_blobs)}, kir_insts={res.inst_count})"
                         )
                         0
                     }
@@ -156,14 +167,43 @@ fn run_translate_or_check(is_check Bool, argv List[Text]) Int {
                         1
                     }
                 }
-            } else {
-                io.print(res.kir)
-                0
+            }
+            Err(err) => {
+                io.eprintln(err.format())
+                if err.is_unsupported_op() { 2 } else { 1 }
             }
         }
-        Err(err) => {
-            io.eprintln(err.format())
-            if err.is_unsupported_op() { 2 } else { 1 }
+    } else {
+        match tr.translate_source(in_path, src) {
+            Ok(res) => {
+                if is_check {
+                    io.println(
+                        f"OK  {in_path} (arch={arch.goarch_name()}, fns={len(res.funcs)}, blobs={len(res.data_blobs)}, externs={len(res.externs)}, trampolines={res.darwin_trampolines}, kir_insts={res.inst_count})"
+                    )
+                    return 0
+                }
+                if out_path.len() > 0 {
+                    match fs.write_bytes(out_path, res.kir.to_bytes()) {
+                        Ok(_) => {
+                            io.println(
+                                f"OK  {in_path} -> {out_path} (arch={arch.goarch_name()}, fns={len(res.funcs)}, blobs={len(res.data_blobs)}, kir_insts={res.inst_count})"
+                            )
+                            0
+                        }
+                        Err(e) => {
+                            io.eprintln(f"ERR: failed to write `{out_path}`: {e.message()}")
+                            1
+                        }
+                    }
+                } else {
+                    io.print(res.kir)
+                    0
+                }
+            }
+            Err(err) => {
+                io.eprintln(err.format())
+                if err.is_unsupported_op() { 2 } else { 1 }
+            }
         }
     }
 }

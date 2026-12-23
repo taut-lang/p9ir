@@ -287,7 +287,7 @@ impl Amd64Lower {
 
             if dst_st.is_valid() && !src_st.is_valid() {
                 let bits = if src.kind == OperandKind.FloatImm {
-                    self.fb.const_f64_lit_bits(src.reg)
+                    self.fb.try_const_f64_lit_bits(src.reg, self.ctx.file_name, line, mn)?
                 } else {
                     self.x87_load_mem_as_f64(src, kind, line, mn)?
                 }

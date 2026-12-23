@@ -11,6 +11,7 @@
 
 import std.collections
 import std.text
+import taut_kit.kova_sdk as ksdk
 import core.*
 
 pure fn join_lines(lines List[Text]) Text {
@@ -1940,4 +1941,924 @@ fn test_exhaustive_arch_abi_invariants_and_distinct_reg_assignments() {
     }
     assert abi0_sig.params[3].offset.raw() + abi0_sig.params[3].size <= abi0_sig.rets[0].offset.raw()
     assert abi0_sig.rets[0].offset.raw() + abi0_sig.rets[0].size <= abi0_sig.rets[1].offset.raw()
+}
+
+@test
+fn test_kova_sdk_kbc_emit_multi_arch_and_relocs() {
+    // 1. ARM64: scalar math + loop + bit intrinsics + atomic RMW + RODATA/DATA/BSS + Darwin trampoline
+    let arm64_src = join_lines([
+            "#include \"textflag.h\"",
+            "DATA ·kbc_tbl<>+0(SB)/8, $0x1122334455667788",
+            "DATA ·kbc_tbl<>+8(SB)/8, $·KbcSumLoop(SB)",
+            "GLOBL ·kbc_tbl<>(SB), RODATA|NOPTR, $16",
+            "GLOBL ·kbc_bss(SB), NOPTR, $32",
+            "TEXT ·KbcSumLoop(SB), NOSPLIT, $0-24",
+            "    MOVD a+0(FP), R0",
+            "    MOVD n+8(FP), R1",
+            "    MOVD $0, R2",
+            "loop:",
+            "    CBZ R1, done",
+            "    ADD R0, R2, R2",
+            "    SUB $1, R1, R1",
+            "    B loop",
+            "done:",
+            "    MOVD R2, ret+16(FP)",
+            "    RET",
+            "TEXT ·KbcAtomicXadd(SB), NOSPLIT, $0-24",
+            "    MOVD ptr+0(FP), R0",
+            "    MOVD delta+8(FP), R1",
+            "    LDADDALD R1, (R0), R2",
+            "    ADD R1, R2, R2",
+            "    MOVD R2, ret+16(FP)",
+            "    RET",
+            "TEXT ·KbcLoadTbl(SB), NOSPLIT, $0-8",
+            "    MOVD ·kbc_tbl<>+0(SB), R0",
+            "    MOVD R0, ret+0(FP)",
+            "    RET",
+            "TEXT ·libc_getpid_trampoline(SB), NOSPLIT, $0-0",
+            "    JMP libc_getpid(SB)",
+    ])
+    match Translator.translate_arm64_kbc("kbc_arm64", arm64_src) {
+        Ok(res) => {
+            assert len(res.funcs) == 4
+            assert len(res.data_blobs) == 2
+            assert res.darwin_trampolines == 1
+            assert len(res.externs) == 1 && res.externs[0] == "getpid"
+            match ksdk.KbcHeaderInfo.validate(res.kbc) {
+                Ok(hdr) => {
+                    assert hdr.version == ksdk.KBC_VER_VAL
+                    assert hdr.fn_count == 5 // 1 extern + 4 defined
+                    assert (hdr.flags & ksdk.KBC_FLAG_EXT_META) != 0
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 2. AMD64: scalar + FP + branches + bitops -> direct KBC v1
+    let amd64_src = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·Amd64Abs(SB), NOSPLIT, $0-16",
+            "    MOVQ x+0(FP), AX",
+            "    MOVQ AX, CX",
+            "    NEGQ CX",
+            "    CMPQ AX, $0",
+            "    CMOVQLT CX, AX",
+            "    MOVQ AX, ret+8(FP)",
+            "    RET",
+            "TEXT ·Amd64Rev(SB), NOSPLIT, $0-16",
+            "    MOVQ x+0(FP), AX",
+            "    BSWAPQ AX",
+            "    MOVQ AX, ret+8(FP)",
+            "    RET",
+    ])
+    match Translator.translate_amd64_kbc("kbc_amd64", amd64_src) {
+        Ok(res) => {
+            assert len(res.funcs) == 2
+            match ksdk.KbcHeaderInfo.validate(res.kbc) {
+                Ok(hdr) => { assert hdr.fn_count == 2 }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 3. RISC-V64: Zbb + branches + atomic swap -> direct KBC v1
+    let rv_src = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·RvMin(SB), NOSPLIT, $0-24",
+            "    MOV a+0(FP), A0",
+            "    MOV b+8(FP), A1",
+            "    BLT A0, A1, done",
+            "    MOV A1, A0",
+            "done:",
+            "    MOV A0, ret+16(FP)",
+            "    RET",
+            "TEXT ·RvXchg(SB), NOSPLIT, $0-24",
+            "    MOV ptr+0(FP), A0",
+            "    MOV val+8(FP), A1",
+            "    AMOSWAPD A1, (A0), A2",
+            "    MOV A2, ret+16(FP)",
+            "    RET",
+    ])
+    match Translator.translate_riscv64_kbc("kbc_rv64", rv_src) {
+        Ok(res) => {
+            assert len(res.funcs) == 2
+            match ksdk.KbcHeaderInfo.validate(res.kbc) {
+                Ok(hdr) => { assert hdr.fn_count == 2 }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 4. WebAssembly: structured If/Else/End + I64Rotl -> direct KBC v1
+    let wasm_src = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·WasmMin(SB), NOSPLIT, $0-24",
+            "    I64Load a+0(FP)",
+            "    Set R0",
+            "    I64Load b+8(FP)",
+            "    Set R1",
+            "    Get R0",
+            "    Get R1",
+            "    I64LtS",
+            "    If",
+            "        Get SP",
+            "        Get R0",
+            "        I64Store ret+16(FP)",
+            "    Else",
+            "        Get SP",
+            "        Get R1",
+            "        I64Store ret+16(FP)",
+            "    End",
+            "    RET",
+    ])
+    match Translator.translate_wasm_kbc("kbc_wasm", wasm_src) {
+        Ok(res) => {
+            assert len(res.funcs) == 1
+            match ksdk.KbcHeaderInfo.validate(res.kbc) {
+                Ok(hdr) => { assert hdr.fn_count == 1 }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 5. Type & target triple bridges to `taut_kit.kova_sdk`
+    assert KirTy.Void.to_kbc_tag() == ksdk.K_TY_VOID
+    assert KirTy.I64.to_kbc_tag() == ksdk.K_TY_I64
+    assert KirTy.F64.to_kbc_tag() == ksdk.K_TY_F64
+    assert KirTy.Ptr.to_kbc_tag() == ksdk.K_TY_PTR
+    assert KirTy.V128.to_kbc_tag() == ksdk.K_TY_V128
+    assert KirTy.I32.to_kbc_type() == ksdk.KbcType.KbcI32
+    match Arch.Arm64.to_kova_target("darwin") {
+        Ok(t) => { assert t.name() == "aarch64-macos" }
+        Err(_) => { assert false }
+    }
+    match Arch.Amd64.to_kova_target("linux") {
+        Ok(t) => { assert t.name() == "x86_64-linux" }
+        Err(_) => { assert false }
+    }
+    match Arch.Riscv64.to_kova_target("linux") {
+        Ok(t) => { assert t.name() == "riscv64-linux" }
+        Err(_) => { assert false }
+    }
+    match Arch.Wasm.to_kova_target("js") {
+        Ok(t) => { assert t.name() == "wasm32" }
+        Err(_) => { assert false }
+    }
+    // 32-bit architectures fail closed on `to_kova_target`
+    match Arch.X86_32.to_kova_target("linux") {
+        Ok(_) => { assert false }
+        Err(_) => {}
+    }
+    match Arch.Arm32.to_kova_target("linux") {
+        Ok(_) => { assert false }
+        Err(_) => {}
+    }
+}
+
+@test
+fn test_kbc_emit_fail_closed_negatives() {
+    // 1. `atomic_cas` (CASALD) succeeds on text KIR (`--emit-kir`) but MUST fail closed on KBC v1
+    //    because `taut_kit.kova_sdk` KbcBuilder does not yet implement `K_OP_ATOMIC_CAS`.
+    let cas_src = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·Cas64(SB), NOSPLIT, $0-32",
+            "    MOVD ptr+0(FP), R0",
+            "    MOVD old+8(FP), R1",
+            "    MOVD new+16(FP), R2",
+            "    MOVD R1, R3",
+            "    CASALD R3, (R0), R2",
+            "    CMP R1, R3",
+            "    CSET EQ, R0",
+            "    MOVD R0, ret+24(FP)",
+            "    RET",
+    ])
+    match Translator.translate_arm64("cas_kir", cas_src) {
+        Ok(kir_res) => { assert kir_res.kir.contains("atomic_cas.acq_rel.i64") }
+        Err(_) => { assert false }
+    }
+    match Translator.translate_arm64_kbc("cas_kbc", cas_src) {
+        Ok(_) => { assert false }
+        Err(e) => {
+            assert e.is_unsupported_op()
+            assert e.message.contains("atomic_cas")
+        }
+    }
+
+    // 2. Legacy text-only `KirModuleBuilder.add_func` MUST fail closed on `emit_kbc`
+    var mb_legacy = KirModuleBuilder.new("legacy_only")
+    mb_legacy.add_func("f", "fn @f() -> () cc(c) {\nbb0():\n    ret\n}\n", 1)
+    match mb_legacy.emit_kbc() {
+        Ok(_) => { assert false }
+        Err(e) => { assert e.message.contains("legacy") }
+    }
+
+    // 3. Variadic extern MUST fail closed on `emit_kbc`
+    var mb_var = KirModuleBuilder.new("var_ext")
+    mb_var.add_extern(KirExternDecl {
+            name = "printf",
+            param_tys = [KirTy.Ptr],
+            ret_tys = [KirTy.I32],
+            cc = "c",
+            is_variadic = true,
+    })
+    match mb_var.emit_kbc() {
+        Ok(_) => { assert false }
+        Err(e) => {
+            assert e.is_unsupported_op()
+            assert e.message.contains("variadic")
+        }
+    }
+
+    // 4. Unknown calling convention MUST fail closed on `emit_kbc`
+    var mb_cc = KirModuleBuilder.new("bad_cc")
+    var fb_cc = KirFuncBuilder.new("bad_fn", false, [], [], "bogus_cc", false)
+    fb_cc.emit_ret([])
+    mb_cc.add_func_builder(fb_cc)
+    match mb_cc.emit_kbc() {
+        Ok(_) => { assert false }
+        Err(e) => { assert e.message.contains("bogus_cc") }
+    }
+
+    // 5. Malformed float literal fails closed via `try_parse_f64_lit_bits`
+    match try_parse_f64_lit_bits("not_a_float") {
+        Ok(_) => { assert false }
+        Err(_) => {}
+    }
+    match try_parse_f64_lit_bits("0x") {
+        Ok(_) => { assert false }
+        Err(_) => {}
+    }
+    match try_parse_f64_lit_bits("0x1.8p+1") {
+        Ok(bits) => { assert bits == (3.0).to_bits() }
+        Err(_) => { assert false }
+    }
+}
+
+@test
+fn test_real_go_stdlib_bytealg_386_arm_riscv64_wasm() {
+    // 1. Go 1.27.4 `internal/bytealg/indexbyte_386.s` (CLD; REPN; SCASB + JZ 3(PC))
+    let src_386 = join_lines([
+            "#include \"go_asm.h\"",
+            "#include \"textflag.h\"",
+            "TEXT ·IndexByte(SB),NOSPLIT,$0-20",
+            "    MOVL b_base+0(FP), SI",
+            "    MOVL b_len+4(FP), CX",
+            "    MOVB c+12(FP), AL",
+            "    MOVL SI, DI",
+            "    CLD; REPN; SCASB",
+            "    JZ 3(PC)",
+            "    MOVL $-1, ret+16(FP)",
+            "    RET",
+            "    SUBL SI, DI",
+            "    SUBL $1, DI",
+            "    MOVL DI, ret+16(FP)",
+            "    RET",
+            "TEXT ·IndexByteString(SB),NOSPLIT,$0-16",
+            "    MOVL s_base+0(FP), SI",
+            "    MOVL s_len+4(FP), CX",
+            "    MOVB c+8(FP), AL",
+            "    MOVL SI, DI",
+            "    CLD; REPN; SCASB",
+            "    JZ 3(PC)",
+            "    MOVL $-1, ret+12(FP)",
+            "    RET",
+            "    SUBL SI, DI",
+            "    SUBL $1, DI",
+            "    MOVL DI, ret+12(FP)",
+            "    RET",
+    ])
+    let rep_386 = ScanFileReport.scan(Arch.X86_32, "indexbyte_386.s", src_386)
+    assert rep_386.parsed && rep_386.translated
+    assert rep_386.text_count == 2
+    assert len(rep_386.unsupported_mns) == 0
+    assert rep_386.supported_insts == rep_386.total_insts
+    match Translator.translate_386_kbc("bytealg_386", src_386) {
+        Ok(res) => {
+            assert len(res.funcs) == 2
+            match ksdk.KbcHeaderInfo.validate(res.kbc) {
+                Ok(hdr) => { assert hdr.fn_count == 2 }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 2. Go 1.27.4 `internal/bytealg/indexbyte_arm.s` (MOVBU.P post-inc + B.EQ/B.NE + local tail-jump)
+    let src_arm = join_lines([
+            "#include \"go_asm.h\"",
+            "#include \"textflag.h\"",
+            "TEXT ·IndexByte(SB),NOSPLIT,$0-20",
+            "    MOVW b_base+0(FP), R0",
+            "    MOVW b_len+4(FP), R1",
+            "    MOVBU c+12(FP), R2",
+            "    MOVW $ret+16(FP), R5",
+            "    B indexbytebody<>(SB)",
+            "TEXT indexbytebody<>(SB),NOSPLIT,$0-0",
+            "    MOVW R0, R4",
+            "    ADD R0, R1",
+            "loop:",
+            "    CMP R0, R1",
+            "    B.EQ notfound",
+            "    MOVBU.P 1(R0), R3",
+            "    CMP R2, R3",
+            "    B.NE loop",
+            "    SUB $1, R0",
+            "    SUB R4, R0",
+            "    MOVW R0, (R5)",
+            "    RET",
+            "notfound:",
+            "    MOVW $-1, R0",
+            "    MOVW R0, (R5)",
+            "    RET",
+    ])
+    let rep_arm = ScanFileReport.scan(Arch.Arm32, "indexbyte_arm.s", src_arm)
+    assert rep_arm.parsed && rep_arm.translated
+    assert rep_arm.text_count == 2
+    assert len(rep_arm.unsupported_mns) == 0
+    match Translator.translate_arm32_kbc("bytealg_arm", src_arm) {
+        Ok(res) => {
+            assert len(res.funcs) == 2
+            match ksdk.KbcHeaderInfo.validate(res.kbc) {
+                Ok(hdr) => { assert hdr.fn_count == 2 }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 3. Go 1.27.4 `internal/bytealg/indexbyte_riscv64.s` (ABIInternal + RVV VSETVLI/VLE8V/VMSEQVX/VFIRSTM)
+    let src_rv = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·IndexByte<ABIInternal>(SB),NOSPLIT,$0-40",
+            "    AND $0xff, X13, X12",
+            "    SLTI $24, X11, X14",
+            "    BNEZ X14, small",
+            "    JMP indexByteBig<>(SB)",
+            "small:",
+            "    MOV X10, X13",
+            "    ADD X10, X11",
+            "    SUB $1, X10",
+            "loop:",
+            "    ADD $1, X10",
+            "    BEQ X10, X11, notfound",
+            "    MOVBU (X10), X14",
+            "    BNE X12, X14, loop",
+            "    SUB X13, X10",
+            "    RET",
+            "notfound:",
+            "    MOV $-1, X10",
+            "    RET",
+            "TEXT indexByteBig<>(SB),NOSPLIT|NOFRAME,$0",
+            "    MOV X10, X13",
+            "    PCALIGN $16",
+            "vector_loop:",
+            "    VSETVLI X11, E8, M8, TA, MA, X5",
+            "    VLE8V (X10), V8",
+            "    VMSEQVX X12, V8, V0",
+            "    VFIRSTM V0, X6",
+            "    BGEZ X6, vector_found",
+            "    ADD X5, X10",
+            "    SUB X5, X11",
+            "    BNEZ X11, vector_loop",
+            "    MOV $-1, X10",
+            "    RET",
+            "vector_found:",
+            "    SUB X13, X10",
+            "    ADD X6, X10",
+            "    RET",
+    ])
+    let rep_rv = ScanFileReport.scan(Arch.Riscv64, "indexbyte_riscv64.s", src_rv)
+    assert rep_rv.parsed && rep_rv.translated
+    assert rep_rv.text_count == 2
+    assert len(rep_rv.unsupported_mns) == 0
+    match Translator.translate_riscv64_kbc("bytealg_rv64", src_rv) {
+        Ok(res) => {
+            assert len(res.funcs) == 2
+            match ksdk.KbcHeaderInfo.validate(res.kbc) {
+                Ok(hdr) => { assert hdr.fn_count == 2 }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 4. Go 1.27.4 `internal/bytealg/indexbyte_wasm.s` (Call + Select + structured Block/Loop/If/BrIf)
+    let src_wasm = join_lines([
+            "#include \"go_asm.h\"",
+            "#include \"textflag.h\"",
+            "TEXT ·IndexByte(SB), NOSPLIT, $0-40",
+            "    I64Load b_base+0(FP)",
+            "    I32WrapI64",
+            "    I32Load8U c+24(FP)",
+            "    I64Load b_len+8(FP)",
+            "    I32WrapI64",
+            "    Call memchr<>(SB)",
+            "    I64ExtendI32U",
+            "    Set R0",
+            "    Get SP",
+            "    I64Const $-1",
+            "    Get R0",
+            "    I64Load b_base+0(FP)",
+            "    I64Sub",
+            "    Get R0",
+            "    I64Eqz $0",
+            "    Select",
+            "    I64Store ret+32(FP)",
+            "    RET",
+            "TEXT memchr<>(SB), NOSPLIT, $0",
+            "    Block",
+            "        Loop",
+            "            Get R2",
+            "            I32Eqz",
+            "            BrIf $1",
+            "            Get R0",
+            "            I32Load8U $0",
+            "            Get R1",
+            "            I32Eq",
+            "            BrIf $1",
+            "            Get R2",
+            "            I32Const $-1",
+            "            I32Add",
+            "            Set R2",
+            "            Get R0",
+            "            I32Const $1",
+            "            I32Add",
+            "            Set R0",
+            "            Br $0",
+            "        End",
+            "    End",
+            "    RET",
+    ])
+    let rep_wasm = ScanFileReport.scan(Arch.Wasm, "indexbyte_wasm.s", src_wasm)
+    assert rep_wasm.parsed && rep_wasm.translated
+    assert rep_wasm.text_count == 2
+    assert len(rep_wasm.unsupported_mns) == 0
+    match Translator.translate_wasm_kbc("bytealg_wasm", src_wasm) {
+        Ok(res) => {
+            assert len(res.funcs) == 2
+            match ksdk.KbcHeaderInfo.validate(res.kbc) {
+                Ok(hdr) => { assert hdr.fn_count == 2 }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+}
+
+@test
+fn test_real_go_stdlib_math_big_carry_chains_arm64_and_amd64() {
+    // 1. Go 1.27.4 `math/big/arith_arm64.s` (`addVV` + `subVV` 4x unrolled ADCS/SBCS + LDP.P/STP.P)
+    let src_arm64 = join_lines([
+            "//go:build !math_big_pure_go",
+            "#include \"textflag.h\"",
+            "TEXT ·addVV(SB), NOSPLIT, $0",
+            "    MOVD z_len+8(FP), R0",
+            "    MOVD x_base+24(FP), R1",
+            "    MOVD y_base+48(FP), R2",
+            "    MOVD z_base+0(FP), R3",
+            "    AND $3, R0, R4",
+            "    LSR $2, R0",
+            "    ADDS ZR, R0",
+            "loop1:",
+            "    CBZ R4, loop1done",
+            "loop1cont:",
+            "    MOVD.P 8(R1), R5",
+            "    MOVD.P 8(R2), R6",
+            "    ADCS R6, R5",
+            "    MOVD.P R5, 8(R3)",
+            "    SUB $1, R4",
+            "    CBNZ R4, loop1cont",
+            "loop1done:",
+            "loop4:",
+            "    CBZ R0, loop4done",
+            "loop4cont:",
+            "    LDP.P 32(R1), (R4, R5)",
+            "    LDP -16(R1), (R6, R7)",
+            "    LDP.P 32(R2), (R8, R9)",
+            "    LDP -16(R2), (R10, R11)",
+            "    ADCS R8, R4",
+            "    ADCS R9, R5",
+            "    ADCS R10, R6",
+            "    ADCS R11, R7",
+            "    STP.P (R4, R5), 32(R3)",
+            "    STP (R6, R7), -16(R3)",
+            "    SUB $1, R0",
+            "    CBNZ R0, loop4cont",
+            "loop4done:",
+            "    ADC ZR, ZR, R1",
+            "    MOVD R1, c+72(FP)",
+            "    RET",
+            "TEXT ·subVV(SB), NOSPLIT, $0",
+            "    MOVD z_len+8(FP), R0",
+            "    MOVD x_base+24(FP), R1",
+            "    MOVD y_base+48(FP), R2",
+            "    MOVD z_base+0(FP), R3",
+            "    SUBS ZR, R0",
+            "loop_s:",
+            "    CBZ R0, done_s",
+            "    MOVD.P 8(R1), R5",
+            "    MOVD.P 8(R2), R6",
+            "    SBCS R6, R5",
+            "    MOVD.P R5, 8(R3)",
+            "    SUB $1, R0",
+            "    CBNZ R0, loop_s",
+            "done_s:",
+            "    SBC ZR, ZR, R1",
+            "    MOVD R1, c+72(FP)",
+            "    RET",
+    ])
+    let rep_a64 = ScanFileReport.scan(Arch.Arm64, "arith_arm64.s", src_arm64)
+    assert rep_a64.parsed && rep_a64.translated
+    assert rep_a64.text_count == 2
+    assert len(rep_a64.unsupported_mns) == 0
+    match Translator.translate_arm64_kbc("math_big_arm64", src_arm64) {
+        Ok(res) => {
+            assert len(res.funcs) == 2
+            assert res.build_match
+            match ksdk.KbcHeaderInfo.validate(res.kbc) {
+                Ok(hdr) => { assert hdr.fn_count == 2 }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 2. Go 1.27.4 `math/big/arith_amd64.s` (`addVV` with semicolon-separated TESTQ; JZ, ADCQ, SBBQ, LEAQ)
+    let src_amd64 = join_lines([
+            "//go:build !math_big_pure_go",
+            "#include \"textflag.h\"",
+            "TEXT ·addVV(SB), NOSPLIT, $0",
+            "    MOVQ z_len+8(FP), BX",
+            "    MOVQ x_base+24(FP), SI",
+            "    MOVQ y_base+48(FP), DI",
+            "    MOVQ z_base+0(FP), R8",
+            "    MOVQ BX, R9",
+            "    ANDQ $3, R9",
+            "    SHRQ $2, BX",
+            "    MOVQ $0, R10",
+            "loop1:",
+            "    TESTQ R9, R9; JZ loop1done",
+            "loop1cont:",
+            "    ADDQ R10, R10",
+            "    MOVQ 0(SI), R10",
+            "    ADCQ 0(DI), R10",
+            "    MOVQ R10, 0(R8)",
+            "    SBBQ R10, R10",
+            "    LEAQ 8(SI), SI",
+            "    LEAQ 8(DI), DI",
+            "    LEAQ 8(R8), R8",
+            "    SUBQ $1, R9; JNZ loop1cont",
+            "loop1done:",
+            "    NEGQ R10",
+            "    MOVQ R10, c+72(FP)",
+            "    RET",
+    ])
+    let rep_x64 = ScanFileReport.scan(Arch.Amd64, "arith_amd64.s", src_amd64)
+    assert rep_x64.parsed && rep_x64.translated
+    assert rep_x64.text_count == 1
+    assert len(rep_x64.unsupported_mns) == 0
+    match Translator.translate_amd64_kbc("math_big_amd64", src_amd64) {
+        Ok(res) => {
+            assert len(res.funcs) == 1
+            match ksdk.KbcHeaderInfo.validate(res.kbc) {
+                Ok(hdr) => { assert hdr.fn_count == 1 }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+}
+
+@test
+fn test_real_go_stdlib_sha256_macros_and_darwin_trampolines() {
+    // 1. Go 1.27.4 `crypto/internal/fips140/sha256/sha256block_arm64.s` multi-line macro + RODATA table
+    let src_sha = join_lines([
+            "//go:build !purego",
+            "#include \"textflag.h\"",
+            "#define HASHUPDATE \\",
+            "    SHA256H V9.S4, V3, V2 \\",
+            "    SHA256H2 V9.S4, V8, V3 \\",
+            "    VMOV V2.B16, V8.B16",
+            "DATA ·_K+0(SB)/4, $0x428a2f98",
+            "DATA ·_K+4(SB)/4, $0x71374491",
+            "DATA ·_K+8(SB)/4, $0xb5c0fbcf",
+            "DATA ·_K+12(SB)/4, $0xe9b5dba5",
+            "GLOBL ·_K(SB), RODATA, $16",
+            "TEXT ·blockSHA2(SB),NOSPLIT,$0",
+            "    MOVD dig+0(FP), R0",
+            "    MOVD p_base+8(FP), R1",
+            "    MOVD $·_K+0(SB), R2",
+            "    VLD1 (R0), [V0.S4, V1.S4]",
+            "    VLD1 (R2), [V16.S4]",
+            "    VLD1.P 16(R1), [V4.B16]",
+            "    VLD1.P 16(R1), [V5.B16]",
+            "    VMOV V0.B16, V2.B16",
+            "    VMOV V1.B16, V3.B16",
+            "    VMOV V2.B16, V8.B16",
+            "    VREV32 V4.B16, V4.B16",
+            "    VADD V16.S4, V4.S4, V9.S4",
+            "    SHA256SU0 V5.S4, V4.S4",
+            "    HASHUPDATE",
+            "    VST1 [V0.S4, V1.S4], (R0)",
+            "    RET",
+    ])
+    let rep_sha = ScanFileReport.scan(Arch.Arm64, "sha256block_arm64.s", src_sha)
+    assert rep_sha.parsed && rep_sha.translated
+    assert len(rep_sha.unsupported_mns) == 0
+    match Translator.translate_arm64_kbc("sha256_arm64", src_sha) {
+        Ok(res) => {
+            assert len(res.funcs) == 1
+            assert len(res.data_blobs) == 1
+            match ksdk.KbcHeaderInfo.validate(res.kbc) {
+                Ok(hdr) => {
+                    assert hdr.version == ksdk.KBC_VER_VAL
+                    assert hdr.fn_count == 1 + len(res.externs)
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 2. Go 1.27.4 `syscall/zsyscall_darwin_arm64.s` multi-trampoline tailcall emission (KIR + KBC v1)
+    let src_darwin = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·libc_getfsstat_trampoline(SB),NOSPLIT,$0-0",
+            "    JMP libc_getfsstat(SB)",
+            "TEXT ·libc_fdopendir_trampoline(SB),NOSPLIT,$0-0",
+            "    JMP libc_fdopendir(SB)",
+            "TEXT ·libc_sendfile_trampoline(SB),NOSPLIT,$0-0",
+            "    JMP libc_sendfile(SB)",
+            "TEXT ·libc_kevent_trampoline(SB),NOSPLIT,$0-0",
+            "    JMP libc_kevent(SB)",
+            "TEXT ·libc_close_trampoline(SB),NOSPLIT,$0-0",
+            "    JMP libc_close(SB)",
+    ])
+    match Translator.translate_arm64("zsyscall_darwin_arm64", src_darwin) {
+        Ok(res) => {
+            assert res.darwin_trampolines == 5
+            assert len(res.funcs) == 5
+            assert res.kir.contains("tailcall @getfsstat")
+            assert res.kir.contains("tailcall @fdopendir")
+            assert res.kir.contains("tailcall @sendfile")
+            assert res.kir.contains("tailcall @kevent")
+            assert res.kir.contains("tailcall @close")
+        }
+        Err(_) => { assert false }
+    }
+    match Translator.translate_arm64_kbc("zsyscall_darwin_kbc", src_darwin) {
+        Ok(res) => {
+            assert res.darwin_trampolines == 5
+            match ksdk.KbcHeaderInfo.validate(res.kbc) {
+                Ok(hdr) => { assert hdr.fn_count == 10 }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+}
+
+@test
+fn test_real_go_stdlib_runtime_atomics_riscv64_arm32_and_fail_closed_kbc() {
+    // 1. Go 1.27.4 `internal/runtime/atomic/atomic_riscv64.s` (LRW/SCW + LRD/SCD + FENCE + AMOSWAPD)
+    let src_rv_atom = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·Cas(SB), NOSPLIT, $0-17",
+            "    MOV ptr+0(FP), A0",
+            "    MOVW old+8(FP), A1",
+            "    MOVW new+12(FP), A2",
+            "cas_again:",
+            "    LRW (A0), A3",
+            "    BNE A3, A1, cas_fail",
+            "    SCW A2, (A0), A4",
+            "    BNE A4, ZERO, cas_again",
+            "    MOV $1, A0",
+            "    MOVB A0, ret+16(FP)",
+            "    RET",
+            "cas_fail:",
+            "    MOV $0, A0",
+            "    MOV A0, ret+16(FP)",
+            "    RET",
+            "TEXT ·Load8(SB),NOSPLIT|NOFRAME,$0-9",
+            "    MOV ptr+0(FP), A0",
+            "    FENCE RW, RW",
+            "    MOVBU (A0), A1",
+            "    FENCE R, RW",
+            "    MOVB A1, ret+8(FP)",
+            "    RET",
+            "TEXT ·Store64(SB), NOSPLIT, $0-16",
+            "    MOV ptr+0(FP), A0",
+            "    MOV val+8(FP), A1",
+            "    AMOSWAPD A1, (A0), ZERO",
+            "    RET",
+    ])
+    match Translator.translate_riscv64("atomic_rv64", src_rv_atom) {
+        Ok(res) => {
+            assert len(res.funcs) == 3
+            assert res.kir.contains("atomic_load.acquire")
+            assert res.kir.contains("atomic_cas.acq_rel")
+            assert res.kir.contains("atomic_xchg")
+            assert res.kir.contains("asm_barrier")
+        }
+        Err(_) => { assert false }
+    }
+    // Full file contains `atomic_cas` -> KBC v1 MUST fail closed with UnsupportedOp
+    match Translator.translate_riscv64_kbc("atomic_rv64_kbc", src_rv_atom) {
+        Ok(_) => { assert false }
+        Err(e) => {
+            assert e.is_unsupported_op()
+            assert e.message.contains("atomic_cas")
+        }
+    }
+    // Non-CAS atomic subset (`Load8` + `Store64` with FENCE + AMOSWAPD) succeeds directly to binary KBC v1
+    let src_rv_nocas = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·Load8(SB),NOSPLIT|NOFRAME,$0-9",
+            "    MOV ptr+0(FP), A0",
+            "    FENCE RW, RW",
+            "    MOVBU (A0), A1",
+            "    FENCE R, RW",
+            "    MOVB A1, ret+8(FP)",
+            "    RET",
+            "TEXT ·Store64(SB), NOSPLIT, $0-16",
+            "    MOV ptr+0(FP), A0",
+            "    MOV val+8(FP), A1",
+            "    AMOSWAPD A1, (A0), ZERO",
+            "    RET",
+    ])
+    match Translator.translate_riscv64_kbc("atomic_rv64_nocas_kbc", src_rv_nocas) {
+        Ok(res) => {
+            assert len(res.funcs) == 2
+            match ksdk.KbcHeaderInfo.validate(res.kbc) {
+                Ok(hdr) => { assert hdr.fn_count == 2 }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 2. Go 1.27.4 ARM32 64-bit exclusive pair (`LDREXD` + `STREXD` + `DMB`)
+    let src_arm_llsc = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·Cas64(SB),NOSPLIT,$0-25",
+            "    MOVW addr+0(FP), R1",
+            "    MOVW old_lo+4(FP), R2",
+            "    MOVW old_hi+8(FP), R3",
+            "    MOVW new_lo+12(FP), R4",
+            "    MOVW new_hi+16(FP), R5",
+            "    DMB MB_ISH",
+            "cas64loop:",
+            "    LDREXD (R1), R6",
+            "    CMP R2, R6",
+            "    B.NE cas64fail",
+            "    CMP R3, R7",
+            "    B.NE cas64fail",
+            "    STREXD R4, (R1), R0",
+            "    CMP $0, R0",
+            "    B.NE cas64loop",
+            "    DMB MB_ISH",
+            "    MOVW $1, R0",
+            "    MOVB R0, swapped+20(FP)",
+            "    RET",
+            "cas64fail:",
+            "    MOVW $0, R0",
+            "    MOVB R0, swapped+20(FP)",
+            "    RET",
+    ])
+    match Translator.translate_arm32("atomic_arm32_llsc", src_arm_llsc) {
+        Ok(res) => {
+            assert len(res.funcs) == 1
+            assert res.kir.contains("atomic_load.acquire.i64")
+            assert res.kir.contains("atomic_cas.acq_rel.i64")
+        }
+        Err(_) => { assert false }
+    }
+}
+
+@test
+fn test_core_verified_contracts_and_boundary_invariants() {
+    // 1. Empty-source totality contracts across PreprocConfig, AsmFile.parse_plan9, and assemble_data_blobs
+    var cfg = PreprocConfig.for_target("darwin", "arm64")
+    assert cfg.max_include_depth == MAX_INCLUDE_DEPTH
+    cfg.define("FOO", "0x10")
+    cfg.define_fn("ADD2", ["a", "b"], "ADD a, b")
+    cfg.add_header("custom.h", "#define BAR 1\n")
+    cfg.add_build_tag("custom_tag")
+    cfg.undef("NONEXISTENT")
+    assert cfg.max_include_depth == MAX_INCLUDE_DEPTH
+
+    match cfg.preprocess("empty.s", "") {
+        Ok(out) => {
+            assert out.source.len() == 0
+            assert out.build_match
+            assert len(out.build_exprs) == 0
+        }
+        Err(_) => { assert false }
+    }
+    match AsmFile.parse_plan9("empty.s", "") {
+        Ok(asm) => {
+            assert len(asm.texts) == 0
+            assert len(asm.datas) == 0
+            assert len(asm.globls) == 0
+            match asm.assemble_data_blobs("") {
+                Ok(blobs) => { assert len(blobs) == 0 }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 2. Recursive-descent `#if` & `//go:build` evaluation with value-returning ParsePos cursors
+    let pp_src = join_lines([
+            "//go:build (darwin || linux) && !windows && custom_tag",
+            "#if defined(FOO) && (FOO == 16) && !(0 == 1)",
+            "TEXT ·Ok(SB), 0, $0",
+            "    RET",
+            "#else",
+            "TEXT ·Bad(SB), 0, $0",
+            "    RET",
+            "#endif",
+    ])
+    match cfg.preprocess("expr.s", pp_src) {
+        Ok(out) => {
+            assert out.build_match
+            assert out.source.contains("TEXT ·Ok(SB)")
+            assert !out.source.contains("TEXT ·Bad(SB)")
+        }
+        Err(_) => { assert false }
+    }
+
+    // 3. BranchCfg verified boundary guards (empty labels, out-of-range indices, fallthrough fallback)
+    let empty_plan = BranchCfgPlan.flatten([])
+    assert empty_plan.len() == 0
+    var fb = KirFuncBuilder.new("cfg_bounds", false, [KirTy.I64, KirTy.I64], [KirTy.I64], "c", false)
+    assert fb.inst_count == 0
+    let bcfg = empty_plan.build(fb)
+    fb.switch_to(bcfg.first_bb)
+    assert !bcfg.has_label("")
+    assert !bcfg.is_block_start(InstrIdx.from(-1))
+    assert !bcfg.is_block_start(InstrIdx.from(5))
+    match bcfg.block_at(InstrIdx.from(-1)) {
+        Some(_) => { assert false }
+        None => {}
+    }
+    match bcfg.label_bb("") {
+        Some(_) => { assert false }
+        None => {}
+    }
+    assert bcfg.fallthrough_bb(InstrIdx.from(99), bcfg.first_bb) == bcfg.first_bb
+
+    // 4. Verified KirFuncBuilder block-count-preserving instruction emitters & safe div/rem helpers
+    let sl = fb.alloc_slot(8, 8)
+    assert sl.is_valid()
+    let p0 = fb.param_val(0)
+    let p1 = fb.param_val(1)
+    let z = fb.const_i64(0)
+    fb.store_slot_const(sl, 42)
+    fb.store_mem_ptr(sl.as_val(), p0, 4)
+    fb.store_mem_i64(p0, p1, 2)
+    fb.atomic_store_i64(p0, p1, 4, "release")
+    fb.emit_barrier()
+    fb.emit_nop()
+    fb.emit_pause()
+    fb.emit_asm_word(0xd503201f)
+    fb.emit_memcpy(p0, p1, z)
+    fb.emit_memset(p0, z, z)
+    let q = fb.safe_udiv_i64(p0, p1, z)
+    let sq = fb.safe_sdiv_i64(p0, p1, z, z)
+    let sum = fb.add_i64(q, sq)
+    fb.emit_ret([sum])
+    let kir_txt = fb.finish()
+    assert kir_txt.contains("atomic_store.release.i32")
+    assert kir_txt.contains("asm_barrier")
+    assert kir_txt.contains("udiv.i64")
+    assert kir_txt.contains("sdiv.i64")
+
+    // 5. Verified OpSpec width bounds (`0 <= width <= 16`) & register classifier guards across all 6 arches
+    let arches = [Arch.Arm64, Arch.Amd64, Arch.X86_32, Arch.Riscv64, Arch.Arm32, Arch.Wasm]
+    let sample_mns = ["NOP", "MOVD", "ADDQ", "VADD", "V128Load", "ZADD", "UNKNOWN_OP_XYZ"]
+    var ai = 0
+    while ai < len(arches) {
+        var mi = 0
+        while mi < len(sample_mns) {
+            let sp = OpSpec.lookup(arches[ai], sample_mns[mi])
+            assert sp.width >= 0 && sp.width <= 16
+            mi += 1
+        }
+        ai += 1
+    }
+    assert !is_likely_reg_name("")
+    assert is_likely_reg_name("R0")
+    assert is_likely_reg_name("AX")
+    assert is_likely_reg_name("A0")
+    assert is_likely_reg_name("FP")
+    assert KirValId.none().raw() == -1
+    assert KirSlotId.none().raw() == -1
+    assert KirBlockId.entry().raw() == 0
+    assert KirBlockId.none().raw() == -1
 }

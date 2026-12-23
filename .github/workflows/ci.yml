@@ -33,13 +33,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/taut-cache
-          key: taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-${{ hashFiles('taut.toml') }}-${{ github.sha }}
+          key: taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-${{ hashFiles('taut.toml', 'taut.lock') }}-${{ github.sha }}
           restore-keys: |
-            taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-${{ hashFiles('taut.toml') }}-
+            taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-${{ hashFiles('taut.toml', 'taut.lock') }}-
             taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-
             taut-cache-v3-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Policy & OOP / D-54 / D-76 Anti-Backsliding Lint Gate
+      - name: Policy Anti-Backsliding Gate (Zero .c/.cpp/.py, Zero @distinct / Retired Flags)
         shell: bash
         run: |
           set -euo pipefail
@@ -59,110 +59,7 @@ jobs:
             echo "ERROR: SYN002 retired flag detected (D-08 checked overflow is always enabled)"
             exit 1
           fi
-          TAUT_PROD_FILES=()
-          while IFS= read -r f; do
-            case "$f" in *_test.taut) continue ;; esac
-            TAUT_PROD_FILES+=("$f")
-          done < <(find . -name '*.taut' -not -path './.git/*' -not -path './build/*' | sort)
-          OOP_VIOLATIONS=$(awk '
-            function pkg(path) {
-              if (index(path, "/") == 0) return "."
-              sub(/\/[^\/]+$/, "", path)
-              return path
-            }
-            function to_snake(name,    i, ch, prev, nxt, out) {
-              out = ""
-              for (i = 1; i <= length(name); i++) {
-                ch = substr(name, i, 1)
-                if (ch ~ /[A-Z]/) {
-                  if (i > 1) {
-                    prev = substr(name, i - 1, 1)
-                    nxt = (i < length(name)) ? substr(name, i + 1, 1) : ""
-                    if ((prev ~ /[a-z0-9]/) || (nxt ~ /[a-z]/)) out = out "_"
-                  }
-                  out = out tolower(ch)
-                } else {
-                  out = out ch
-                }
-              }
-              return out
-            }
-            FNR == 1 { fi++; cur_pkg = pkg(FILENAME); depth = 0; collecting = 0; sig = ""; fn_line = 0 }
-            fi <= n {
-              if ($0 ~ /^[[:space:]]*impl[[:space:]]+/) {
-                t = $0
-                sub(/^[[:space:]]*impl[[:space:]]+/, "", t)
-                if (t ~ /[[:space:]]for[[:space:]]+/) sub(/.*[[:space:]]for[[:space:]]+/, "", t)
-                sub(/[[:space:]]*\{.*/, "", t)
-                sub(/\[.*/, "", t)
-                sub(/.*\./, "", t)
-                sub(/[^A-Za-z0-9_].*/, "", t)
-                if (t != "") {
-                  impl_types[cur_pkg SUBSEP t] = 1
-                  snake_types[cur_pkg SUBSEP to_snake(t)] = t
-                }
-              }
-              next
-            }
-            {
-              if (collecting) {
-                sig = sig " " $0
-                if (index(sig, ")") > 0) {
-                  collecting = 0
-                  check_sig(sig, fn_line)
-                }
-              } else if (depth == 0 && $0 ~ /^(pub(\(pkg\))?[[:space:]]+)?(pure[[:space:]]+)?fn[[:space:]]+[a-zA-Z0-9_]+(\[[^]]*\])?\(/) {
-                fn_line = FNR
-                sig = $0
-                if (index(sig, ")") > 0) {
-                  check_sig(sig, fn_line)
-                } else {
-                  collecting = 1
-                }
-              }
-              line = $0
-              sub(/\/\/.*/, "", line)
-              gsub(/"([^"\\]|\\.)*"/, "\"\"", line)
-              o = gsub(/\{/, "{", line)
-              c = gsub(/\}/, "}", line)
-              depth += o - c
-              if (depth < 0) depth = 0
-            }
-            function check_sig(s, ln,    fname, stem, p, ty) {
-              fname = s
-              sub(/^(pub(\(pkg\))?[[:space:]]+)?(pure[[:space:]]+)?fn[[:space:]]+/, "", fname)
-              sub(/(\[[^]]*\])?\(.*/, "", fname)
-              if (fname ~ /_new$/ && length(fname) > 4) {
-                stem = substr(fname, 1, length(fname) - 4)
-                if ((cur_pkg SUBSEP stem) in snake_types) {
-                  print FILENAME ":" ln ": OOP001 procedural constructor `" fname "` duplicates `impl " snake_types[cur_pkg SUBSEP stem] "`"
-                }
-              }
-              if (fname ~ /^new_/ && length(fname) > 4) {
-                stem = substr(fname, 5)
-                if ((cur_pkg SUBSEP stem) in snake_types) {
-                  print FILENAME ":" ln ": OOP001 procedural constructor `" fname "` duplicates `impl " snake_types[cur_pkg SUBSEP stem] "`"
-                }
-              }
-              p = s
-              sub(/^[^(]*\(/, "", p)
-              sub(/[,)].*/, "", p)
-              sub(/^[[:space:]]*(inout[[:space:]]+)?[a-zA-Z0-9_]+[[:space:]]+/, "", p)
-              sub(/\[.*/, "", p)
-              sub(/.*\./, "", p)
-              sub(/[^A-Za-z0-9_].*/, "", p)
-              ty = p
-              if (ty != "" && ((cur_pkg SUBSEP ty) in impl_types)) {
-                print FILENAME ":" ln ": OOP002 procedural fn `" fname "` takes same-package impl type `" ty "` — move into `impl " ty "`"
-              }
-            }
-          ' n="${#TAUT_PROD_FILES[@]}" "${TAUT_PROD_FILES[@]}" "${TAUT_PROD_FILES[@]}")
-          if [ -n "$OOP_VIOLATIONS" ]; then
-            echo "ERROR: OOP style violations detected:"
-            echo "$OOP_VIOLATIONS"
-            exit 1
-          fi
-          echo "POLICY & OOP LINT GATE PASS: 0 .c/.cpp/.py, 0 @distinct, 0 retired flags, 0 OOP001/OOP002 violations across ${#TAUT_PROD_FILES[@]} files"
+          echo "POLICY GATE PASS: 0 .c/.cpp/.py, 0 @distinct, 0 retired flags"
 
       - name: Format check & static formal verification (`taut fmt`, `taut check`)
         run: |
@@ -191,16 +88,22 @@ jobs:
           grep -Fq 'mode=strict-zero-axiom' <<< "$OUT"
           grep -Fq 'axioms=0 certified=0 transitive_axioms=[]' <<< "$OUT"
 
-      - name: Idiomatic Style Lint Gate (`lint_style` S001–S048)
+      - name: Restore cached `lint_style` (taut-kit@891b6a8f)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/lint_style-891b6a8f2e0cda860e254873146028917495e761
+          key: lint-style-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_cache_key }}-891b6a8f2e0cda860e254873146028917495e761
+
+      - name: Idiomatic Style, Modularity (`<= 1,450 LOC`) & Architecture DAG Gate (`lint_style` 0.5.0 S001–S053)
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          TAUT_KIT_SHA="5aa97b80ccbbc931171ee71cf3cf9244e173972d"
+          TAUT_KIT_SHA="891b6a8f2e0cda860e254873146028917495e761"
           KIT_DIR="${RUNNER_TEMP}/taut-kit-${TAUT_KIT_SHA}"
-          LINT_BIN="${RUNNER_TEMP}/lint_style"
+          LINT_BIN="${RUNNER_TEMP}/lint_style-${TAUT_KIT_SHA}"
           if [ ! -x "$LINT_BIN" ]; then
             rm -rf "$KIT_DIR"
             mkdir -p "$KIT_DIR"
@@ -212,9 +115,9 @@ jobs:
           fi
           if [ "$EVENT_NAME" = "pull_request" ]; then
             git fetch --no-tags --depth=1 origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
-            "$LINT_BIN" --changed-since "origin/${BASE_REF}" --strict --deny-warnings
+            "$LINT_BIN" --changed-since "origin/${BASE_REF}" --strict --deny-warnings --max-file-loc 1450 --dag-config arch_dag.txt
           fi
-          "$LINT_BIN" --deny-warnings .
+          "$LINT_BIN" --strict --deny-warnings --max-file-loc 1450 --dag-config arch_dag.txt .
 
       - name: Pure-Taut unit test suite (LLVM AOT live=0 + Kova native + Cranelift JIT live=0)
         run: |
@@ -242,6 +145,14 @@ jobs:
           ./build/p9ir translate examples/verify_equiv/routines_riscv64.s --arch riscv64 --tv -o build/tv/riscv64_tv.kir
           ./build/p9ir translate examples/verify_equiv/routines_arm.s --arch arm --tv -o build/tv/arm_tv.kir
           ./build/p9ir translate examples/verify_equiv/routines_wasm.s --arch wasm --tv -o build/tv/wasm_tv.kir
+
+          # Direct binary `.kbc` v1 emission via `taut_kit.kova_sdk` (zero KIR text round-trip)
+          ./build/p9ir translate examples/verify_equiv/routines_riscv64.s --arch riscv64 --emit-kbc -o build/tv/riscv64.kbc
+          ./build/p9ir translate examples/verify_equiv/routines_arm.s --arch arm --emit-kbc -o build/tv/arm.kbc
+          ./build/p9ir translate examples/verify_equiv/routines_wasm.s --arch wasm --emit-kbc -o build/tv/wasm.kbc
+          kova check build/tv/riscv64.kbc
+          kova check build/tv/arm.kbc
+          kova check build/tv/wasm.kbc
 
           kova check examples/verify_equiv/go_reference.kir
           kova check build/tv/arm64_tv.kir

@@ -1,43 +1,28 @@
-// p9kir/kir_builder.taut — Verified Kova KIR v0.1 Module & SSA Function Text Builder
+// core/kir_builder.taut — Structured Pure-Taut Kova KIR SSA Builder & Canonical Text Renderer
 //
-// Emits canonical, dominator-safe Kova KIR v0.1 directly compatible with:
-//   - `kova check` (formal linear-time SSA & dominator verifier)
-//   - `kova opt` (`mem2reg` promotes hoisted `stack_slot`s directly to SSA registers!)
-//   - `kova run` / `kova compile` / `kova verify-jit` (native Mach-O ARM64, ELF, PE-COFF, Wasm)
-//   - `kova verify-equiv` (64-bit Alive2 `QF_BV` / `QF_ABV` Z3 bit-vector equivalence prover!)
+// Single-source structured SSA IR for all 5+ Plan 9 architectures, consumed directly by:
+//   1. Canonical Kova KIR v0.1 text renderer (`KirFuncBuilder.finish` / `KirModuleBuilder.finish_sections`)
+//      — 100% compatible with `kova check`, `kova opt`, `kova run`, `kova verify-equiv` (200 Alive2 Z3 proofs), and `gantry`.
+//   2. Direct binary `.kbc` v1 emitter (`core/kbc_emit.taut` via `taut_kit.kova_sdk`)
+//      — zero KIR text serialization/parsing round-trip on the native compilation path!
 
 import std.collections
 import std.core.{Display}
 import std.text
 
-pub record KirExternDecl {
-    pub name        Text
-    pub param_tys   List[KirTy]
-    pub ret_tys     List[KirTy]
-    pub cc          Text
-    pub is_variadic Bool
-}
-
-pub record KirBlock {
-    pub id        KirBlockId
-    pub label     Text
-    pub lines     List[Text]
-    pub term_line Text
-    pub succs     List[KirBlockId]
-}
-
 pub record KirFuncBuilder {
-    name               Text
-    is_local           Bool
-    param_tys          List[KirTy]
-    ret_tys            List[KirTy]
-    cc                 Text
-    expand_non_tv      Bool
-    next_val           Int
-    hoisted_slot_lines List[Text]
-    blocks             List[KirBlock]
-    pub cur_bb         KirBlockId
-    pub inst_count     Int
+    name          Text
+    is_local      Bool
+    param_tys     List[KirTy]
+    ret_tys       List[KirTy]
+    cc            Text
+    expand_non_tv Bool
+    next_val      Int
+    hoisted_slots List[KirSlotDecl]
+    blocks        List[KirBlock]
+    build_errors  List[Text]
+    pub cur_bb    KirBlockId
+    pub inst_count Int
 }
 
 impl KirFuncBuilder {
@@ -48,8 +33,11 @@ impl KirFuncBuilder {
         ret_tys List[KirTy],
         cc Text,
         expand_non_tv Bool
-    ) KirFuncBuilder {
-        var b0 = KirBlock { id = KirBlockId.entry(), label = "entry", lines = [], term_line = "", succs = [] }
+    ) KirFuncBuilder
+        ensures result.inst_count == 0
+        ensures result.next_val >= 0
+    {
+        let b0 = KirBlock { id = KirBlockId.entry(), label = "entry", insts = [], term = KirTerm.empty(), succs = [] }
         KirFuncBuilder {
             name,
             is_local,
@@ -58,430 +46,661 @@ impl KirFuncBuilder {
             cc,
             expand_non_tv,
             next_val = len(param_tys),
-            hoisted_slot_lines = [],
+            hoisted_slots = [],
             blocks = [b0],
+            build_errors = [],
             cur_bb = KirBlockId.entry(),
             inst_count = 0,
         }
     }
 
-    pub pure fn param_val(self, idx Int) KirValId {
-        KirValId.from(idx)
+    pub pure fn func_name(self) Text { self.name }
+
+    pub pure fn param_val(self, idx Int) KirValId
+        ensures result.raw() >= -1
+    {
+        if idx >= 0 { KirValId.from(idx) } else { KirValId.none() }
     }
 
-    pub fn fresh_val(inout self) KirValId {
-        let id = self.next_val
-        self.next_val += 1
+    pub fn alloc_val(inout self) KirValId
+        ensures result.raw() >= 0
+        ensures self.next_val == result.raw() + 1
+        ensures len(self.blocks) == old(len(self.blocks))
+        ensures len(self.hoisted_slots) == old(len(self.hoisted_slots))
+    {
+        let id = if self.next_val >= 0 { self.next_val } else { 0 }
+        self.next_val = id + 1
         KirValId.from(id)
     }
 
-    pub fn new_block(inout self, label Text) KirBlockId {
+    fn alloc_block(inout self, label Text) KirBlockId
+        ensures result.raw() == old(len(self.blocks))
+        ensures len(self.blocks) == old(len(self.blocks)) + 1
+    {
         let id = KirBlockId.from(len(self.blocks))
-        self.blocks.push(KirBlock { id, label, lines = [], term_line = "", succs = [] })
+        self.blocks.push(KirBlock { id, label, insts = [], term = KirTerm.empty(), succs = [] })
         id
     }
 
-    pub fn switch_to(inout self, bb KirBlockId) {
+    pub fn new_block(inout self, label Text) KirBlockId
+        ensures result.raw() == old(len(self.blocks))
+        ensures len(self.blocks) == old(len(self.blocks)) + 1
+    {
+        self.alloc_block(label)
+    }
+
+    pub fn switch_to(inout self, bb KirBlockId)
+        ensures self.cur_bb == bb
+        ensures len(self.blocks) == old(len(self.blocks))
+    {
         self.cur_bb = bb
     }
 
-    pub pure fn cur_terminated(self) Bool {
+    pub pure fn cur_terminated(self) Bool
+        ensures self.cur_bb.raw() >= 0 || result
+    {
         let bi = self.cur_bb.raw()
         if bi >= 0 && bi < len(self.blocks) {
-            self.blocks[bi].term_line.len() > 0
+            self.blocks[bi].term.kind != KirTermKind.Unterminated
         } else {
             true
         }
     }
 
+    fn record_error(inout self, msg Text)
+        ensures len(self.build_errors) == old(len(self.build_errors)) + 1
+        ensures len(self.blocks) == old(len(self.blocks))
+    {
+        self.build_errors.push(msg)
+    }
+
     /// Allocate a `stack_slot.ptr<as0>` hoisted unconditionally to the top of `bb0`
-    /// so it strictly dominates every use across loops, branches, and diamonds!
-    pub fn alloc_slot(inout self, size Int, align Int) KirSlotId {
-        let v = self.fresh_val()
+    /// so it strictly dominates every use across loops, branches, and diamonds.
+    pub fn alloc_slot(inout self, size Int, align Int) KirSlotId
+        ensures result.raw() >= -1
+        ensures len(self.hoisted_slots) == old(len(self.hoisted_slots)) + 1
+    {
+        let v = self.alloc_val()
         let sz = if size > 0 { size } else { 8 }
         let al = if align > 0 { align } else { 8 }
-        self.hoisted_slot_lines.push(f"    %v{v.raw()} = stack_slot.ptr<as0> {sz}, align {al}\n")
+        self.hoisted_slots.push(KirSlotDecl { vid = v, size = sz, align = al })
         self.inst_count += 1
         KirSlotId.from(v.raw())
     }
 
-    fn push_line(inout self, line Text) {
+    fn push_inst(inout self, ins KirInst)
+        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.inst_count >= old(self.inst_count)
+    {
         let bi = self.cur_bb.raw()
         if bi >= 0 && bi < len(self.blocks) {
             var blk = self.blocks[bi]
-            if blk.term_line.len() == 0 {
-                blk.lines.push(line)
+            if blk.term.kind == KirTermKind.Unterminated {
+                blk.insts.push(ins)
                 self.blocks[bi] = blk
                 self.inst_count += 1
             }
         }
     }
 
-    pub fn const_i64(inout self, val Int) KirValId {
-        let v = self.fresh_val()
-        self.push_line(f"    %v{v.raw()} = const.i64 {val}\n")
+    fn emit_unary_ty(inout self, kind KirInstKind, ty KirTy, src KirValId) KirValId
+        ensures result.raw() >= -1
+        ensures len(self.blocks) == old(len(self.blocks))
+    {
+        let v = self.alloc_val()
+        var ins = KirInst.base(kind, v, ty)
+        ins.a0 = src
+        self.push_inst(ins)
         v
     }
 
-    pub fn const_i32(inout self, val Int) KirValId {
-        let v = self.fresh_val()
-        self.push_line(f"    %v{v.raw()} = const.i32 {val}\n")
+    fn resolve_ty(inout self, ty_name Text, op_ctx Text) KirTy
+        ensures len(self.blocks) == old(len(self.blocks))
+        ensures len(self.build_errors) >= old(len(self.build_errors))
+    {
+        match parse_kir_ty_name(ty_name) {
+            Some(t) => t
+            None => {
+                self.build_errors.push(f"unknown KIR type `{ty_name}` in `{op_ctx}`")
+                KirTy.I64
+            }
+        }
+    }
+
+    pub fn const_i64(inout self, val Int) KirValId
+        ensures result.raw() >= -1
+        ensures len(self.blocks) == old(len(self.blocks))
+    {
+        let v = self.alloc_val()
+        var ins = KirInst.base(KirInstKind.ConstInt, v, KirTy.I64)
+        ins.imm = val
+        self.push_inst(ins)
         v
     }
 
-    pub fn const_i8(inout self, val Int) KirValId {
-        let v = self.fresh_val()
-        self.push_line(f"    %v{v.raw()} = const.i8 {val}\n")
+    pub fn const_i32(inout self, val Int) KirValId
+        ensures result.raw() >= -1
+        ensures len(self.blocks) == old(len(self.blocks))
+    {
+        let v = self.alloc_val()
+        var ins = KirInst.base(KirInstKind.ConstInt, v, KirTy.I32)
+        ins.imm = val
+        self.push_inst(ins)
         v
     }
 
-    pub fn const_f64_bits(inout self, bits Int) KirValId {
-        let iv = self.const_i64(bits)
-        self.bitcast("f64", iv)
+    pub fn const_i8(inout self, val Int) KirValId
+        ensures result.raw() >= -1
+        ensures len(self.blocks) == old(len(self.blocks))
+    {
+        let v = self.alloc_val()
+        var ins = KirInst.base(KirInstKind.ConstInt, v, KirTy.I8)
+        ins.imm = val
+        self.push_inst(ins)
+        v
     }
 
-    pub fn const_f64_lit_bits(inout self, lit Text) KirValId {
-        self.const_i64(parse_f64_lit_bits(lit))
-    }
-
-    pub fn sym_addr_i64(inout self, sym Text) KirValId {
-        let p = self.fresh_val()
-        self.push_line(f"    %v{p.raw()} = sym_addr.ptr<as0> @{sym}\n")
+    pub fn sym_addr_i64(inout self, sym Text) KirValId
+        ensures result.raw() >= -1
+    {
+        let p = self.alloc_val()
+        var ins = KirInst.base(KirInstKind.SymAddr, p, KirTy.Ptr)
+        ins.sym = sym
+        self.push_inst(ins)
         self.bitcast("i64", p)
     }
 
-    pub fn slot_to_i64(inout self, slot KirSlotId) KirValId {
+    pub fn slot_to_i64(inout self, slot KirSlotId) KirValId
+        ensures result.raw() >= -1
+    {
         self.bitcast("i64", slot.as_val())
     }
 
-    pub fn bitcast(inout self, dst_ty Text, src KirValId) KirValId {
-        let v = self.fresh_val()
-        self.push_line(f"    %v{v.raw()} = bitcast.{dst_ty} %v{src.raw()}\n")
+    pub fn bitcast(inout self, dst_ty Text, src KirValId) KirValId
+        ensures result.raw() >= -1
+    {
+        let ty = self.resolve_ty(dst_ty, "bitcast")
+        self.emit_unary_ty(KirInstKind.Bitcast, ty, src)
+    }
+
+    pub fn zext(inout self, dst_ty Text, src KirValId) KirValId
+        ensures result.raw() >= -1
+    {
+        let ty = self.resolve_ty(dst_ty, "zext")
+        self.emit_unary_ty(KirInstKind.Zext, ty, src)
+    }
+
+    pub fn sext(inout self, dst_ty Text, src KirValId) KirValId
+        ensures result.raw() >= -1
+    {
+        let ty = self.resolve_ty(dst_ty, "sext")
+        self.emit_unary_ty(KirInstKind.Sext, ty, src)
+    }
+
+    pub fn trunc(inout self, dst_ty Text, src KirValId) KirValId
+        ensures result.raw() >= -1
+    {
+        let ty = self.resolve_ty(dst_ty, "trunc")
+        self.emit_unary_ty(KirInstKind.Trunc, ty, src)
+    }
+
+    pub fn binop(inout self, op Text, ty Text, a KirValId, b KirValId) KirValId
+        ensures result.raw() >= -1
+    {
+        let bop = match KirBinOp.parse(op) {
+            Some(k) => k
+            None => {
+                self.record_error(f"unknown KIR binop `{op}`")
+                KirBinOp.AddWrap
+            }
+        }
+        let kty = self.resolve_ty(ty, op)
+        let v = self.alloc_val()
+        var ins = KirInst.base(KirInstKind.BinOp, v, kty)
+        ins.bin_op = bop
+        ins.a0 = a
+        ins.a1 = b
+        self.push_inst(ins)
         v
     }
 
-    pub fn zext(inout self, dst_ty Text, src KirValId) KirValId {
-        let v = self.fresh_val()
-        self.push_line(f"    %v{v.raw()} = zext.{dst_ty} %v{src.raw()}\n")
-        v
+    pub fn add_i64(inout self, a KirValId, b KirValId) KirValId
+        ensures result.raw() >= -1
+    {
+        self.binop("add.wrap", "i64", a, b)
     }
-
-    pub fn sext(inout self, dst_ty Text, src KirValId) KirValId {
-        let v = self.fresh_val()
-        self.push_line(f"    %v{v.raw()} = sext.{dst_ty} %v{src.raw()}\n")
-        v
+    pub fn sub_i64(inout self, a KirValId, b KirValId) KirValId
+        ensures result.raw() >= -1
+    {
+        self.binop("sub.wrap", "i64", a, b)
     }
-
-    pub fn trunc(inout self, dst_ty Text, src KirValId) KirValId {
-        let v = self.fresh_val()
-        self.push_line(f"    %v{v.raw()} = trunc.{dst_ty} %v{src.raw()}\n")
-        v
+    pub fn mul_i64(inout self, a KirValId, b KirValId) KirValId
+        ensures result.raw() >= -1
+    {
+        self.binop("mul.wrap", "i64", a, b)
     }
-
-    pub fn binop(inout self, op Text, ty Text, a KirValId, b KirValId) KirValId {
-        let v = self.fresh_val()
-        self.push_line(f"    %v{v.raw()} = {op}.{ty} %v{a.raw()}, %v{b.raw()}\n")
-        v
-    }
-
-    pub fn add_i64(inout self, a KirValId, b KirValId) KirValId { self.binop("add.wrap", "i64", a, b) }
-    pub fn sub_i64(inout self, a KirValId, b KirValId) KirValId { self.binop("sub.wrap", "i64", a, b) }
-    pub fn mul_i64(inout self, a KirValId, b KirValId) KirValId { self.binop("mul.wrap", "i64", a, b) }
-    pub fn add_i64_imm(inout self, a KirValId, imm Int) KirValId {
+    pub fn add_i64_imm(inout self, a KirValId, imm Int) KirValId
+        ensures result.raw() >= -1
+    {
         let k = self.const_i64(imm)
         self.add_i64(a, k)
     }
-    pub fn sub_i64_imm(inout self, a KirValId, imm Int) KirValId {
+    pub fn sub_i64_imm(inout self, a KirValId, imm Int) KirValId
+        ensures result.raw() >= -1
+    {
         let k = self.const_i64(imm)
         self.sub_i64(a, k)
     }
-    pub fn mul_i64_imm(inout self, a KirValId, imm Int) KirValId {
+    pub fn mul_i64_imm(inout self, a KirValId, imm Int) KirValId
+        ensures result.raw() >= -1
+    {
         let k = self.const_i64(imm)
         self.mul_i64(a, k)
     }
-    pub fn sdiv_i64(inout self, a KirValId, b KirValId) KirValId { self.binop("sdiv", "i64", a, b) }
-    pub fn udiv_i64(inout self, a KirValId, b KirValId) KirValId { self.binop("udiv", "i64", a, b) }
-    pub fn srem_i64(inout self, a KirValId, b KirValId) KirValId { self.binop("srem", "i64", a, b) }
-    pub fn urem_i64(inout self, a KirValId, b KirValId) KirValId { self.binop("urem", "i64", a, b) }
-
-    /// Trap-free 64-bit unsigned division (`b == 0 => div0_val`).
-    pub fn safe_udiv_i64(inout self, a KirValId, b KirValId, div0_val KirValId) KirValId {
-        let z0 = self.const_i64(0)
-        let c1 = self.const_i64(1)
-        let is_z = self.icmp("eq", b, z0)
-        let safe_b = self.select_i64(is_z, c1, b)
-        let q = self.udiv_i64(a, safe_b)
-        self.select_i64(is_z, div0_val, q)
+    pub fn sdiv_i64(inout self, a KirValId, b KirValId) KirValId
+        ensures result.raw() >= -1
+    {
+        self.binop("sdiv", "i64", a, b)
     }
-
-    /// Trap-free 64-bit unsigned remainder (`b == 0 => div0_val`).
-    pub fn safe_urem_i64(inout self, a KirValId, b KirValId, div0_val KirValId) KirValId {
-        let z0 = self.const_i64(0)
-        let c1 = self.const_i64(1)
-        let is_z = self.icmp("eq", b, z0)
-        let safe_b = self.select_i64(is_z, c1, b)
-        let r = self.urem_i64(a, safe_b)
-        self.select_i64(is_z, div0_val, r)
+    pub fn udiv_i64(inout self, a KirValId, b KirValId) KirValId
+        ensures result.raw() >= -1
+    {
+        self.binop("udiv", "i64", a, b)
     }
-
-    /// Trap-free 64-bit signed division (`b == 0 => div0_val`, `INT64_MIN / -1 => ovf_val`).
-    pub fn safe_sdiv_i64(inout self, a KirValId, b KirValId, div0_val KirValId, ovf_val KirValId) KirValId {
-        let z0 = self.const_i64(0)
-        let c1 = self.const_i64(1)
-        let m1 = self.const_i64(-1)
-        let imin = self.const_i64(-9223372036854775807 - 1)
-        let is_z = self.icmp("eq", b, z0)
-        let is_min = self.icmp("eq", a, imin)
-        let is_m1 = self.icmp("eq", b, m1)
-        let v_e0 = self.i1_to_i64(is_min)
-        let v_e1 = self.i1_to_i64(is_m1)
-        let ovf_i64 = self.and_i64(v_e0, v_e1)
-        let is_ovf = self.icmp("ne", ovf_i64, z0)
-        let v_e2 = self.i1_to_i64(is_z)
-        let bad_i64 = self.or_i64(v_e2, ovf_i64)
-        let bad = self.icmp("ne", bad_i64, z0)
-        let safe_b = self.select_i64(bad, c1, b)
-        let q = self.sdiv_i64(a, safe_b)
-        let q1 = self.select_i64(is_ovf, ovf_val, q)
-        self.select_i64(is_z, div0_val, q1)
+    pub fn srem_i64(inout self, a KirValId, b KirValId) KirValId
+        ensures result.raw() >= -1
+    {
+        self.binop("srem", "i64", a, b)
     }
-
-    /// Trap-free 64-bit signed remainder (`b == 0 => div0_val`, `INT64_MIN % -1 => ovf_val`).
-    pub fn safe_srem_i64(inout self, a KirValId, b KirValId, div0_val KirValId, ovf_val KirValId) KirValId {
-        let z0 = self.const_i64(0)
-        let c1 = self.const_i64(1)
-        let m1 = self.const_i64(-1)
-        let imin = self.const_i64(-9223372036854775807 - 1)
-        let is_z = self.icmp("eq", b, z0)
-        let is_min = self.icmp("eq", a, imin)
-        let is_m1 = self.icmp("eq", b, m1)
-        let v_e3 = self.i1_to_i64(is_min)
-        let v_e4 = self.i1_to_i64(is_m1)
-        let ovf_i64 = self.and_i64(v_e3, v_e4)
-        let is_ovf = self.icmp("ne", ovf_i64, z0)
-        let v_e5 = self.i1_to_i64(is_z)
-        let bad_i64 = self.or_i64(v_e5, ovf_i64)
-        let bad = self.icmp("ne", bad_i64, z0)
-        let safe_b = self.select_i64(bad, c1, b)
-        let r = self.srem_i64(a, safe_b)
-        let r1 = self.select_i64(is_ovf, ovf_val, r)
-        self.select_i64(is_z, div0_val, r1)
+    pub fn urem_i64(inout self, a KirValId, b KirValId) KirValId
+        ensures result.raw() >= -1
+    {
+        self.binop("urem", "i64", a, b)
     }
-    pub fn and_i64(inout self, a KirValId, b KirValId) KirValId { self.binop("and", "i64", a, b) }
-    pub fn or_i64(inout self, a KirValId, b KirValId) KirValId { self.binop("or", "i64", a, b) }
-    pub fn xor_i64(inout self, a KirValId, b KirValId) KirValId { self.binop("xor", "i64", a, b) }
-    pub fn and_i64_imm(inout self, a KirValId, imm Int) KirValId {
+    pub fn and_i64(inout self, a KirValId, b KirValId) KirValId
+        ensures result.raw() >= -1
+    {
+        self.binop("and", "i64", a, b)
+    }
+    pub fn or_i64(inout self, a KirValId, b KirValId) KirValId
+        ensures result.raw() >= -1
+    {
+        self.binop("or", "i64", a, b)
+    }
+    pub fn xor_i64(inout self, a KirValId, b KirValId) KirValId
+        ensures result.raw() >= -1
+    {
+        self.binop("xor", "i64", a, b)
+    }
+    pub fn and_i64_imm(inout self, a KirValId, imm Int) KirValId
+        ensures result.raw() >= -1
+    {
         let k = self.const_i64(imm)
         self.and_i64(a, k)
     }
-    pub fn or_i64_imm(inout self, a KirValId, imm Int) KirValId {
+    pub fn or_i64_imm(inout self, a KirValId, imm Int) KirValId
+        ensures result.raw() >= -1
+    {
         let k = self.const_i64(imm)
         self.or_i64(a, k)
     }
-    pub fn xor_i64_imm(inout self, a KirValId, imm Int) KirValId {
+    pub fn xor_i64_imm(inout self, a KirValId, imm Int) KirValId
+        ensures result.raw() >= -1
+    {
         let k = self.const_i64(imm)
         self.xor_i64(a, k)
     }
 
-    pub fn shl_i64(inout self, a KirValId, b KirValId) KirValId {
-        // Mask shift count by 63 so hardware shift semantics match ARM64/AMD64 and never produce KIR poison!
+    pub fn shl_i64(inout self, a KirValId, b KirValId) KirValId
+        ensures result.raw() >= -1
+    {
         let m63 = self.const_i64(63)
         let sh = self.and_i64(b, m63)
         self.binop("shl", "i64", a, sh)
     }
 
-    pub fn lshr_i64(inout self, a KirValId, b KirValId) KirValId {
+    pub fn lshr_i64(inout self, a KirValId, b KirValId) KirValId
+        ensures result.raw() >= -1
+    {
         let m63 = self.const_i64(63)
         let sh = self.and_i64(b, m63)
         self.binop("lshr", "i64", a, sh)
     }
 
-    pub fn ashr_i64(inout self, a KirValId, b KirValId) KirValId {
+    pub fn ashr_i64(inout self, a KirValId, b KirValId) KirValId
+        ensures result.raw() >= -1
+    {
         let m63 = self.const_i64(63)
         let sh = self.and_i64(b, m63)
         self.binop("ashr", "i64", a, sh)
     }
 
-    pub fn shl_i64_imm(inout self, a KirValId, amt Int) KirValId {
+    pub fn shl_i64_imm(inout self, a KirValId, amt Int) KirValId
+        ensures result.raw() >= -1
+    {
         let k = self.const_i64(ShiftAmt64.clamp(amt).raw())
         self.binop("shl", "i64", a, k)
     }
 
-    pub fn lshr_i64_imm(inout self, a KirValId, amt Int) KirValId {
+    pub fn lshr_i64_imm(inout self, a KirValId, amt Int) KirValId
+        ensures result.raw() >= -1
+    {
         let k = self.const_i64(ShiftAmt64.clamp(amt).raw())
         self.binop("lshr", "i64", a, k)
     }
 
-    pub fn ashr_i64_imm(inout self, a KirValId, amt Int) KirValId {
+    pub fn ashr_i64_imm(inout self, a KirValId, amt Int) KirValId
+        ensures result.raw() >= -1
+    {
         let k = self.const_i64(ShiftAmt64.clamp(amt).raw())
         self.binop("ashr", "i64", a, k)
     }
 
-    pub fn neg_i64(inout self, a KirValId) KirValId {
-        let v = self.fresh_val()
-        self.push_line(f"    %v{v.raw()} = neg.wrap.i64 %v{a.raw()}\n")
-        v
+    pub fn neg_i64(inout self, a KirValId) KirValId
+        ensures result.raw() >= -1
+    {
+        self.emit_unary_ty(KirInstKind.NegWrap, KirTy.I64, a)
     }
 
-    pub fn not_i64(inout self, a KirValId) KirValId {
+    pub fn not_i64(inout self, a KirValId) KirValId
+        ensures result.raw() >= -1
+    {
         let m1 = self.const_i64(-1)
         self.xor_i64(a, m1)
     }
 
-    pub fn zext32_i64(inout self, a KirValId) KirValId {
+    pub fn zext32_i64(inout self, a KirValId) KirValId
+        ensures result.raw() >= -1
+    {
         let t = self.trunc("i32", a)
         self.zext("i64", t)
     }
 
-    pub fn sext32_i64(inout self, a KirValId) KirValId {
+    pub fn sext32_i64(inout self, a KirValId) KirValId
+        ensures result.raw() >= -1
+    {
         let t = self.trunc("i32", a)
         self.sext("i64", t)
     }
 
-    pub fn zext16_i64(inout self, a KirValId) KirValId {
+    pub fn zext16_i64(inout self, a KirValId) KirValId
+        ensures result.raw() >= -1
+    {
         let t = self.trunc("i16", a)
         self.zext("i64", t)
     }
 
-    pub fn sext16_i64(inout self, a KirValId) KirValId {
+    pub fn sext16_i64(inout self, a KirValId) KirValId
+        ensures result.raw() >= -1
+    {
         let t = self.trunc("i16", a)
         self.sext("i64", t)
     }
 
-    pub fn zext8_i64(inout self, a KirValId) KirValId {
+    pub fn zext8_i64(inout self, a KirValId) KirValId
+        ensures result.raw() >= -1
+    {
         let t = self.trunc("i8", a)
         self.zext("i64", t)
     }
 
-    pub fn sext8_i64(inout self, a KirValId) KirValId {
+    pub fn sext8_i64(inout self, a KirValId) KirValId
+        ensures result.raw() >= -1
+    {
         let t = self.trunc("i8", a)
         self.sext("i64", t)
     }
 
-    pub fn icmp(inout self, pred Text, a KirValId, b KirValId) KirValId {
-        let v = self.fresh_val()
-        self.push_line(f"    %v{v.raw()} = icmp.{pred}.i1 %v{a.raw()}, %v{b.raw()}\n")
+    pub fn icmp(inout self, pred Text, a KirValId, b KirValId) KirValId
+        ensures result.raw() >= -1
+    {
+        let kp = match KirIcmpPred.parse(pred) {
+            Some(p) => p
+            None => {
+                self.record_error(f"unknown KIR icmp predicate `{pred}`")
+                KirIcmpPred.Eq
+            }
+        }
+        let v = self.alloc_val()
+        var ins = KirInst.base(KirInstKind.Icmp, v, KirTy.I1)
+        ins.icmp_pred = kp
+        ins.a0 = a
+        ins.a1 = b
+        self.push_inst(ins)
         v
     }
 
-    pub fn icmp_i64(inout self, pred Text, a KirValId, b KirValId) KirValId {
+    pub fn icmp_i64(inout self, pred Text, a KirValId, b KirValId) KirValId
+        ensures result.raw() >= -1
+    {
         let c = self.icmp(pred, a, b)
         self.i1_to_i64(c)
     }
 
-    pub fn select_i64(inout self, cond_i1 KirValId, tv KirValId, fv KirValId) KirValId {
-        let v = self.fresh_val()
-        self.push_line(f"    %v{v.raw()} = select.i64 %v{cond_i1.raw()}, %v{tv.raw()}, %v{fv.raw()}\n")
+    pub fn select_i64(inout self, cond_i1 KirValId, tv KirValId, fv KirValId) KirValId
+        ensures result.raw() >= -1
+    {
+        let v = self.alloc_val()
+        var ins = KirInst.base(KirInstKind.Select, v, KirTy.I64)
+        ins.a0 = cond_i1
+        ins.a1 = tv
+        ins.a2 = fv
+        self.push_inst(ins)
         v
     }
 
-    pub fn i1_to_i64(inout self, cond_i1 KirValId) KirValId {
+    pub fn i1_to_i64(inout self, cond_i1 KirValId) KirValId
+        ensures result.raw() >= -1
+    {
         self.zext("i64", cond_i1)
     }
 
-    pub fn i64_to_i1(inout self, val_i64 KirValId) KirValId {
+    pub fn i64_to_i1(inout self, val_i64 KirValId) KirValId
+        ensures result.raw() >= -1
+    {
         let z = self.const_i64(0)
         self.icmp("ne", val_i64, z)
     }
 
     // =========================================================================
-    // Stack-Slot & Memory Load / Store / Atomics
+    // Stack-Slot, Memory & Atomic Operations
     // =========================================================================
 
-    pub fn load_slot_i64(inout self, slot_ptr KirSlotId) KirValId {
-        let v = self.fresh_val()
-        self.push_line(f"    %v{v.raw()} = load.i64 %v{slot_ptr.raw()}, align 8\n")
+    fn emit_load(inout self, ty KirTy, ptr KirValId, align Int) KirValId
+        ensures result.raw() >= -1
+    {
+        let v = self.alloc_val()
+        var ins = KirInst.base(KirInstKind.Load, v, ty)
+        ins.a0 = ptr
+        ins.imm = align
+        self.push_inst(ins)
         v
     }
 
-    pub fn store_slot_i64(inout self, slot_ptr KirSlotId, val_i64 KirValId) {
-        self.push_line(f"    store %v{slot_ptr.raw()}, %v{val_i64.raw()}, align 8\n")
+    fn emit_store(inout self, ptr KirValId, val KirValId, align Int)
+        ensures len(self.blocks) == old(len(self.blocks))
+    {
+        var ins = KirInst.base(KirInstKind.Store, KirValId.none(), KirTy.Void)
+        ins.a0 = ptr
+        ins.a1 = val
+        ins.imm = align
+        self.push_inst(ins)
     }
 
-    pub fn store_slot_const(inout self, slot_ptr KirSlotId, val Int) {
+    pub fn load_slot_i64(inout self, slot_ptr KirSlotId) KirValId
+        ensures result.raw() >= -1
+    {
+        self.emit_load(KirTy.I64, slot_ptr.as_val(), 8)
+    }
+
+    pub fn store_slot_i64(inout self, slot_ptr KirSlotId, val_i64 KirValId)
+        ensures len(self.blocks) == old(len(self.blocks))
+    {
+        self.emit_store(slot_ptr.as_val(), val_i64, 8)
+    }
+
+    pub fn store_slot_const(inout self, slot_ptr KirSlotId, val Int)
+        ensures len(self.blocks) == old(len(self.blocks))
+    {
         let k = self.const_i64(val)
         self.store_slot_i64(slot_ptr, k)
     }
 
-    pub fn ptr_add_imm(inout self, base_slot KirSlotId, off Int) KirValId {
+    pub fn ptr_add_imm(inout self, base_slot KirSlotId, off Int) KirValId
+        ensures result.raw() >= -1
+    {
         if off == 0 { return base_slot.as_val() }
         let k = self.const_i64(off)
-        let v = self.fresh_val()
-        self.push_line(f"    %v{v.raw()} = ptr_add.ptr<as0> %v{base_slot.raw()}, %v{k.raw()}\n")
+        let v = self.alloc_val()
+        var ins = KirInst.base(KirInstKind.PtrAdd, v, KirTy.Ptr)
+        ins.a0 = base_slot.as_val()
+        ins.a1 = k
+        self.push_inst(ins)
         v
     }
 
-    pub fn fp_ptr_add(inout self, fp_slot KirSlotId, off FpOff) KirValId {
+    pub fn fp_ptr_add(inout self, fp_slot KirSlotId, off FpOff) KirValId
+        ensures result.raw() >= -1
+    {
         self.ptr_add_imm(fp_slot, off.raw())
     }
 
-    pub fn load_mem_ptr(inout self, ptr_v KirValId, width Int, is_signed Bool) KirValId {
+    pub fn load_mem_ptr(inout self, ptr_v KirValId, width Int, is_signed Bool) KirValId
+        ensures result.raw() >= -1
+    {
         if width == 1 {
-            let r = self.fresh_val()
-            self.push_line(f"    %v{r.raw()} = load.i8 %v{ptr_v.raw()}, align 1\n")
+            let r = self.emit_load(KirTy.I8, ptr_v, 1)
             return if is_signed { self.sext("i64", r) } else { self.zext("i64", r) }
         }
         if width == 2 {
-            let r = self.fresh_val()
-            self.push_line(f"    %v{r.raw()} = load.i16 %v{ptr_v.raw()}, align 1\n")
+            let r = self.emit_load(KirTy.I16, ptr_v, 1)
             return if is_signed { self.sext("i64", r) } else { self.zext("i64", r) }
         }
         if width == 4 {
-            let r = self.fresh_val()
-            self.push_line(f"    %v{r.raw()} = load.i32 %v{ptr_v.raw()}, align 1\n")
+            let r = self.emit_load(KirTy.I32, ptr_v, 1)
             return if is_signed { self.sext("i64", r) } else { self.zext("i64", r) }
         }
-        let r = self.fresh_val()
-        self.push_line(f"    %v{r.raw()} = load.i64 %v{ptr_v.raw()}, align 1\n")
-        r
+        self.emit_load(KirTy.I64, ptr_v, 1)
     }
 
-    pub fn store_mem_ptr(inout self, ptr_v KirValId, val_i64 KirValId, width Int) {
-        if width == 1 {
-            let t = self.trunc("i8", val_i64)
-            self.push_line(f"    store %v{ptr_v.raw()}, %v{t.raw()}, align 1\n")
-        } else if width == 2 {
-            let t = self.trunc("i16", val_i64)
-            self.push_line(f"    store %v{ptr_v.raw()}, %v{t.raw()}, align 1\n")
-        } else if width == 4 {
-            let t = self.trunc("i32", val_i64)
-            self.push_line(f"    store %v{ptr_v.raw()}, %v{t.raw()}, align 1\n")
+    pub fn store_mem_ptr(inout self, ptr_v KirValId, val_i64 KirValId, width Int)
+        ensures len(self.blocks) == old(len(self.blocks))
+    {
+        if width.match(1 | 2 | 4) {
+            let kty = if width == 1 { KirTy.I8 } else if width == 2 { KirTy.I16 } else { KirTy.I32 }
+            let t = self.alloc_val()
+            var tins = KirInst.base(KirInstKind.Trunc, t, kty)
+            tins.a0 = val_i64
+            self.push_inst(tins)
+            self.emit_store(ptr_v, t, 1)
         } else {
-            self.push_line(f"    store %v{ptr_v.raw()}, %v{val_i64.raw()}, align 1\n")
+            self.emit_store(ptr_v, val_i64, 1)
         }
     }
 
-    pub fn load_mem_i64(inout self, addr_i64 KirValId, width Int, is_signed Bool) KirValId {
+    pub fn load_mem_i64(inout self, addr_i64 KirValId, width Int, is_signed Bool) KirValId
+        ensures result.raw() >= -1
+    {
         let p = self.bitcast("ptr<as0>", addr_i64)
         self.load_mem_ptr(p, width, is_signed)
     }
 
-    pub fn store_mem_i64(inout self, addr_i64 KirValId, val_i64 KirValId, width Int) {
-        let p = self.bitcast("ptr<as0>", addr_i64)
+    pub fn store_mem_i64(inout self, addr_i64 KirValId, val_i64 KirValId, width Int)
+        ensures len(self.blocks) == old(len(self.blocks))
+    {
+        let p = self.alloc_val()
+        var pins = KirInst.base(KirInstKind.Bitcast, p, KirTy.Ptr)
+        pins.a0 = addr_i64
+        self.push_inst(pins)
         self.store_mem_ptr(p, val_i64, width)
     }
 
-    pub fn atomic_load_i64(inout self, addr_i64 KirValId, width Int, order Text) KirValId {
+    fn resolve_mem_order(inout self, order Text) KirMemOrder
+        ensures len(self.blocks) == old(len(self.blocks))
+        ensures len(self.build_errors) >= old(len(self.build_errors))
+    {
+        match KirMemOrder.parse(order) {
+            Some(o) => o
+            None => {
+                self.build_errors.push(f"unknown KIR atomic memory order `{order}`")
+                KirMemOrder.SeqCst
+            }
+        }
+    }
+
+    pure fn atomic_width_ty(width Int) KirTy {
+        match width {
+            1 => KirTy.I8
+            2 => KirTy.I16
+            4 => KirTy.I32
+            _ => KirTy.I64
+        }
+    }
+
+    pub fn atomic_load_i64(inout self, addr_i64 KirValId, width Int, order Text) KirValId
+        ensures result.raw() >= -1
+    {
         let p = self.bitcast("ptr<as0>", addr_i64)
-        let ty = match width { 1 => "i8", 2 => "i16", 4 => "i32", _ => "i64" }
-        let r = self.fresh_val()
-        self.push_line(f"    %v{r.raw()} = atomic_load.{order}.{ty} %v{p.raw()}\n")
+        let kty = KirFuncBuilder.atomic_width_ty(width)
+        let ord = self.resolve_mem_order(order)
+        let r = self.alloc_val()
+        var ins = KirInst.base(KirInstKind.AtomicLoad, r, kty)
+        ins.mem_ord = ord
+        ins.a0 = p
+        self.push_inst(ins)
         if width < 8 { self.zext("i64", r) } else { r }
     }
 
-    pub fn atomic_store_i64(inout self, addr_i64 KirValId, val_i64 KirValId, width Int, order Text) {
-        let p = self.bitcast("ptr<as0>", addr_i64)
-        let ty = match width { 1 => "i8", 2 => "i16", 4 => "i32", _ => "i64" }
-        let sv = if width < 8 { self.trunc(ty, val_i64) } else { val_i64 }
-        self.push_line(f"    atomic_store.{order}.{ty} %v{p.raw()}, %v{sv.raw()}\n")
+    pub fn atomic_store_i64(inout self, addr_i64 KirValId, val_i64 KirValId, width Int, order Text)
+        ensures len(self.blocks) == old(len(self.blocks))
+    {
+        let p = self.alloc_val()
+        var pins = KirInst.base(KirInstKind.Bitcast, p, KirTy.Ptr)
+        pins.a0 = addr_i64
+        self.push_inst(pins)
+        let kty = KirFuncBuilder.atomic_width_ty(width)
+        let ord = match KirMemOrder.parse(order) {
+            Some(o) => o
+            None => {
+                self.build_errors.push(f"unknown KIR atomic memory order `{order}`")
+                KirMemOrder.SeqCst
+            }
+        }
+        var sv = val_i64
+        if width < 8 {
+            sv = self.alloc_val()
+            var tins = KirInst.base(KirInstKind.Trunc, sv, kty)
+            tins.a0 = val_i64
+            self.push_inst(tins)
+        }
+        var ins = KirInst.base(KirInstKind.AtomicStore, KirValId.none(), kty)
+        ins.mem_ord = ord
+        ins.a0 = p
+        ins.a1 = sv
+        self.push_inst(ins)
     }
 
-    pub fn atomic_rmw_i64(inout self, op Text, addr_i64 KirValId, val_i64 KirValId, width Int, order Text) KirValId {
+    pub fn atomic_rmw_i64(inout self, op Text, addr_i64 KirValId, val_i64 KirValId, width Int, order Text) KirValId
+        ensures result.raw() >= -1
+    {
         let p = self.bitcast("ptr<as0>", addr_i64)
-        let ty = match width { 1 => "i8", 2 => "i16", 4 => "i32", _ => "i64" }
-        let sv = if width < 8 { self.trunc(ty, val_i64) } else { val_i64 }
-        let r = self.fresh_val()
-        self.push_line(f"    %v{r.raw()} = {op}.{order}.{ty} %v{p.raw()}, %v{sv.raw()}\n")
+        let kty = KirFuncBuilder.atomic_width_ty(width)
+        let ord = self.resolve_mem_order(order)
+        let rmw = match KirAtomicRmwOp.parse(op) {
+            Some(k) => k
+            None => {
+                self.record_error(f"unknown KIR atomic RMW op `{op}`")
+                KirAtomicRmwOp.Add
+            }
+        }
+        let sv = if width < 8 { self.trunc(kty.kir_name(), val_i64) } else { val_i64 }
+        let r = self.alloc_val()
+        var ins = KirInst.base(KirInstKind.AtomicRmw, r, kty)
+        ins.rmw_op = rmw
+        ins.mem_ord = ord
+        ins.a0 = p
+        ins.a1 = sv
+        self.push_inst(ins)
         if width < 8 { self.zext("i64", r) } else { r }
     }
 
@@ -492,627 +711,140 @@ impl KirFuncBuilder {
         des_i64 KirValId,
         width Int,
         order Text
-    ) KirValId {
+    ) KirValId
+        ensures result.raw() >= -1
+    {
         let p = self.bitcast("ptr<as0>", addr_i64)
-        let ty = match width { 1 => "i8", 2 => "i16", 4 => "i32", _ => "i64" }
-        let ev = if width < 8 { self.trunc(ty, exp_i64) } else { exp_i64 }
-        let dv = if width < 8 { self.trunc(ty, des_i64) } else { des_i64 }
-        let r = self.fresh_val()
-        self.push_line(f"    %v{r.raw()} = atomic_cas.{order}.{ty} %v{p.raw()}, %v{ev.raw()}, %v{dv.raw()}\n")
+        let kty = KirFuncBuilder.atomic_width_ty(width)
+        let ord = self.resolve_mem_order(order)
+        let ev = if width < 8 { self.trunc(kty.kir_name(), exp_i64) } else { exp_i64 }
+        let dv = if width < 8 { self.trunc(kty.kir_name(), des_i64) } else { des_i64 }
+        let r = self.alloc_val()
+        var ins = KirInst.base(KirInstKind.AtomicCas, r, kty)
+        ins.mem_ord = ord
+        ins.a0 = p
+        ins.a1 = ev
+        ins.a2 = dv
+        self.push_inst(ins)
         if width < 8 { self.zext("i64", r) } else { r }
     }
 
     // =========================================================================
-    // Tier-1 Bit / Wide-Mul / Floating-Point Intrinsics (with Optional Pure-BV TV Mode)
+    // Intrinsics, Calls & CFG Terminators
     // =========================================================================
 
-    pub fn intrin1(inout self, name Text, ty Text, a KirValId) KirValId {
-        let v = self.fresh_val()
-        self.push_line(f"    %v{v.raw()} = intrin.{name}.{ty} %v{a.raw()}\n")
-        v
+    fn emit_intrin_void(inout self, op KirIntrinOp, args List[KirValId])
+        ensures len(self.blocks) == old(len(self.blocks))
+    {
+        var ins = KirInst.base(KirInstKind.Intrin, KirValId.none(), KirTy.Void)
+        ins.intrin_op = op
+        ins.args = args
+        self.push_inst(ins)
     }
 
-    pub fn intrin2(inout self, name Text, ty Text, a KirValId, b KirValId) KirValId {
-        let v = self.fresh_val()
-        self.push_line(f"    %v{v.raw()} = intrin.{name}.{ty} %v{a.raw()}, %v{b.raw()}\n")
-        v
-    }
-
-    pub fn intrin_void0(inout self, name Text) {
-        self.push_line(f"    intrin.{name}\n")
-    }
-
-    pub fn emit_barrier(inout self) {
-        self.intrin_void0("asm_barrier")
-    }
-
-    pub fn emit_nop(inout self) {
-        self.intrin_void0("asm_nop")
-    }
-
-    pub fn emit_pause(inout self) {
-        self.intrin_void0("pause")
-    }
-
-    pub fn emit_asm_word(inout self, word32 Int) {
-        // Clamp to unsigned 32-bit immediate so Kova verifier accepts it deterministically
-        let masked = word32 & 4294967295
-        let c = self.const_i64(masked)
-        self.push_line(f"    intrin.asm_word %v{c.raw()}\n")
-    }
-
-    pub fn emit_cycle_counter(inout self) KirValId {
-        let v = self.fresh_val()
-        self.push_line(f"    %v{v.raw()} = intrin.cycle_counter.i64\n")
-        v
-    }
-
-    pub fn emit_memcpy(inout self, dst_i64 KirValId, src_i64 KirValId, len_i64 KirValId) {
-        let dp = self.bitcast("ptr<as0>", dst_i64)
-        let sp = self.bitcast("ptr<as0>", src_i64)
-        self.push_line(f"    intrin.memcpy %v{dp.raw()}, %v{sp.raw()}, %v{len_i64.raw()}\n")
-    }
-
-    pub fn emit_memset(inout self, dst_i64 KirValId, byte_i64 KirValId, len_i64 KirValId) {
-        let dp = self.bitcast("ptr<as0>", dst_i64)
-        self.push_line(f"    intrin.memset %v{dp.raw()}, %v{byte_i64.raw()}, %v{len_i64.raw()}\n")
-    }
-
-    pub fn emit_syscall6(
-        inout self,
-        inout mb KirModuleBuilder,
-        nr KirValId,
-        a0 KirValId,
-        a1 KirValId,
-        a2 KirValId,
-        a3 KirValId,
-        a4 KirValId,
-        a5 KirValId
-    ) KirValId {
-        mb.add_extern(KirExternDecl {
-                name = "p9_syscall6",
-                param_tys = [KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64],
-                ret_tys = [KirTy.I64],
-                cc = "c",
-                is_variadic = false,
-        })
-        self.emit_call(KirTy.I64, "p9_syscall6", [nr, a0, a1, a2, a3, a4, a5])
-    }
-
-    pub fn smin_i64(inout self, a KirValId, b KirValId) KirValId {
-        let lt = self.icmp("slt", a, b)
-        self.select_i64(lt, a, b)
-    }
-
-    pub fn smax_i64(inout self, a KirValId, b KirValId) KirValId {
-        let gt = self.icmp("sgt", a, b)
-        self.select_i64(gt, a, b)
-    }
-
-    pub fn umin_i64(inout self, a KirValId, b KirValId) KirValId {
-        let lt = self.icmp("ult", a, b)
-        self.select_i64(lt, a, b)
-    }
-
-    pub fn umax_i64(inout self, a KirValId, b KirValId) KirValId {
-        let gt = self.icmp("ugt", a, b)
-        self.select_i64(gt, a, b)
-    }
-
-    pub fn shl32_in_i64(inout self, a KirValId, b KirValId) KirValId {
-        let m31 = self.const_i64(31)
-        let sh = self.and_i64(b, m31)
-        let v_e6 = self.zext32_i64(a)
-        let v_e7 = self.binop("shl", "i64", v_e6, sh)
-        self.zext32_i64(v_e7)
-    }
-
-    pub fn lshr32_in_i64(inout self, a KirValId, b KirValId) KirValId {
-        let m31 = self.const_i64(31)
-        let sh = self.and_i64(b, m31)
-        let v_e8 = self.zext32_i64(a)
-        self.binop("lshr", "i64", v_e8, sh)
-    }
-
-    pub fn ashr32_in_i64(inout self, a KirValId, b KirValId) KirValId {
-        let m31 = self.const_i64(31)
-        let sh = self.and_i64(b, m31)
-        let v_e9 = self.sext32_i64(a)
-        let v_e10 = self.binop("ashr", "i64", v_e9, sh)
-        self.zext32_i64(v_e10)
-    }
-
-    pub fn rotl32_in_i64(inout self, x KirValId, k KirValId) KirValId {
-        let v = self.zext32_i64(x)
-        let m31 = self.const_i64(31)
-        let sh = self.and_i64(k, m31)
-        let v_e11 = self.const_i64(32)
-        let v_e12 = self.sub_i64(v_e11, sh)
-        let rsh = self.and_i64(v_e12, m31)
-        let lo = self.binop("shl", "i64", v, sh)
-        let hi = self.binop("lshr", "i64", v, rsh)
-        let v_e13 = self.or_i64(lo, hi)
-        self.zext32_i64(v_e13)
-    }
-
-    pub fn rotr32_in_i64(inout self, x KirValId, k KirValId) KirValId {
-        let v = self.zext32_i64(x)
-        let m31 = self.const_i64(31)
-        let sh = self.and_i64(k, m31)
-        let v_e14 = self.const_i64(32)
-        let v_e15 = self.sub_i64(v_e14, sh)
-        let lsh = self.and_i64(v_e15, m31)
-        let lo = self.binop("lshr", "i64", v, sh)
-        let hi = self.binop("shl", "i64", v, lsh)
-        let v_e16 = self.or_i64(lo, hi)
-        self.zext32_i64(v_e16)
-    }
-
-    pub fn clz32_in_i64(inout self, x KirValId) KirValId {
-        let z32 = self.zext32_i64(x)
-        let sh = self.shl_i64_imm(z32, 32)
-        let z = self.const_i64(0)
-        let is_z = self.icmp("eq", z32, z)
-        let c = self.clz64(sh)
-        let v_e17 = self.const_i64(32)
-        self.select_i64(is_z, v_e17, c)
-    }
-
-    pub fn ctz32_in_i64(inout self, x KirValId) KirValId {
-        let z32 = self.zext32_i64(x)
-        let z = self.const_i64(0)
-        let is_z = self.icmp("eq", z32, z)
-        let c = self.ctz64(z32)
-        let v_e18 = self.const_i64(32)
-        self.select_i64(is_z, v_e18, c)
-    }
-
-    pub fn popcnt32_in_i64(inout self, x KirValId) KirValId {
-        let v_e19 = self.zext32_i64(x)
-        self.popcnt64(v_e19)
-    }
-
-    pub fn bitrev32_in_i64(inout self, x KirValId) KirValId {
-        let v_e20 = self.zext32_i64(x)
-        let v_e21 = self.bitrev64(v_e20)
-        self.lshr_i64_imm(v_e21, 32)
-    }
-
-    pub fn bswap64(inout self, x KirValId) KirValId {
-        self.intrin1("bswap", "i64", x)
-    }
-
-    pub fn bswap32_in_i64(inout self, x KirValId) KirValId {
-        // Reverse bytes of low 32 bits (zero-extending upper 32 bits): bswap64(x) >> 32
-        let sw = self.bswap64(x)
-        self.lshr_i64_imm(sw, 32)
-    }
-
-    pub fn rotl64(inout self, x KirValId, k KirValId) KirValId {
-        self.intrin2("rotl", "i64", x, k)
-    }
-
-    pub fn rotr64(inout self, x KirValId, k KirValId) KirValId {
-        self.intrin2("rotr", "i64", x, k)
-    }
-
-    pub fn clz64(inout self, x KirValId) KirValId {
-        if !self.expand_non_tv {
-            return self.intrin1("clz", "i64", x)
+    fn emit_intrin_op(inout self, op KirIntrinOp, ty KirTy, args List[KirValId]) KirValId
+        ensures result.raw() >= -1
+        ensures len(self.blocks) == old(len(self.blocks))
+    {
+        var dst = KirValId.none()
+        if ty != KirTy.Void {
+            dst = self.alloc_val()
         }
-        // Branchless exact 64-bit CLZ via binary search (100% QF_BV `kova verify-equiv` compatible!)
-        let z = self.const_i64(0)
-        let c64 = self.const_i64(64)
-        let is_z = self.icmp("eq", x, z)
-        var n = z
-        var v = x
-
-        let m32 = self.const_i64(-4294967296) // 0xFFFFFFFF00000000
-        let t32 = self.and_i64(v, m32)
-        let c32 = self.icmp("eq", t32, z)
-        let n32 = self.add_i64_imm(n, 32)
-        let v32 = self.shl_i64_imm(v, 32)
-        n = self.select_i64(c32, n32, n)
-        v = self.select_i64(c32, v32, v)
-
-        let m16 = self.const_i64(-281474976710656) // 0xFFFF000000000000
-        let t16 = self.and_i64(v, m16)
-        let c16 = self.icmp("eq", t16, z)
-        let n16 = self.add_i64_imm(n, 16)
-        let v16 = self.shl_i64_imm(v, 16)
-        n = self.select_i64(c16, n16, n)
-        v = self.select_i64(c16, v16, v)
-
-        let m8 = self.const_i64(-72057594037927936) // 0xFF00000000000000
-        let t8 = self.and_i64(v, m8)
-        let c8 = self.icmp("eq", t8, z)
-        let n8 = self.add_i64_imm(n, 8)
-        let v8 = self.shl_i64_imm(v, 8)
-        n = self.select_i64(c8, n8, n)
-        v = self.select_i64(c8, v8, v)
-
-        let m4 = self.const_i64(-1152921504606846976) // 0xF000000000000000
-        let t4 = self.and_i64(v, m4)
-        let c4 = self.icmp("eq", t4, z)
-        let n4 = self.add_i64_imm(n, 4)
-        let v4 = self.shl_i64_imm(v, 4)
-        n = self.select_i64(c4, n4, n)
-        v = self.select_i64(c4, v4, v)
-
-        let m2 = self.const_i64(-4611686018427387904) // 0xC000000000000000
-        let t2 = self.and_i64(v, m2)
-        let c2 = self.icmp("eq", t2, z)
-        let n2 = self.add_i64_imm(n, 2)
-        let v2 = self.shl_i64_imm(v, 2)
-        n = self.select_i64(c2, n2, n)
-        v = self.select_i64(c2, v2, v)
-
-        let m1 = self.const_i64(-9223372036854775807 - 1) // 0x8000000000000000
-        let t1 = self.and_i64(v, m1)
-        let c1 = self.icmp("eq", t1, z)
-        let n1 = self.add_i64_imm(n, 1)
-        n = self.select_i64(c1, n1, n)
-
-        self.select_i64(is_z, c64, n)
+        var ins = KirInst.base(KirInstKind.Intrin, dst, ty)
+        ins.intrin_op = op
+        ins.args = args
+        self.push_inst(ins)
+        dst
     }
 
-    pub fn ctz64(inout self, x KirValId) KirValId {
-        if !self.expand_non_tv {
-            return self.intrin1("ctz", "i64", x)
-        }
-        let rev = self.bitrev64(x)
-        self.clz64(rev)
-    }
-
-    pub fn bitrev64(inout self, x KirValId) KirValId {
-        if !self.expand_non_tv {
-            return self.intrin1("bitrev", "i64", x)
-        }
-        // Exact 64-bit bit-reversal: swap bytes with bswap64, then swap 4-bit, 2-bit, 1-bit pairs!
-        var v = self.bswap64(x)
-        let k0f = self.const_i64(1085102592571150095) // 0x0F0F0F0F0F0F0F0F
-        let v_e22 = self.and_i64(v, k0f)
-        let a4 = self.shl_i64_imm(v_e22, 4)
-        let v_e23 = self.lshr_i64_imm(v, 4)
-        let b4 = self.and_i64(v_e23, k0f)
-        v = self.or_i64(a4, b4)
-
-        let k33 = self.const_i64(3689348814741910323) // 0x3333333333333333
-        let v_e24 = self.and_i64(v, k33)
-        let a2 = self.shl_i64_imm(v_e24, 2)
-        let v_e25 = self.lshr_i64_imm(v, 2)
-        let b2 = self.and_i64(v_e25, k33)
-        v = self.or_i64(a2, b2)
-
-        let k55 = self.const_i64(6148914691236517205) // 0x5555555555555555
-        let v_e26 = self.and_i64(v, k55)
-        let a1 = self.shl_i64_imm(v_e26, 1)
-        let v_e27 = self.lshr_i64_imm(v, 1)
-        let b1 = self.and_i64(v_e27, k55)
-        self.or_i64(a1, b1)
-    }
-
-    pub fn popcnt64(inout self, x KirValId) KirValId {
-        if !self.expand_non_tv {
-            return self.intrin1("popcnt", "i64", x)
-        }
-        // Standard SWAR 64-bit popcount (exact for all 2^64 inputs!)
-        let k55 = self.const_i64(6148914691236517205) // 0x5555555555555555
-        let k33 = self.const_i64(3689348814741910323) // 0x3333333333333333
-        let k0f = self.const_i64(1085102592571150095) // 0x0F0F0F0F0F0F0F0F
-        let k01 = self.const_i64(72340172838076673)   // 0x0101010101010101
-        let v_e28 = self.lshr_i64_imm(x, 1)
-        let v_e29 = self.and_i64(v_e28, k55)
-        var v = self.sub_i64(x, v_e29)
-        let v_e30 = self.and_i64(v, k33)
-        let v_e31 = self.lshr_i64_imm(v, 2)
-        let v_e32 = self.and_i64(v_e31, k33)
-        v = self.add_i64(v_e30, v_e32)
-        let v_e33 = self.lshr_i64_imm(v, 4)
-        let v_e34 = self.add_i64(v, v_e33)
-        v = self.and_i64(v_e34, k0f)
-        let v_e35 = self.mul_i64(v, k01)
-        self.lshr_i64_imm(v_e35, 56)
-    }
-
-    pub fn umulh64(inout self, a KirValId, b KirValId) KirValId {
-        if !self.expand_non_tv {
-            return self.intrin2("umulh", "i64", a, b)
-        }
-        // Exact 64x64 -> high-64 unsigned product via 32-bit partial products!
-        let mask32 = self.const_i64(4294967295) // 0xFFFFFFFF
-        let a_lo = self.and_i64(a, mask32)
-        let a_hi = self.lshr_i64_imm(a, 32)
-        let b_lo = self.and_i64(b, mask32)
-        let b_hi = self.lshr_i64_imm(b, 32)
-
-        let p0 = self.mul_i64(a_lo, b_lo)
-        let p1 = self.mul_i64(a_lo, b_hi)
-        let p2 = self.mul_i64(a_hi, b_lo)
-        let p3 = self.mul_i64(a_hi, b_hi)
-
-        let p0_hi = self.lshr_i64_imm(p0, 32)
-        let v_e36 = self.and_i64(p1, mask32)
-        let mid1 = self.add_i64(p0_hi, v_e36)
-        let v_e37 = self.and_i64(p2, mask32)
-        let mid2 = self.add_i64(mid1, v_e37)
-        let carry = self.lshr_i64_imm(mid2, 32)
-
-        let v_e38 = self.lshr_i64_imm(p1, 32)
-        let hi1 = self.add_i64(p3, v_e38)
-        let v_e39 = self.lshr_i64_imm(p2, 32)
-        let hi2 = self.add_i64(hi1, v_e39)
-        self.add_i64(hi2, carry)
-    }
-
-    pub fn smulh64(inout self, a KirValId, b KirValId) KirValId {
-        if !self.expand_non_tv {
-            return self.intrin2("smulh", "i64", a, b)
-        }
-        // Exact signed high 64 bits: umulh(a, b) - ((a < 0 ? b : 0) + (b < 0 ? a : 0))
-        let uh = self.umulh64(a, b)
-        let z = self.const_i64(0)
-        let a_neg = self.icmp("slt", a, z)
-        let b_neg = self.icmp("slt", b, z)
-        let ca = self.select_i64(a_neg, b, z)
-        let cb = self.select_i64(b_neg, a, z)
-        let v_e40 = self.add_i64(ca, cb)
-        self.sub_i64(uh, v_e40)
-    }
-
-    // Floating-point helpers (stored as i64 bit patterns in FP register slots)
-    pub fn fp_binop_f64(inout self, op Text, a_bits KirValId, b_bits KirValId) KirValId {
-        let fa = self.bitcast("f64", a_bits)
-        let fb = self.bitcast("f64", b_bits)
-        let fr = self.binop(op, "f64", fa, fb)
-        self.bitcast("i64", fr)
-    }
-
-    pub fn fp_sqrt_f64(inout self, a_bits KirValId) KirValId {
-        let fa = self.bitcast("f64", a_bits)
-        let fr = self.intrin1("fsqrt", "f64", fa)
-        self.bitcast("i64", fr)
-    }
-
-    pub fn fp_neg_f64(inout self, a_bits KirValId) KirValId {
-        let fa = self.bitcast("f64", a_bits)
-        let fr = self.fresh_val()
-        self.push_line(f"    %v{fr.raw()} = fneg.f64 %v{fa.raw()}\n")
-        self.bitcast("i64", fr)
-    }
-
-    pub fn fp_abs_f64(inout self, a_bits KirValId) KirValId {
-        let fa = self.bitcast("f64", a_bits)
-        let fr = self.intrin1("fabs", "f64", fa)
-        self.bitcast("i64", fr)
-    }
-
-    pub fn fp_cmp_f64(inout self, pred Text, a_bits KirValId, b_bits KirValId) KirValId {
-        let fa = self.bitcast("f64", a_bits)
-        let fb = self.bitcast("f64", b_bits)
-        let v = self.fresh_val()
-        self.push_line(f"    %v{v.raw()} = fcmp.{pred}.i1 %v{fa.raw()}, %v{fb.raw()}\n")
-        v
-    }
-
-    /// Returns i64 `1` iff either f64 operand is NaN (`!(a == a && b == b)`), else `0`.
-    pub fn fp_uno_i64_f64(inout self, a_bits KirValId, b_bits KirValId) KirValId {
-        let v_e41 = self.fp_cmp_f64("oeq", a_bits, a_bits)
-        let a_ord = self.i1_to_i64(v_e41)
-        let v_e42 = self.fp_cmp_f64("oeq", b_bits, b_bits)
-        let b_ord = self.i1_to_i64(v_e42)
-        let both_ord = self.and_i64(a_ord, b_ord)
-        self.xor_i64_imm(both_ord, 1)
-    }
-
-    /// Returns i64 `1` iff either f32 operand is NaN (`!(a == a && b == b)`), else `0`.
-    pub fn fp_uno_i64_f32(inout self, a_bits KirValId, b_bits KirValId) KirValId {
-        let v_e43 = self.fp_cmp_f32("oeq", a_bits, a_bits)
-        let a_ord = self.i1_to_i64(v_e43)
-        let v_e44 = self.fp_cmp_f32("oeq", b_bits, b_bits)
-        let b_ord = self.i1_to_i64(v_e44)
-        let both_ord = self.and_i64(a_ord, b_ord)
-        self.xor_i64_imm(both_ord, 1)
-    }
-
-    /// IEEE-754-2019 / ARMv8 `FMAXD`/`FMIND` (NaN-propagating and `+0.0 > -0.0`).
-    pub fn fp_arm_minmax_f64(inout self, a_bits KirValId, b_bits KirValId, is_max Bool) KirValId {
-        let z0 = self.const_i64(0)
-        let uno = self.fp_uno_i64_f64(a_bits, b_bits)
-        let any_nan = self.icmp("ne", uno, z0)
-        let nan_v = self.fp_binop_f64("fadd", a_bits, b_bits)
-        let v_e45 = self.fp_cmp_f64("oeq", a_bits, z0)
-        let az = self.i1_to_i64(v_e45)
-        let v_e46 = self.fp_cmp_f64("oeq", b_bits, z0)
-        let bz = self.i1_to_i64(v_e46)
-        let both_z_i64 = self.and_i64(az, bz)
-        let both_z = self.icmp("ne", both_z_i64, z0)
-        let zero_v = if is_max { self.and_i64(a_bits, b_bits) } else { self.or_i64(a_bits, b_bits) }
-        let cmp = self.fp_cmp_f64(if is_max { "ogt" } else { "olt" }, a_bits, b_bits)
-        let ord_v = self.select_i64(cmp, a_bits, b_bits)
-        let non_nan = self.select_i64(both_z, zero_v, ord_v)
-        self.select_i64(any_nan, nan_v, non_nan)
-    }
-
-    pub fn fp_unary_f64(inout self, intrin_nm Text, a_bits KirValId) KirValId {
-        let fa = self.bitcast("f64", a_bits)
-        let fr = self.intrin1(intrin_nm, "f64", fa)
-        self.bitcast("i64", fr)
-    }
-
-    pub fn fp_intrin2_f64(inout self, intrin_nm Text, a_bits KirValId, b_bits KirValId) KirValId {
-        let fa = self.bitcast("f64", a_bits)
-        let fb = self.bitcast("f64", b_bits)
-        let fr = self.intrin2(intrin_nm, "f64", fa, fb)
-        self.bitcast("i64", fr)
-    }
-
-    pub fn fp_fma_f64(inout self, a_bits KirValId, b_bits KirValId, c_bits KirValId) KirValId {
-        let fa = self.bitcast("f64", a_bits)
-        let fb = self.bitcast("f64", b_bits)
-        let fc = self.bitcast("f64", c_bits)
-        let fr = self.fresh_val()
-        self.push_line(f"    %v{fr.raw()} = intrin.fma.f64 %v{fa.raw()}, %v{fb.raw()}, %v{fc.raw()}\n")
-        self.bitcast("i64", fr)
-    }
-
-    pub fn sitofp_f64(inout self, x_i64 KirValId) KirValId {
-        let fr = self.fresh_val()
-        self.push_line(f"    %v{fr.raw()} = sitofp.f64 %v{x_i64.raw()}\n")
-        self.bitcast("i64", fr)
-    }
-
-    pub fn uitofp_f64(inout self, x_i64 KirValId) KirValId {
-        let fr = self.fresh_val()
-        self.push_line(f"    %v{fr.raw()} = uitofp.f64 %v{x_i64.raw()}\n")
-        self.bitcast("i64", fr)
-    }
-
-    pub fn fptosi_i64(inout self, a_bits KirValId) KirValId {
-        let fa = self.bitcast("f64", a_bits)
-        let r = self.fresh_val()
-        self.push_line(f"    %v{r.raw()} = fptosi.i64 %v{fa.raw()}\n")
-        r
-    }
-
-    pub fn fptoui_i64(inout self, a_bits KirValId) KirValId {
-        let fa = self.bitcast("f64", a_bits)
-        let r = self.fresh_val()
-        self.push_line(f"    %v{r.raw()} = fptoui.i64 %v{fa.raw()}\n")
-        r
-    }
-
-    pub fn f32_to_f64_bits(inout self, a_bits KirValId) KirValId {
-        let a32 = self.trunc("i32", a_bits)
-        let f32v = self.bitcast("f32", a32)
-        let f64v = self.fresh_val()
-        self.push_line(f"    %v{f64v.raw()} = fext.f64 %v{f32v.raw()}\n")
-        self.bitcast("i64", f64v)
-    }
-
-    pub fn f64_to_f32_bits(inout self, a_bits KirValId) KirValId {
-        let f64v = self.bitcast("f64", a_bits)
-        let f32v = self.fresh_val()
-        self.push_line(f"    %v{f32v.raw()} = ftrunc.f32 %v{f64v.raw()}\n")
-        let i32v = self.bitcast("i32", f32v)
-        self.zext("i64", i32v)
-    }
-
-    pub fn fp_binop_f32(inout self, op Text, a_bits KirValId, b_bits KirValId) KirValId {
-        let v_e47 = self.trunc("i32", a_bits)
-        let fa = self.bitcast("f32", v_e47)
-        let v_e48 = self.trunc("i32", b_bits)
-        let fb = self.bitcast("f32", v_e48)
-        let fr = self.binop(op, "f32", fa, fb)
-        let v_e49 = self.bitcast("i32", fr)
-        self.zext("i64", v_e49)
-    }
-
-    pub fn fp_sqrt_f32(inout self, a_bits KirValId) KirValId {
-        let v_e50 = self.trunc("i32", a_bits)
-        let fa = self.bitcast("f32", v_e50)
-        let fr = self.intrin1("fsqrt", "f32", fa)
-        let v_e51 = self.bitcast("i32", fr)
-        self.zext("i64", v_e51)
-    }
-
-    pub fn fp_cmp_f32(inout self, pred Text, a_bits KirValId, b_bits KirValId) KirValId {
-        let v_e52 = self.trunc("i32", a_bits)
-        let fa = self.bitcast("f32", v_e52)
-        let v_e53 = self.trunc("i32", b_bits)
-        let fb = self.bitcast("f32", v_e53)
-        let v = self.fresh_val()
-        self.push_line(f"    %v{v.raw()} = fcmp.{pred}.i1 %v{fa.raw()}, %v{fb.raw()}\n")
-        v
-    }
-
-    /// Coerce a KIR parameter value of type `ty` into a canonical `i64` virtual-register value.
-    @deny(wildcard_match)
-    pub fn coerce_ty_to_i64(inout self, val KirValId, ty KirTy) KirValId {
-        match ty {
-            KirTy.I64 => val
-            KirTy.I32 | KirTy.I16 | KirTy.I8 | KirTy.I1 => self.zext("i64", val)
-            KirTy.Ptr | KirTy.F64 => self.bitcast("i64", val)
-            KirTy.F32 => {
-                let v_e54 = self.bitcast("i32", val)
-                self.zext("i64", v_e54)
+    pub fn intrin1(inout self, name Text, ty Text, a KirValId) KirValId
+        ensures result.raw() >= -1
+    {
+        let op = match KirIntrinOp.parse(name) {
+            Some(k) => k
+            None => {
+                self.record_error(f"unknown KIR intrinsic `{name}`")
+                KirIntrinOp.Bswap
             }
-            KirTy.Void | KirTy.V128 => val
         }
+        let kty = self.resolve_ty(ty, name)
+        self.emit_intrin_op(op, kty, [a])
     }
 
-    /// Coerce a canonical `i64` virtual-register value into the declared KIR return/argument type `ty`.
-    @deny(wildcard_match)
-    pub fn coerce_i64_to_ty(inout self, val KirValId, ty KirTy) KirValId {
-        match ty {
-            KirTy.I64 => val
-            KirTy.I32 => self.trunc("i32", val)
-            KirTy.I16 => self.trunc("i16", val)
-            KirTy.I8 => self.trunc("i8", val)
-            KirTy.I1 => self.i64_to_i1(val)
-            KirTy.Ptr => self.bitcast("ptr<as0>", val)
-            KirTy.F64 => self.bitcast("f64", val)
-            KirTy.F32 => {
-                let v_e55 = self.trunc("i32", val)
-                self.bitcast("f32", v_e55)
+    pub fn intrin2(inout self, name Text, ty Text, a KirValId, b KirValId) KirValId
+        ensures result.raw() >= -1
+    {
+        let op = match KirIntrinOp.parse(name) {
+            Some(k) => k
+            None => {
+                self.record_error(f"unknown KIR intrinsic `{name}`")
+                KirIntrinOp.Rotl
             }
-            KirTy.Void | KirTy.V128 => val
         }
+        let kty = self.resolve_ty(ty, name)
+        self.emit_intrin_op(op, kty, [a, b])
     }
 
-    // =========================================================================
-    // Calls & Terminators
-    // =========================================================================
-
-    pub fn emit_call(inout self, ret_ty KirTy, sym Text, args List[KirValId]) KirValId {
-        let tb = text.TextBuilder.new()
-        var res = KirValId.none()
-        if ret_ty == KirTy.Void {
-            tb.push(f"    call.void @{sym}(")
-        } else {
-            res = self.fresh_val()
-            let rts = ret_ty.kir_name()
-            tb.push(f"    %v{res.raw()} = call.{rts} @{sym}(")
+    pub fn intrin_void0(inout self, name Text)
+        ensures len(self.blocks) == old(len(self.blocks))
+    {
+        let op = match KirIntrinOp.parse(name) {
+            Some(k) => k
+            None => {
+                self.build_errors.push(f"unknown KIR void intrinsic `{name}`")
+                KirIntrinOp.AsmNop
+            }
         }
-        var i = 0
-        while i < len(args) {
-            if i > 0 { tb.push(", ") }
-            tb.push(f"%v{args[i].raw()}")
-            i += 1
-        }
-        tb.push(")\n")
-        self.push_line(tb.finish())
-        res
+        var ins = KirInst.base(KirInstKind.Intrin, KirValId.none(), KirTy.Void)
+        ins.intrin_op = op
+        self.push_inst(ins)
     }
 
-    pub fn emit_call_indirect(inout self, ret_ty KirTy, fn_addr_i64 KirValId, args List[KirValId]) KirValId {
+    fn emit_kir_call(inout self, ret_ty KirTy, sym Text, args List[KirValId]) KirValId
+        ensures result.raw() >= -1
+        ensures len(self.blocks) == old(len(self.blocks))
+    {
+        var dst = KirValId.none()
+        if ret_ty != KirTy.Void {
+            dst = self.alloc_val()
+        }
+        var ins = KirInst.base(KirInstKind.Call, dst, ret_ty)
+        ins.sym = sym
+        ins.args = args
+        self.push_inst(ins)
+        dst
+    }
+
+    pub fn emit_call(inout self, ret_ty KirTy, sym Text, args List[KirValId]) KirValId
+        ensures result.raw() >= -1
+    {
+        self.emit_kir_call(ret_ty, sym, args)
+    }
+
+    pub fn emit_call_indirect(inout self, ret_ty KirTy, fn_addr_i64 KirValId, args List[KirValId]) KirValId
+        ensures result.raw() >= -1
+    {
         let fp = self.bitcast("ptr<as0>", fn_addr_i64)
-        let tb = text.TextBuilder.new()
-        var res = KirValId.none()
-        if ret_ty == KirTy.Void {
-            tb.push(f"    call_indirect.void %v{fp.raw()}(")
-        } else {
-            res = self.fresh_val()
-            let rts = ret_ty.kir_name()
-            tb.push(f"    %v{res.raw()} = call_indirect.{rts} %v{fp.raw()}(")
-        }
-        var i = 0
-        while i < len(args) {
-            if i > 0 { tb.push(", ") }
-            tb.push(f"%v{args[i].raw()}")
-            i += 1
-        }
-        tb.push(")\n")
-        self.push_line(tb.finish())
-        res
+        let dst = if ret_ty == KirTy.Void { KirValId.none() } else { self.alloc_val() }
+        var ins = KirInst.base(KirInstKind.CallIndirect, dst, ret_ty)
+        ins.a0 = fp
+        ins.args = args
+        self.push_inst(ins)
+        dst
     }
 
-    pub fn emit_jmp(inout self, target_bb KirBlockId) {
+    pub fn emit_jmp(inout self, target_bb KirBlockId)
+        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.inst_count >= old(self.inst_count)
+    {
         let bi = self.cur_bb.raw()
         if bi >= 0 && bi < len(self.blocks) {
             var blk = self.blocks[bi]
-            if blk.term_line.len() == 0 {
-                blk.term_line = f"    jmp bb{target_bb.raw()}()\n"
+            if blk.term.kind == KirTermKind.Unterminated {
+                var t = KirTerm.empty()
+                t.kind = KirTermKind.Jmp
+                t.bb0 = target_bb
+                blk.term = t
                 blk.succs.push(target_bb)
                 self.blocks[bi] = blk
                 self.inst_count += 1
@@ -1120,12 +852,20 @@ impl KirFuncBuilder {
         }
     }
 
-    pub fn emit_br(inout self, cond_i1 KirValId, true_bb KirBlockId, false_bb KirBlockId) {
+    pub fn emit_br(inout self, cond_i1 KirValId, true_bb KirBlockId, false_bb KirBlockId)
+        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.inst_count >= old(self.inst_count)
+    {
         let bi = self.cur_bb.raw()
         if bi >= 0 && bi < len(self.blocks) {
             var blk = self.blocks[bi]
-            if blk.term_line.len() == 0 {
-                blk.term_line = f"    br %v{cond_i1.raw()}, bb{true_bb.raw()}(), bb{false_bb.raw()}()\n"
+            if blk.term.kind == KirTermKind.Unterminated {
+                var t = KirTerm.empty()
+                t.kind = KirTermKind.Br
+                t.cond = cond_i1
+                t.bb0 = true_bb
+                t.bb1 = false_bb
+                blk.term = t
                 blk.succs.push(true_bb)
                 blk.succs.push(false_bb)
                 self.blocks[bi] = blk
@@ -1134,65 +874,62 @@ impl KirFuncBuilder {
         }
     }
 
-    pub fn emit_ret(inout self, vals List[KirValId]) {
+    pub fn emit_ret(inout self, vals List[KirValId])
+        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.inst_count >= old(self.inst_count)
+    {
         let bi = self.cur_bb.raw()
         if bi >= 0 && bi < len(self.blocks) {
             var blk = self.blocks[bi]
-            if blk.term_line.len() == 0 {
-                if len(vals) == 0 {
-                    blk.term_line = "    ret\n"
-                } else {
-                    let tb = text.TextBuilder.new()
-                    tb.push("    ret ")
-                    var i = 0
-                    while i < len(vals) {
-                        if i > 0 { tb.push(", ") }
-                        tb.push(f"%v{vals[i].raw()}")
-                        i += 1
-                    }
-                    tb.push("\n")
-                    blk.term_line = tb.finish()
-                }
+            if blk.term.kind == KirTermKind.Unterminated {
+                var t = KirTerm.empty()
+                t.kind = KirTermKind.Ret
+                t.args = vals
+                blk.term = t
                 self.blocks[bi] = blk
                 self.inst_count += 1
             }
         }
     }
 
-    pub fn emit_tailcall(inout self, sym Text, args List[KirValId]) {
+    pub fn emit_tailcall(inout self, sym Text, args List[KirValId])
+        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.inst_count >= old(self.inst_count)
+    {
         let bi = self.cur_bb.raw()
         if bi >= 0 && bi < len(self.blocks) {
             var blk = self.blocks[bi]
-            if blk.term_line.len() == 0 {
-                let tb = text.TextBuilder.new()
-                tb.push(f"    tailcall @{sym}(")
-                var i = 0
-                while i < len(args) {
-                    if i > 0 { tb.push(", ") }
-                    tb.push(f"%v{args[i].raw()}")
-                    i += 1
-                }
-                tb.push(")\n")
-                blk.term_line = tb.finish()
+            if blk.term.kind == KirTermKind.Unterminated {
+                var t = KirTerm.empty()
+                t.kind = KirTermKind.Tailcall
+                t.sym = sym
+                t.args = args
+                blk.term = t
                 self.blocks[bi] = blk
                 self.inst_count += 1
             }
         }
     }
 
-    pub fn emit_trap(inout self) {
+    pub fn emit_trap(inout self)
+        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.inst_count >= old(self.inst_count)
+    {
         let bi = self.cur_bb.raw()
         if bi >= 0 && bi < len(self.blocks) {
             var blk = self.blocks[bi]
-            if blk.term_line.len() == 0 {
-                blk.term_line = "    trap 1\n"
+            if blk.term.kind == KirTermKind.Unterminated {
+                var t = KirTerm.empty()
+                t.kind = KirTermKind.Trap
+                t.code = 1
+                blk.term = t
                 self.blocks[bi] = blk
                 self.inst_count += 1
             }
         }
     }
 
-    /// Emit final Kova KIR function text, pruning unreachable blocks via BFS from `bb0`.
+    /// Render canonical Kova KIR v0.1 function text from structured SSA IR, pruning unreachable blocks via BFS.
     pub pure fn finish(self) Text {
         let nb = len(self.blocks)
         var reachable = List.filled(nb, false)
@@ -1200,12 +937,19 @@ impl KirFuncBuilder {
             reachable[0] = true
             var work List[KirBlockId] = [KirBlockId.entry()]
             var wi = 0
-            while wi < len(work) {
+            while wi < len(work)
+                invariant 0 <= wi
+            {
                 let b = work[wi].raw()
                 wi += 1
+                if b < 0 || b >= nb {
+                    continue
+                }
                 let succs = self.blocks[b].succs
                 var si = 0
-                while si < len(succs) {
+                while si < len(succs)
+                    invariant 0 <= si && si <= len(succs)
+                {
                     let dst_id = succs[si]
                     let dst = dst_id.raw()
                     if dst >= 0 && dst < nb && !reachable[dst] {
@@ -1217,29 +961,35 @@ impl KirFuncBuilder {
             }
         }
 
-        // Remap reachable block IDs? No need — Kova's parser binds block names `bb<N>` cleanly!
         let tb = text.TextBuilder.new()
         if self.is_local {
             tb.push("local ")
         }
         tb.push(f"fn @{self.name}(")
         var pi = 0
-        while pi < len(self.param_tys) {
+        while pi < len(self.param_tys)
+            invariant 0 <= pi && pi <= len(self.param_tys)
+        {
             if pi > 0 { tb.push(", ") }
             tb.push(self.param_tys[pi].kir_name())
             pi += 1
         }
         tb.push(") -> (")
         var ri = 0
-        while ri < len(self.ret_tys) {
+        while ri < len(self.ret_tys)
+            invariant 0 <= ri && ri <= len(self.ret_tys)
+        {
             if ri > 0 { tb.push(", ") }
             tb.push(self.ret_tys[ri].kir_name())
             ri += 1
         }
         tb.push(f") cc({self.cc}) {{\n")
 
+        let has_rets = len(self.ret_tys) > 0
         var bi = 0
-        while bi < nb {
+        while bi < nb
+            invariant 0 <= bi && bi <= nb
+        {
             if !reachable[bi] {
                 bi += 1
                 continue
@@ -1248,7 +998,9 @@ impl KirFuncBuilder {
             tb.push(f"bb{blk.id.raw()}(")
             if bi == 0 {
                 pi = 0
-                while pi < len(self.param_tys) {
+                while pi < len(self.param_tys)
+                    invariant 0 <= pi && pi <= len(self.param_tys)
+                {
                     if pi > 0 { tb.push(", ") }
                     tb.push(self.param_tys[pi].kir_name())
                     tb.push(f" %v{pi}")
@@ -1258,23 +1010,22 @@ impl KirFuncBuilder {
             tb.push("):\n")
             if bi == 0 {
                 var hi = 0
-                while hi < len(self.hoisted_slot_lines) {
-                    tb.push(self.hoisted_slot_lines[hi])
+                while hi < len(self.hoisted_slots)
+                    invariant 0 <= hi && hi <= len(self.hoisted_slots)
+                {
+                    let sl = self.hoisted_slots[hi]
+                    tb.push(f"    %v{sl.vid.raw()} = stack_slot.ptr<as0> {sl.size}, align {sl.align}\n")
                     hi += 1
                 }
             }
             var li = 0
-            while li < len(blk.lines) {
-                tb.push(blk.lines[li])
+            while li < len(blk.insts)
+                invariant 0 <= li && li <= len(blk.insts)
+            {
+                blk.insts[li].render_text(tb)
                 li += 1
             }
-            if blk.term_line.len() > 0 {
-                tb.push(blk.term_line)
-            } else if len(self.ret_tys) == 0 {
-                tb.push("    ret\n")
-            } else {
-                tb.push("    unreachable\n")
-            }
+            blk.term.render_text(has_rets, tb)
             bi += 1
         }
         tb.push("}\n")
@@ -1283,7 +1034,7 @@ impl KirFuncBuilder {
 }
 
 // =========================================================================
-// Module-Level KIR Builder (Blobs + Externs + Defined Functions)
+// 3. Module-Level KIR Builder (Blobs + Externs + Structured Functions)
 // =========================================================================
 
 /// Single emitted top-level Kova KIR item (`data`/`bss`, `extern fn`, or `fn` block)
@@ -1302,18 +1053,19 @@ pub record KirModuleSections {
 }
 
 pub record KirModuleBuilder {
-    name             Text
-    data_blobs       List[KirDataBlob]
-    blob_seen        collections.Set[Text]
-    ext_data_refs    List[Text]
-    ext_data_seen    collections.Set[Text]
-    pub externs      List[KirExternDecl]
-    extern_seen      collections.Set[Text]
-    pub func_names   List[Text]
-    func_blocks      List[KirSectionItem]
-    pub defined_seen collections.Set[Text]
-    pub total_insts  Int
-    pub trampolines  Int
+    name               Text
+    data_blobs         List[KirDataBlob]
+    blob_seen          collections.Set[Text]
+    ext_data_refs      List[Text]
+    ext_data_seen      collections.Set[Text]
+    pub externs        List[KirExternDecl]
+    extern_seen        collections.Set[Text]
+    pub func_names     List[Text]
+    func_builders      List[KirFuncBuilder]
+    legacy_func_blocks List[KirSectionItem]
+    pub defined_seen   collections.Set[Text]
+    pub total_insts    Int
+    pub trampolines    Int
 }
 
 impl KirModuleBuilder {
@@ -1327,47 +1079,106 @@ impl KirModuleBuilder {
             externs = [],
             extern_seen = collections.Set[Text].new(),
             func_names = [],
-            func_blocks = [],
+            func_builders = [],
+            legacy_func_blocks = [],
             defined_seen = collections.Set[Text].new(),
             total_insts = 0,
             trampolines = 0,
         }
     }
 
-    pub fn add_data_blob(inout self, blob KirDataBlob) {
+    pub fn add_data_blob(inout self, blob KirDataBlob)
+        ensures len(self.data_blobs) == old(len(self.data_blobs)) + 1
+    {
         self.blob_seen.insert(blob.name)
         self.data_blobs.push(blob)
     }
 
-    pub fn register_data_ref(inout self, sym Text) {
+    pub fn register_data_ref(inout self, sym Text)
+        ensures len(self.ext_data_refs) >= old(len(self.ext_data_refs))
+    {
         if !self.ext_data_seen.contains(sym) {
             self.ext_data_seen.insert(sym)
             self.ext_data_refs.push(sym)
         }
     }
 
-    pub fn add_extern(inout self, decl KirExternDecl) {
+    fn register_extern(inout self, decl KirExternDecl)
+        ensures len(self.externs) >= old(len(self.externs))
+        ensures self.trampolines == old(self.trampolines)
+    {
         if !self.extern_seen.contains(decl.name) {
             self.extern_seen.insert(decl.name)
             self.externs.push(decl)
         }
     }
 
-    pub fn add_func(inout self, name Text, body_text Text, inst_count Int) {
+    pub fn add_extern(inout self, decl KirExternDecl)
+        ensures len(self.externs) >= old(len(self.externs))
+        ensures self.trampolines == old(self.trampolines)
+    {
+        if !self.extern_seen.contains(decl.name) {
+            self.extern_seen.insert(decl.name)
+            self.externs.push(decl)
+        }
+    }
+
+    /// Register a structured `KirFuncBuilder` (supports both KIR text rendering and zero-text binary `.kbc` emission).
+    pub fn add_func_builder(inout self, fb KirFuncBuilder)
+        ensures len(self.func_names) == old(len(self.func_names)) + 1
+        ensures len(self.func_builders) == old(len(self.func_builders)) + 1
+        ensures self.trampolines == old(self.trampolines)
+    {
+        self.defined_seen.insert(fb.name)
+        self.func_names.push(fb.name)
+        self.total_insts += fb.inst_count
+        self.func_builders.push(fb)
+    }
+
+    /// Legacy compatibility hook for pre-rendered KIR function text (text-only; rejected fail-closed by `emit_kbc`).
+    pub fn add_func(inout self, name Text, body_text Text, inst_count Int)
+        ensures len(self.func_names) == old(len(self.func_names)) + 1
+        ensures len(self.legacy_func_blocks) == old(len(self.legacy_func_blocks)) + 1
+    {
         self.defined_seen.insert(name)
         self.func_names.push(name)
-        self.func_blocks.push(KirSectionItem { sym = name, kir = body_text })
+        self.legacy_func_blocks.push(KirSectionItem { sym = name, kir = body_text })
         self.total_insts += inst_count
     }
 
+    /// Deduplicated external function declarations not overridden by locally defined functions.
+    pub pure fn active_extern_names(self) List[Text]
+        ensures len(self.externs) > 0 || len(result) == 0
+    {
+        if len(self.externs) == 0 {
+            return []
+        }
+        var out List[Text] = []
+        var ei = 0
+        while ei < len(self.externs)
+            invariant 0 <= ei && ei <= len(self.externs)
+        {
+            let ex = self.externs[ei]
+            if !self.defined_seen.contains(ex.name) {
+                out.push(ex.name)
+            }
+            ei += 1
+        }
+        out
+    }
+
     /// Emit structured KIR section lists (`data_decls`, `extern_decls`, `fn_blocks`) and assemble
-    /// the full module `kir` directly from those single-source items (zero re-parsing).
-    pub pure fn finish_sections(self) KirModuleSections {
+    /// the full module `kir` directly from single-source structured IR.
+    pub pure fn finish_sections(self) KirModuleSections
+        ensures len(self.func_builders) > 0 || len(self.legacy_func_blocks) > 0 || len(result.fn_blocks) == 0
+    {
         var data_decls List[KirSectionItem] = []
 
         // 1. Data / Rodata / BSS blobs
         var di = 0
-        while di < len(self.data_blobs) {
+        while di < len(self.data_blobs)
+            invariant 0 <= di && di <= len(self.data_blobs)
+        {
             let db = self.data_blobs[di]
             let dtb = text.TextBuilder.new()
             if db.is_local { dtb.push("local ") }
@@ -1382,7 +1193,9 @@ impl KirModuleBuilder {
                 push_kir_escaped_bytes(dtb, db.bytes)
                 dtb.push(f", align {db.align}")
                 var ri = 0
-                while ri < len(db.relocs) {
+                while ri < len(db.relocs)
+                    invariant 0 <= ri && ri <= len(db.relocs)
+                {
                     let dr = db.relocs[ri]
                     dtb.push(f", reloc {dr.offset.raw()} @{dr.target_sym}")
                     ri += 1
@@ -1394,7 +1207,9 @@ impl KirModuleBuilder {
 
         // 1b. External data symbols referenced via `sym_addr` (tentative common BSS stubs)
         var xdi = 0
-        while xdi < len(self.ext_data_refs) {
+        while xdi < len(self.ext_data_refs)
+            invariant 0 <= xdi && xdi <= len(self.ext_data_refs)
+        {
             let xsym = self.ext_data_refs[xdi]
             if !self.blob_seen.contains(xsym) && !self.defined_seen.contains(xsym) && !self.extern_seen.contains(xsym) {
                 data_decls.push(KirSectionItem {
@@ -1405,16 +1220,20 @@ impl KirModuleBuilder {
             xdi += 1
         }
 
-        // 2. Extern declarations (deduplicated against locally defined functions!)
+        // 2. Extern declarations (deduplicated against locally defined functions)
         var extern_decls List[KirSectionItem] = []
         var ei = 0
-        while ei < len(self.externs) {
+        while ei < len(self.externs)
+            invariant 0 <= ei && ei <= len(self.externs)
+        {
             let ex = self.externs[ei]
             if !self.defined_seen.contains(ex.name) {
                 let etb = text.TextBuilder.new()
                 etb.push(f"extern fn @{ex.name}(")
                 var pi = 0
-                while pi < len(ex.param_tys) {
+                while pi < len(ex.param_tys)
+                    invariant 0 <= pi && pi <= len(ex.param_tys)
+                {
                     if pi > 0 { etb.push(", ") }
                     etb.push(ex.param_tys[pi].kir_name())
                     pi += 1
@@ -1425,7 +1244,9 @@ impl KirModuleBuilder {
                 }
                 etb.push(") -> (")
                 var ri = 0
-                while ri < len(ex.ret_tys) {
+                while ri < len(ex.ret_tys)
+                    invariant 0 <= ri && ri <= len(ex.ret_tys)
+                {
                     if ri > 0 { etb.push(", ") }
                     etb.push(ex.ret_tys[ri].kir_name())
                     ri += 1
@@ -1436,26 +1257,58 @@ impl KirModuleBuilder {
             ei += 1
         }
 
-        // 3. Defined functions (collected at emission time as structured `KirSectionItem`s)
-        let fn_blocks = self.func_blocks
-
-        // Assemble full module KIR directly from structured sections (single source of truth)
+        // 3. Defined functions rendered directly from structured `KirFuncBuilder`s
         let tb = text.TextBuilder.new()
         tb.push(f"module \"{self.name}\"\n")
         di = 0
-        while di < len(data_decls) {
+        while di < len(data_decls)
+            invariant 0 <= di && di <= len(data_decls)
+        {
             tb.push(data_decls[di].kir)
             tb.push("\n")
             di += 1
         }
         ei = 0
-        while ei < len(extern_decls) {
+        while ei < len(extern_decls)
+            invariant 0 <= ei && ei <= len(extern_decls)
+        {
             tb.push(extern_decls[ei].kir)
             tb.push("\n")
             ei += 1
         }
+
+        if len(self.func_builders) == 0 && len(self.legacy_func_blocks) == 0 {
+            return KirModuleSections {
+                kir = tb.finish(),
+                data_decls,
+                extern_decls,
+                fn_blocks = [],
+            }
+        }
+
+        var fn_blocks List[KirSectionItem] = []
         var fi = 0
-        while fi < len(fn_blocks) {
+        while fi < len(self.func_builders)
+            invariant 0 <= fi && fi <= len(self.func_builders)
+            invariant len(fn_blocks) == fi
+        {
+            let fb = self.func_builders[fi]
+            fn_blocks.push(KirSectionItem { sym = fb.name, kir = fb.finish() })
+            fi += 1
+        }
+        var lfi = 0
+        while lfi < len(self.legacy_func_blocks)
+            invariant 0 <= lfi && lfi <= len(self.legacy_func_blocks)
+            invariant len(fn_blocks) == len(self.func_builders) + lfi
+        {
+            fn_blocks.push(self.legacy_func_blocks[lfi])
+            lfi += 1
+        }
+
+        fi = 0
+        while fi < len(fn_blocks)
+            invariant 0 <= fi && fi <= len(fn_blocks)
+        {
             tb.push("\n")
             tb.push(fn_blocks[fi].kir)
             fi += 1
@@ -1480,10 +1333,14 @@ impl KirModuleBuilder {
 
 impl Display for KirModuleBuilder {}
 
-pub pure fn kir_tys_match(a List[KirTy], b List[KirTy]) Bool {
+pub pure fn kir_tys_match(a List[KirTy], b List[KirTy]) Bool
+    ensures !result || len(a) == len(b)
+{
     if len(a) != len(b) { return false }
     var i = 0
-    while i < len(a) {
+    while i < len(a)
+        invariant 0 <= i && i <= len(a)
+    {
         if a[i] != b[i] { return false }
         i += 1
     }
@@ -1496,70 +1353,6 @@ pure fn kir_hex_digit(n Int) Text {
         4 => "4", 5 => "5", 6 => "6", 7 => "7"
         8 => "8", 9 => "9", 10 => "a", 11 => "b"
         12 => "c", 13 => "d", 14 => "e", _ => "f"
-    }
-}
-
-/// Parse a decimal, scientific, or C99/Go hexadecimal floating-point literal into its exact IEEE-754 64-bit bit pattern.
-pub pure fn parse_f64_lit_bits(s Text) Int {
-    let neg = s.starts_with("-")
-    let body = if neg { s[1..s.len()] } else if s.starts_with("+") { s[1..s.len()] } else { s }
-    if body.starts_with("0x") || body.starts_with("0X") {
-        let n = body.len()
-        var i = 2
-        var mant Float = 0.0
-        var frac_bits = 0
-        var in_frac = false
-        while i < n {
-            let b = body.byte_at(i)
-            if b == 112 || b == 80 {
-                i += 1
-                break
-            }
-            if b == 46 {
-                in_frac = true
-                i += 1
-                continue
-            }
-            let d = if b >= 48 && b <= 57 { b - 48 }
-            else if b >= 97 && b <= 102 { b - 87 }
-            else if b >= 65 && b <= 70 { b - 55 }
-            else { -1 }
-            if d >= 0 {
-                mant = mant * 16.0 + d.as(Float)
-                if in_frac { frac_bits += 4 }
-            }
-            i += 1
-        }
-        var exp_neg = false
-        if i < n && body.byte_at(i) == 45 {
-            exp_neg = true
-            i += 1
-        } else if i < n && body.byte_at(i) == 43 {
-            i += 1
-        }
-        var exp_val = 0
-        while i < n {
-            let b = body.byte_at(i)
-            if b >= 48 && b <= 57 {
-                exp_val = exp_val * 10 + (b - 48)
-            }
-            i += 1
-        }
-        var p2 = (if exp_neg { 0 - exp_val } else { exp_val }) - frac_bits
-        while p2 > 0 {
-            mant = mant * 2.0
-            p2 -= 1
-        }
-        while p2 < 0 {
-            mant = mant * 0.5
-            p2 += 1
-        }
-        let f = if neg { 0.0 - mant } else { mant }
-        return f.to_bits()
-    }
-    match s.parse_float() {
-        Ok(f) => f.to_bits()
-        Err(_) => 0
     }
 }
 

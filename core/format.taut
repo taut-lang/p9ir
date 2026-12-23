@@ -114,7 +114,9 @@ impl AsmInst {
         tb.push(self.mnemonic)
         tb.push("(")
         var i = 0
-        while i < len(self.operands) {
+        while i < len(self.operands)
+            invariant 0 <= i && i <= len(self.operands)
+        {
             if i > 0 { tb.push(",") }
             tb.push(self.operands[i].describe_shape(arch))
             i += 1

@@ -1,0 +1,663 @@
+// core/kir_ir.taut — Closed Structured SSA IR Enums, Instructions, Terminators & Text Renderer
+//
+// Single-source structured SSA IR definitions shared across `core/kir_builder.taut`,
+// `core/kir_builder_math.taut`, and `core/kbc_emit.taut` (`taut_kit.kova_sdk` binary KBC backend).
+
+import std.ffi
+import std.text
+
+// =========================================================================
+// 1. Closed `@ffi.repr(UInt8)` Structured KIR Opcode & Predicate Enums
+// =========================================================================
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum KirBinOp {
+    AddWrap = 0
+    SubWrap = 1
+    MulWrap = 2
+    Sdiv = 3
+    Udiv = 4
+    Srem = 5
+    Urem = 6
+    And = 7
+    Or = 8
+    Xor = 9
+    Shl = 10
+    Lshr = 11
+    Ashr = 12
+    Fadd = 13
+    Fsub = 14
+    Fmul = 15
+    Fdiv = 16
+}
+
+impl KirBinOp {
+    @deny(wildcard_match)
+    pub pure fn kir_name(self) Text {
+        match self {
+            KirBinOp.AddWrap => "add.wrap"
+            KirBinOp.SubWrap => "sub.wrap"
+            KirBinOp.MulWrap => "mul.wrap"
+            KirBinOp.Sdiv => "sdiv"
+            KirBinOp.Udiv => "udiv"
+            KirBinOp.Srem => "srem"
+            KirBinOp.Urem => "urem"
+            KirBinOp.And => "and"
+            KirBinOp.Or => "or"
+            KirBinOp.Xor => "xor"
+            KirBinOp.Shl => "shl"
+            KirBinOp.Lshr => "lshr"
+            KirBinOp.Ashr => "ashr"
+            KirBinOp.Fadd => "fadd"
+            KirBinOp.Fsub => "fsub"
+            KirBinOp.Fmul => "fmul"
+            KirBinOp.Fdiv => "fdiv"
+        }
+    }
+
+    pub pure fn parse(name Text) Option[KirBinOp] {
+        match name {
+            "add.wrap" => Some(KirBinOp.AddWrap)
+            "sub.wrap" => Some(KirBinOp.SubWrap)
+            "mul.wrap" => Some(KirBinOp.MulWrap)
+            "sdiv" => Some(KirBinOp.Sdiv)
+            "udiv" => Some(KirBinOp.Udiv)
+            "srem" => Some(KirBinOp.Srem)
+            "urem" => Some(KirBinOp.Urem)
+            "and" => Some(KirBinOp.And)
+            "or" => Some(KirBinOp.Or)
+            "xor" => Some(KirBinOp.Xor)
+            "shl" => Some(KirBinOp.Shl)
+            "lshr" => Some(KirBinOp.Lshr)
+            "ashr" => Some(KirBinOp.Ashr)
+            "fadd" => Some(KirBinOp.Fadd)
+            "fsub" => Some(KirBinOp.Fsub)
+            "fmul" => Some(KirBinOp.Fmul)
+            "fdiv" => Some(KirBinOp.Fdiv)
+            _ => None
+        }
+    }
+}
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum KirIcmpPred {
+    Eq = 0
+    Ne = 1
+    Slt = 2
+    Sle = 3
+    Sgt = 4
+    Sge = 5
+    Ult = 6
+    Ule = 7
+    Ugt = 8
+    Uge = 9
+}
+
+impl KirIcmpPred {
+    @deny(wildcard_match)
+    pub pure fn kir_name(self) Text {
+        match self {
+            KirIcmpPred.Eq => "eq"
+            KirIcmpPred.Ne => "ne"
+            KirIcmpPred.Slt => "slt"
+            KirIcmpPred.Sle => "sle"
+            KirIcmpPred.Sgt => "sgt"
+            KirIcmpPred.Sge => "sge"
+            KirIcmpPred.Ult => "ult"
+            KirIcmpPred.Ule => "ule"
+            KirIcmpPred.Ugt => "ugt"
+            KirIcmpPred.Uge => "uge"
+        }
+    }
+
+    pub pure fn parse(name Text) Option[KirIcmpPred] {
+        match name {
+            "eq" => Some(KirIcmpPred.Eq)
+            "ne" => Some(KirIcmpPred.Ne)
+            "slt" => Some(KirIcmpPred.Slt)
+            "sle" => Some(KirIcmpPred.Sle)
+            "sgt" => Some(KirIcmpPred.Sgt)
+            "sge" => Some(KirIcmpPred.Sge)
+            "ult" => Some(KirIcmpPred.Ult)
+            "ule" => Some(KirIcmpPred.Ule)
+            "ugt" => Some(KirIcmpPred.Ugt)
+            "uge" => Some(KirIcmpPred.Uge)
+            _ => None
+        }
+    }
+}
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum KirFcmpPred {
+    Oeq = 0
+    One = 1
+    Olt = 2
+    Ole = 3
+    Ogt = 4
+    Oge = 5
+}
+
+impl KirFcmpPred {
+    @deny(wildcard_match)
+    pub pure fn kir_name(self) Text {
+        match self {
+            KirFcmpPred.Oeq => "oeq"
+            KirFcmpPred.One => "one"
+            KirFcmpPred.Olt => "olt"
+            KirFcmpPred.Ole => "ole"
+            KirFcmpPred.Ogt => "ogt"
+            KirFcmpPred.Oge => "oge"
+        }
+    }
+
+    pub pure fn parse(name Text) Option[KirFcmpPred] {
+        match name {
+            "oeq" => Some(KirFcmpPred.Oeq)
+            "one" => Some(KirFcmpPred.One)
+            "olt" => Some(KirFcmpPred.Olt)
+            "ole" => Some(KirFcmpPred.Ole)
+            "ogt" => Some(KirFcmpPred.Ogt)
+            "oge" => Some(KirFcmpPred.Oge)
+            _ => None
+        }
+    }
+}
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum KirMemOrder {
+    Relaxed = 0
+    Acquire = 1
+    Release = 2
+    AcqRel = 3
+    SeqCst = 4
+}
+
+impl KirMemOrder {
+    @deny(wildcard_match)
+    pub pure fn kir_name(self) Text {
+        match self {
+            KirMemOrder.Relaxed => "relaxed"
+            KirMemOrder.Acquire => "acquire"
+            KirMemOrder.Release => "release"
+            KirMemOrder.AcqRel => "acq_rel"
+            KirMemOrder.SeqCst => "seq_cst"
+        }
+    }
+
+    pub pure fn parse(name Text) Option[KirMemOrder] {
+        match name {
+            "relaxed" => Some(KirMemOrder.Relaxed)
+            "acquire" => Some(KirMemOrder.Acquire)
+            "release" => Some(KirMemOrder.Release)
+            "acq_rel" => Some(KirMemOrder.AcqRel)
+            "seq_cst" => Some(KirMemOrder.SeqCst)
+            _ => None
+        }
+    }
+}
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum KirAtomicRmwOp {
+    Add = 0
+    Xchg = 1
+    And = 2
+    Or = 3
+}
+
+impl KirAtomicRmwOp {
+    @deny(wildcard_match)
+    pub pure fn kir_name(self) Text {
+        match self {
+            KirAtomicRmwOp.Add => "atomic_add"
+            KirAtomicRmwOp.Xchg => "atomic_xchg"
+            KirAtomicRmwOp.And => "atomic_and"
+            KirAtomicRmwOp.Or => "atomic_or"
+        }
+    }
+
+    pub pure fn parse(name Text) Option[KirAtomicRmwOp] {
+        match name {
+            "atomic_add" => Some(KirAtomicRmwOp.Add)
+            "atomic_xchg" => Some(KirAtomicRmwOp.Xchg)
+            "atomic_and" => Some(KirAtomicRmwOp.And)
+            "atomic_or" => Some(KirAtomicRmwOp.Or)
+            _ => None
+        }
+    }
+}
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum KirIntrinOp {
+    Bswap = 0
+    Rotl = 1
+    Rotr = 2
+    Clz = 3
+    Ctz = 4
+    Bitrev = 5
+    Popcnt = 6
+    Umulh = 7
+    Smulh = 8
+    Fsqrt = 9
+    Fabs = 10
+    Fma = 11
+    Fmin = 12
+    Fmax = 13
+    Fcopysign = 14
+    Ffloor = 15
+    Fceil = 16
+    Ftrunc = 17
+    Frint = 18
+    AsmBarrier = 19
+    AsmNop = 20
+    Pause = 21
+    AsmWord = 22
+    CycleCounter = 23
+    Memcpy = 24
+    Memset = 25
+}
+
+impl KirIntrinOp {
+    @deny(wildcard_match)
+    pub pure fn kir_name(self) Text {
+        match self {
+            KirIntrinOp.Bswap => "bswap"
+            KirIntrinOp.Rotl => "rotl"
+            KirIntrinOp.Rotr => "rotr"
+            KirIntrinOp.Clz => "clz"
+            KirIntrinOp.Ctz => "ctz"
+            KirIntrinOp.Bitrev => "bitrev"
+            KirIntrinOp.Popcnt => "popcnt"
+            KirIntrinOp.Umulh => "umulh"
+            KirIntrinOp.Smulh => "smulh"
+            KirIntrinOp.Fsqrt => "fsqrt"
+            KirIntrinOp.Fabs => "fabs"
+            KirIntrinOp.Fma => "fma"
+            KirIntrinOp.Fmin => "fmin"
+            KirIntrinOp.Fmax => "fmax"
+            KirIntrinOp.Fcopysign => "fcopysign"
+            KirIntrinOp.Ffloor => "ffloor"
+            KirIntrinOp.Fceil => "fceil"
+            KirIntrinOp.Ftrunc => "ftrunc"
+            KirIntrinOp.Frint => "frint"
+            KirIntrinOp.AsmBarrier => "asm_barrier"
+            KirIntrinOp.AsmNop => "asm_nop"
+            KirIntrinOp.Pause => "pause"
+            KirIntrinOp.AsmWord => "asm_word"
+            KirIntrinOp.CycleCounter => "cycle_counter"
+            KirIntrinOp.Memcpy => "memcpy"
+            KirIntrinOp.Memset => "memset"
+        }
+    }
+
+    pub pure fn parse(name Text) Option[KirIntrinOp] {
+        match name {
+            "bswap" => Some(KirIntrinOp.Bswap)
+            "rotl" => Some(KirIntrinOp.Rotl)
+            "rotr" => Some(KirIntrinOp.Rotr)
+            "clz" => Some(KirIntrinOp.Clz)
+            "ctz" => Some(KirIntrinOp.Ctz)
+            "bitrev" => Some(KirIntrinOp.Bitrev)
+            "popcnt" => Some(KirIntrinOp.Popcnt)
+            "umulh" => Some(KirIntrinOp.Umulh)
+            "smulh" => Some(KirIntrinOp.Smulh)
+            "fsqrt" => Some(KirIntrinOp.Fsqrt)
+            "fabs" => Some(KirIntrinOp.Fabs)
+            "fma" => Some(KirIntrinOp.Fma)
+            "fmin" => Some(KirIntrinOp.Fmin)
+            "fmax" => Some(KirIntrinOp.Fmax)
+            "fcopysign" => Some(KirIntrinOp.Fcopysign)
+            "ffloor" => Some(KirIntrinOp.Ffloor)
+            "fceil" => Some(KirIntrinOp.Fceil)
+            "ftrunc" => Some(KirIntrinOp.Ftrunc)
+            "frint" => Some(KirIntrinOp.Frint)
+            "asm_barrier" => Some(KirIntrinOp.AsmBarrier)
+            "asm_nop" => Some(KirIntrinOp.AsmNop)
+            "pause" => Some(KirIntrinOp.Pause)
+            "asm_word" => Some(KirIntrinOp.AsmWord)
+            "cycle_counter" => Some(KirIntrinOp.CycleCounter)
+            "memcpy" => Some(KirIntrinOp.Memcpy)
+            "memset" => Some(KirIntrinOp.Memset)
+            _ => None
+        }
+    }
+}
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum KirInstKind {
+    ConstInt = 0
+    SymAddr = 1
+    Bitcast = 2
+    Zext = 3
+    Sext = 4
+    Trunc = 5
+    Sitofp = 6
+    Uitofp = 7
+    Fptosi = 8
+    Fptoui = 9
+    Fext = 10
+    Ftrunc = 11
+    NegWrap = 12
+    Fneg = 13
+    BinOp = 14
+    Icmp = 15
+    Fcmp = 16
+    Select = 17
+    Load = 18
+    Store = 19
+    PtrAdd = 20
+    AtomicLoad = 21
+    AtomicStore = 22
+    AtomicRmw = 23
+    AtomicCas = 24
+    Intrin = 25
+    Call = 26
+    CallIndirect = 27
+}
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum KirTermKind {
+    Unterminated = 0
+    Jmp = 1
+    Br = 2
+    Ret = 3
+    Tailcall = 4
+    Trap = 5
+}
+
+pub pure fn parse_kir_ty_name(s Text) Option[KirTy] {
+    match s {
+        "void" => Some(KirTy.Void)
+        "i1" => Some(KirTy.I1)
+        "i8" => Some(KirTy.I8)
+        "i16" => Some(KirTy.I16)
+        "i32" => Some(KirTy.I32)
+        "i64" => Some(KirTy.I64)
+        "f32" => Some(KirTy.F32)
+        "f64" => Some(KirTy.F64)
+        "ptr<as0>" => Some(KirTy.Ptr)
+        "v128" => Some(KirTy.V128)
+        _ => None
+    }
+}
+
+// =========================================================================
+// 2. Structured SSA Instruction, Terminator, Block & Function Builder
+// =========================================================================
+
+pub record KirExternDecl {
+    pub name        Text
+    pub param_tys   List[KirTy]
+    pub ret_tys     List[KirTy]
+    pub cc          Text
+    pub is_variadic Bool
+}
+
+pub record KirSlotDecl {
+    pub vid   KirValId
+    pub size  Int
+    pub align Int
+}
+
+pub record KirInst {
+    pub kind      KirInstKind
+    pub dst       KirValId
+    pub ty        KirTy
+    pub a0        KirValId
+    pub a1        KirValId
+    pub a2        KirValId
+    pub imm       Int
+    pub sym       Text
+    pub args      List[KirValId]
+    pub bin_op    KirBinOp
+    pub icmp_pred KirIcmpPred
+    pub fcmp_pred KirFcmpPred
+    pub mem_ord   KirMemOrder
+    pub rmw_op    KirAtomicRmwOp
+    pub intrin_op KirIntrinOp
+}
+
+impl KirInst {
+    pure fn base(kind KirInstKind, dst KirValId, ty KirTy) KirInst {
+        KirInst {
+            kind,
+            dst,
+            ty,
+            a0 = KirValId.none(),
+            a1 = KirValId.none(),
+            a2 = KirValId.none(),
+            imm = 0,
+            sym = "",
+            args = [],
+            bin_op = KirBinOp.AddWrap,
+            icmp_pred = KirIcmpPred.Eq,
+            fcmp_pred = KirFcmpPred.Oeq,
+            mem_ord = KirMemOrder.Relaxed,
+            rmw_op = KirAtomicRmwOp.Add,
+            intrin_op = KirIntrinOp.Bswap,
+        }
+    }
+
+    @deny(wildcard_match)
+    pure fn render_text(self, tb text.TextBuilder) {
+        match self.kind {
+            KirInstKind.ConstInt => {
+                tb.push(f"    %v{self.dst.raw()} = const.{self.ty.kir_name()} {self.imm}\n")
+            }
+            KirInstKind.SymAddr => {
+                tb.push(f"    %v{self.dst.raw()} = sym_addr.ptr<as0> @{self.sym}\n")
+            }
+            KirInstKind.Bitcast => {
+                tb.push(f"    %v{self.dst.raw()} = bitcast.{self.ty.kir_name()} %v{self.a0.raw()}\n")
+            }
+            KirInstKind.Zext => {
+                tb.push(f"    %v{self.dst.raw()} = zext.{self.ty.kir_name()} %v{self.a0.raw()}\n")
+            }
+            KirInstKind.Sext => {
+                tb.push(f"    %v{self.dst.raw()} = sext.{self.ty.kir_name()} %v{self.a0.raw()}\n")
+            }
+            KirInstKind.Trunc => {
+                tb.push(f"    %v{self.dst.raw()} = trunc.{self.ty.kir_name()} %v{self.a0.raw()}\n")
+            }
+            KirInstKind.Sitofp => {
+                tb.push(f"    %v{self.dst.raw()} = sitofp.{self.ty.kir_name()} %v{self.a0.raw()}\n")
+            }
+            KirInstKind.Uitofp => {
+                tb.push(f"    %v{self.dst.raw()} = uitofp.{self.ty.kir_name()} %v{self.a0.raw()}\n")
+            }
+            KirInstKind.Fptosi => {
+                tb.push(f"    %v{self.dst.raw()} = fptosi.{self.ty.kir_name()} %v{self.a0.raw()}\n")
+            }
+            KirInstKind.Fptoui => {
+                tb.push(f"    %v{self.dst.raw()} = fptoui.{self.ty.kir_name()} %v{self.a0.raw()}\n")
+            }
+            KirInstKind.Fext => {
+                tb.push(f"    %v{self.dst.raw()} = fext.{self.ty.kir_name()} %v{self.a0.raw()}\n")
+            }
+            KirInstKind.Ftrunc => {
+                tb.push(f"    %v{self.dst.raw()} = ftrunc.{self.ty.kir_name()} %v{self.a0.raw()}\n")
+            }
+            KirInstKind.NegWrap => {
+                tb.push(f"    %v{self.dst.raw()} = neg.wrap.{self.ty.kir_name()} %v{self.a0.raw()}\n")
+            }
+            KirInstKind.Fneg => {
+                tb.push(f"    %v{self.dst.raw()} = fneg.{self.ty.kir_name()} %v{self.a0.raw()}\n")
+            }
+            KirInstKind.BinOp => {
+                tb.push(
+                    f"    %v{self.dst.raw()} = {self.bin_op.kir_name()}.{self.ty.kir_name()} %v{self.a0.raw()}, %v{self.a1.raw()}\n"
+                )
+            }
+            KirInstKind.Icmp => {
+                tb.push(f"    %v{self.dst.raw()} = icmp.{self.icmp_pred.kir_name()}.i1 %v{self.a0.raw()}, %v{self.a1.raw()}\n")
+            }
+            KirInstKind.Fcmp => {
+                tb.push(f"    %v{self.dst.raw()} = fcmp.{self.fcmp_pred.kir_name()}.i1 %v{self.a0.raw()}, %v{self.a1.raw()}\n")
+            }
+            KirInstKind.Select => {
+                tb.push(
+                    f"    %v{self.dst.raw()} = select.{self.ty.kir_name()} %v{self.a0.raw()}, %v{self.a1.raw()}, %v{self.a2.raw()}\n"
+                )
+            }
+            KirInstKind.Load => {
+                tb.push(f"    %v{self.dst.raw()} = load.{self.ty.kir_name()} %v{self.a0.raw()}, align {self.imm}\n")
+            }
+            KirInstKind.Store => {
+                tb.push(f"    store %v{self.a0.raw()}, %v{self.a1.raw()}, align {self.imm}\n")
+            }
+            KirInstKind.PtrAdd => {
+                tb.push(f"    %v{self.dst.raw()} = ptr_add.ptr<as0> %v{self.a0.raw()}, %v{self.a1.raw()}\n")
+            }
+            KirInstKind.AtomicLoad => {
+                tb.push(
+                    f"    %v{self.dst.raw()} = atomic_load.{self.mem_ord.kir_name()}.{self.ty.kir_name()} %v{self.a0.raw()}\n"
+                )
+            }
+            KirInstKind.AtomicStore => {
+                tb.push(
+                    f"    atomic_store.{self.mem_ord.kir_name()}.{self.ty.kir_name()} %v{self.a0.raw()}, %v{self.a1.raw()}\n"
+                )
+            }
+            KirInstKind.AtomicRmw => {
+                tb.push(
+                    f"    %v{self.dst.raw()} = {self.rmw_op.kir_name()}.{self.mem_ord.kir_name()}.{self.ty.kir_name()} %v{self.a0.raw()}, %v{self.a1.raw()}\n"
+                )
+            }
+            KirInstKind.AtomicCas => {
+                tb.push(
+                    f"    %v{self.dst.raw()} = atomic_cas.{self.mem_ord.kir_name()}.{self.ty.kir_name()} %v{self.a0.raw()}, %v{self.a1.raw()}, %v{self.a2.raw()}\n"
+                )
+            }
+            KirInstKind.Intrin => {
+                if self.ty == KirTy.Void {
+                    tb.push(f"    intrin.{self.intrin_op.kir_name()}")
+                } else {
+                    tb.push(f"    %v{self.dst.raw()} = intrin.{self.intrin_op.kir_name()}.{self.ty.kir_name()}")
+                }
+                if len(self.args) > 0 {
+                    tb.push(" ")
+                    var i = 0
+                    while i < len(self.args) {
+                        if i > 0 { tb.push(", ") }
+                        tb.push(f"%v{self.args[i].raw()}")
+                        i += 1
+                    }
+                }
+                tb.push("\n")
+            }
+            KirInstKind.Call => {
+                if self.ty == KirTy.Void {
+                    tb.push(f"    call.void @{self.sym}(")
+                } else {
+                    tb.push(f"    %v{self.dst.raw()} = call.{self.ty.kir_name()} @{self.sym}(")
+                }
+                var i = 0
+                while i < len(self.args) {
+                    if i > 0 { tb.push(", ") }
+                    tb.push(f"%v{self.args[i].raw()}")
+                    i += 1
+                }
+                tb.push(")\n")
+            }
+            KirInstKind.CallIndirect => {
+                if self.ty == KirTy.Void {
+                    tb.push(f"    call_indirect.void %v{self.a0.raw()}(")
+                } else {
+                    tb.push(f"    %v{self.dst.raw()} = call_indirect.{self.ty.kir_name()} %v{self.a0.raw()}(")
+                }
+                var i = 0
+                while i < len(self.args) {
+                    if i > 0 { tb.push(", ") }
+                    tb.push(f"%v{self.args[i].raw()}")
+                    i += 1
+                }
+                tb.push(")\n")
+            }
+        }
+    }
+}
+
+pub record KirTerm {
+    pub kind KirTermKind
+    pub cond KirValId
+    pub bb0  KirBlockId
+    pub bb1  KirBlockId
+    pub sym  Text
+    pub args List[KirValId]
+    pub code Int
+}
+
+impl KirTerm {
+    pub pure fn empty() KirTerm {
+        KirTerm {
+            kind = KirTermKind.Unterminated,
+            cond = KirValId.none(),
+            bb0 = KirBlockId.none(),
+            bb1 = KirBlockId.none(),
+            sym = "",
+            args = [],
+            code = 0,
+        }
+    }
+
+    @deny(wildcard_match)
+    pure fn render_text(self, has_rets Bool, tb text.TextBuilder) {
+        match self.kind {
+            KirTermKind.Unterminated => {
+                if !has_rets {
+                    tb.push("    ret\n")
+                } else {
+                    tb.push("    unreachable\n")
+                }
+            }
+            KirTermKind.Jmp => {
+                tb.push(f"    jmp bb{self.bb0.raw()}()\n")
+            }
+            KirTermKind.Br => {
+                tb.push(f"    br %v{self.cond.raw()}, bb{self.bb0.raw()}(), bb{self.bb1.raw()}()\n")
+            }
+            KirTermKind.Ret => {
+                if len(self.args) == 0 {
+                    tb.push("    ret\n")
+                } else {
+                    tb.push("    ret ")
+                    var i = 0
+                    while i < len(self.args) {
+                        if i > 0 { tb.push(", ") }
+                        tb.push(f"%v{self.args[i].raw()}")
+                        i += 1
+                    }
+                    tb.push("\n")
+                }
+            }
+            KirTermKind.Tailcall => {
+                tb.push(f"    tailcall @{self.sym}(")
+                var i = 0
+                while i < len(self.args) {
+                    if i > 0 { tb.push(", ") }
+                    tb.push(f"%v{self.args[i].raw()}")
+                    i += 1
+                }
+                tb.push(")\n")
+            }
+            KirTermKind.Trap => {
+                tb.push(f"    trap {self.code}\n")
+            }
+        }
+    }
+}
+
+pub record KirBlock {
+    pub id    KirBlockId
+    pub label Text
+    pub insts List[KirInst]
+    pub term  KirTerm
+    pub succs List[KirBlockId]
+}

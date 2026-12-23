@@ -1,0 +1,919 @@
+// core/kbc_emit.taut — Direct Binary `.kbc` v1 Emitter via Canonical `taut_kit.kova_sdk` (Boundary ③)
+//
+// Lowers `p9ir`'s single-source structured SSA IR (`KirModuleBuilder` / `KirFuncBuilder`)
+// directly into binary Kova `.kbc` v1 modules using `taut_kit.kova_sdk` (`KbcModuleBuilder`,
+// `KbcBuilder`, `KbcDataReloc`, `KbcHeaderInfo`) with ZERO KIR text serialization/parse round-trips.
+//
+// Fail-closed guarantees:
+//   - Every closed IR enum (`KirTy`, `KirBinOp`, `KirIcmpPred`, `KirFcmpPred`, `KirMemOrder`,
+//     `KirAtomicRmwOp`, `KirIntrinOp`, `KirInstKind`, `KirTermKind`) is matched exhaustively (`@deny(wildcard_match)`).
+//   - Any construct not yet representable in `taut_kit.kova_sdk` KBC v1 (e.g., `atomic_cas`,
+//     variadic externs, unresolved symbols, unknown calling conventions, or text-only legacy fns)
+//     returns `Err(P9Error)` fail-closed — NEVER silent drops or dummy opcodes.
+//   - Emits reachable basic blocks in iterative DFS Reverse Post-Order (RPO) with hoisted `bb0`
+//     stack slots so every SSA definition strictly dominates its uses, and validates emitted
+//     bytes via `ksdk.KbcHeaderInfo.validate`.
+
+import std.collections
+import std.text
+import taut_kit.kova_sdk as ksdk
+
+// =========================================================================
+// 1. Exhaustive Type / Predicate / Opcode Bridges (`p9ir` -> `taut_kit.kova_sdk`)
+// =========================================================================
+
+impl KirTy {
+    /// Convert `p9ir` `KirTy` to canonical `taut_kit.kova_sdk.KbcType`.
+    @deny(wildcard_match)
+    pub pure fn to_kbc_type(self) ksdk.KbcType {
+        match self {
+            KirTy.Void => ksdk.KbcType.KbcVoid
+            KirTy.I1 => ksdk.KbcType.KbcI1
+            KirTy.I8 => ksdk.KbcType.KbcI8
+            KirTy.I16 => ksdk.KbcType.KbcI16
+            KirTy.I32 => ksdk.KbcType.KbcI32
+            KirTy.I64 => ksdk.KbcType.KbcI64
+            KirTy.F32 => ksdk.KbcType.KbcF32
+            KirTy.F64 => ksdk.KbcType.KbcF64
+            KirTy.Ptr => ksdk.KbcType.KbcPtr
+            KirTy.V128 => ksdk.KbcType.KbcV128
+        }
+    }
+
+    /// Wire-format `.kbc` v1 type tag matching `taut_kit.kova_sdk.K_TY_*`.
+    @deny(wildcard_match)
+    pub pure fn to_kbc_tag(self) Int {
+        match self {
+            KirTy.Void => ksdk.K_TY_VOID
+            KirTy.I1 => ksdk.K_TY_I1
+            KirTy.I8 => ksdk.K_TY_I8
+            KirTy.I16 => ksdk.K_TY_I16
+            KirTy.I32 => ksdk.K_TY_I32
+            KirTy.I64 => ksdk.K_TY_I64
+            KirTy.F32 => ksdk.K_TY_F32
+            KirTy.F64 => ksdk.K_TY_F64
+            KirTy.Ptr => ksdk.K_TY_PTR
+            KirTy.V128 => ksdk.K_TY_V128
+        }
+    }
+}
+
+impl Arch {
+    /// Bridge a `p9ir` target architecture + GOOS string to canonical `taut_kit.kova_sdk.TargetTriple`.
+    @deny(wildcard_match)
+    pub pure fn to_kova_target(self, goos Text) Result[ksdk.TargetTriple, P9Error]
+        ensures match result {
+        Ok(_) => self != Arch.X86_32 && self != Arch.Arm32
+        Err(_) => true
+    }
+    {
+        if self == Arch.X86_32 || self == Arch.Arm32 {
+            return Err(
+                P9Error.lower(
+                    "",
+                    LineNo.first(),
+                    "",
+                    f"Kova TargetTriple does not define a 32-bit native target for `{self.goarch_name()}`",
+                )
+            )
+        }
+        match self {
+            Arch.Arm64 => Ok(
+                if goos == "darwin" || goos == "macos" {
+                    ksdk.TargetTriple.macos_arm64()
+                } else if goos == "windows" {
+                    ksdk.TargetTriple.windows_arm64()
+                } else {
+                    ksdk.TargetTriple.linux_arm64()
+                }
+            )
+            Arch.Amd64 => Ok(
+                if goos == "windows" {
+                    ksdk.TargetTriple.windows_x86_64()
+                } else {
+                    ksdk.TargetTriple.linux_x86_64()
+                }
+            )
+            Arch.Riscv64 => Ok(ksdk.TargetTriple.linux_riscv64())
+            Arch.Wasm => Ok(ksdk.TargetTriple.wasm32())
+            Arch.X86_32 | Arch.Arm32 => Err(
+                P9Error.lower(
+                    "",
+                    LineNo.first(),
+                    "",
+                    f"Kova TargetTriple does not define a 32-bit native target for `{self.goarch_name()}`",
+                )
+            )
+        }
+    }
+}
+
+pure fn kbc_calling_conv(cc Text, mod_name Text, fn_name Text) Result[Int, P9Error] {
+    match cc {
+        "fast" => Ok(ksdk.K_CC_FAST)
+        "c" => Ok(ksdk.K_CC_C)
+        "tailcc" => Ok(ksdk.K_CC_TAILCC)
+        "interrupt" => Ok(ksdk.K_CC_INTERRUPT)
+        "stdcall" => Ok(ksdk.K_CC_STDCALL)
+        "win64" => Ok(ksdk.K_CC_WIN64)
+        "sysv" => Ok(ksdk.K_CC_SYSV)
+        _ => Err(
+            P9Error.lower(
+                mod_name,
+                LineNo.first(),
+                fn_name,
+                f"KBC v1 emit: unsupported calling convention `{cc}` on `@{fn_name}`",
+            )
+        )
+    }
+}
+
+@deny(wildcard_match)
+pure fn kbc_binop_code(op KirBinOp) (Int, Int) {
+    match op {
+        KirBinOp.AddWrap => (ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP)
+        KirBinOp.SubWrap => (ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP)
+        KirBinOp.MulWrap => (ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP)
+        KirBinOp.Sdiv => (ksdk.K_OP_SDIV, ksdk.K_FLAG_NONE)
+        KirBinOp.Udiv => (ksdk.K_OP_UDIV, ksdk.K_FLAG_NONE)
+        KirBinOp.Srem => (ksdk.K_OP_SREM, ksdk.K_FLAG_NONE)
+        KirBinOp.Urem => (ksdk.K_OP_UREM, ksdk.K_FLAG_NONE)
+        KirBinOp.And => (ksdk.K_OP_AND, ksdk.K_FLAG_NONE)
+        KirBinOp.Or => (ksdk.K_OP_OR, ksdk.K_FLAG_NONE)
+        KirBinOp.Xor => (ksdk.K_OP_XOR, ksdk.K_FLAG_NONE)
+        KirBinOp.Shl => (ksdk.K_OP_SHL, ksdk.K_FLAG_NONE)
+        KirBinOp.Lshr => (ksdk.K_OP_LSHR, ksdk.K_FLAG_NONE)
+        KirBinOp.Ashr => (ksdk.K_OP_ASHR, ksdk.K_FLAG_NONE)
+        KirBinOp.Fadd => (ksdk.K_OP_FADD, ksdk.K_FLAG_NONE)
+        KirBinOp.Fsub => (ksdk.K_OP_FSUB, ksdk.K_FLAG_NONE)
+        KirBinOp.Fmul => (ksdk.K_OP_FMUL, ksdk.K_FLAG_NONE)
+        KirBinOp.Fdiv => (ksdk.K_OP_FDIV, ksdk.K_FLAG_NONE)
+    }
+}
+
+@deny(wildcard_match)
+pure fn kbc_icmp_pred(pred KirIcmpPred) Int {
+    match pred {
+        KirIcmpPred.Eq => ksdk.K_ICMP_EQ
+        KirIcmpPred.Ne => ksdk.K_ICMP_NE
+        KirIcmpPred.Slt => ksdk.K_ICMP_SLT
+        KirIcmpPred.Sle => ksdk.K_ICMP_SLE
+        KirIcmpPred.Sgt => ksdk.K_ICMP_SGT
+        KirIcmpPred.Sge => ksdk.K_ICMP_SGE
+        KirIcmpPred.Ult => ksdk.K_ICMP_ULT
+        KirIcmpPred.Ule => ksdk.K_ICMP_ULE
+        KirIcmpPred.Ugt => ksdk.K_ICMP_UGT
+        KirIcmpPred.Uge => ksdk.K_ICMP_UGE
+    }
+}
+
+@deny(wildcard_match)
+pure fn kbc_fcmp_pred(pred KirFcmpPred) Int {
+    match pred {
+        KirFcmpPred.Oeq => ksdk.K_FCMP_OEQ
+        KirFcmpPred.One => ksdk.K_FCMP_ONE
+        KirFcmpPred.Olt => ksdk.K_FCMP_OLT
+        KirFcmpPred.Ole => ksdk.K_FCMP_OLE
+        KirFcmpPred.Ogt => ksdk.K_FCMP_OGT
+        KirFcmpPred.Oge => ksdk.K_FCMP_OGE
+    }
+}
+
+@deny(wildcard_match)
+pure fn kbc_mem_order(ord KirMemOrder) Int {
+    match ord {
+        KirMemOrder.Relaxed => ksdk.K_ORD_RELAXED
+        KirMemOrder.Acquire => ksdk.K_ORD_ACQUIRE
+        KirMemOrder.Release => ksdk.K_ORD_RELEASE
+        KirMemOrder.AcqRel => ksdk.K_ORD_ACQ_REL
+        KirMemOrder.SeqCst => ksdk.K_ORD_SEQ_CST
+    }
+}
+
+@deny(wildcard_match)
+pure fn kbc_atomic_rmw_op(op KirAtomicRmwOp) Int {
+    match op {
+        KirAtomicRmwOp.Add => ksdk.K_OP_ATOMIC_ADD
+        KirAtomicRmwOp.Xchg => ksdk.K_OP_ATOMIC_XCHG
+        KirAtomicRmwOp.And => ksdk.K_OP_ATOMIC_AND
+        KirAtomicRmwOp.Or => ksdk.K_OP_ATOMIC_OR
+    }
+}
+
+@deny(wildcard_match)
+pure fn kbc_intrin_id(op KirIntrinOp) Int {
+    match op {
+        KirIntrinOp.Bswap => ksdk.K_INTRIN_BSWAP
+        KirIntrinOp.Rotl => ksdk.K_INTRIN_ROTL
+        KirIntrinOp.Rotr => ksdk.K_INTRIN_ROTR
+        KirIntrinOp.Clz => ksdk.K_INTRIN_CLZ
+        KirIntrinOp.Ctz => ksdk.K_INTRIN_CTZ
+        KirIntrinOp.Bitrev => ksdk.K_INTRIN_BITREV
+        KirIntrinOp.Popcnt => ksdk.K_INTRIN_POPCNT
+        KirIntrinOp.Umulh => ksdk.K_INTRIN_UMULH
+        KirIntrinOp.Smulh => ksdk.K_INTRIN_SMULH
+        KirIntrinOp.Fsqrt => ksdk.K_INTRIN_FSQRT
+        KirIntrinOp.Fabs => ksdk.K_INTRIN_FABS
+        KirIntrinOp.Fma => ksdk.K_INTRIN_FMA
+        KirIntrinOp.Fmin => ksdk.K_INTRIN_FMIN
+        KirIntrinOp.Fmax => ksdk.K_INTRIN_FMAX
+        KirIntrinOp.Fcopysign => ksdk.K_INTRIN_FCOPYSIGN
+        KirIntrinOp.Ffloor => ksdk.K_INTRIN_FFLOOR
+        KirIntrinOp.Fceil => ksdk.K_INTRIN_FCEIL
+        KirIntrinOp.Ftrunc => ksdk.K_INTRIN_FTRUNC
+        KirIntrinOp.Frint => ksdk.K_INTRIN_FRINT
+        KirIntrinOp.AsmBarrier => ksdk.K_INTRIN_ASM_BARRIER
+        KirIntrinOp.AsmNop => ksdk.K_INTRIN_ASM_NOP
+        KirIntrinOp.Pause => ksdk.K_INTRIN_PAUSE
+        KirIntrinOp.AsmWord => ksdk.K_INTRIN_ASM_WORD
+        KirIntrinOp.CycleCounter => ksdk.K_INTRIN_CYCLE_COUNTER
+        KirIntrinOp.Memcpy => ksdk.K_INTRIN_MEMCPY
+        KirIntrinOp.Memset => ksdk.K_INTRIN_MEMSET
+    }
+}
+
+pure fn kbc_ty_list(tys List[KirTy]) List[Int] {
+    var out List[Int] = []
+    var i = 0
+    while i < len(tys) {
+        out.push(tys[i].to_kbc_tag())
+        i += 1
+    }
+    out
+}
+
+// =========================================================================
+// 2. Iterative DFS Reverse Post-Order & Checked VReg/Block Mapping
+// =========================================================================
+
+pure fn compute_reachable_rpo(blocks List[KirBlock]) List[Int]
+    ensures len(blocks) > 0 || len(result) == 0
+{
+    let nb = len(blocks)
+    if nb == 0 {
+        return []
+    }
+    var visited = List.filled(nb, false)
+    var stack_bb List[Int] = [0]
+    var stack_ci List[Int] = [0]
+    visited[0] = true
+    var post List[Int] = []
+
+    while len(stack_bb) > 0 && len(stack_ci) == len(stack_bb)
+        invariant len(stack_bb) == len(stack_ci)
+    {
+        let top = len(stack_bb) - 1
+        let b = stack_bb[top]
+        let ci = stack_ci[top]
+        if b < 0 || b >= nb || ci < 0 {
+            discard stack_bb.pop()
+            discard stack_ci.pop()
+            continue
+        }
+        let succs = blocks[b].succs
+        if ci < len(succs) {
+            stack_ci[top] = ci + 1
+            let dst = succs[ci].raw()
+            if dst >= 0 && dst < nb && !visited[dst] {
+                visited[dst] = true
+                stack_bb.push(dst)
+                stack_ci.push(0)
+            }
+        } else {
+            discard stack_bb.pop()
+            discard stack_ci.pop()
+            post.push(b)
+        }
+    }
+
+    var rpo List[Int] = []
+    var ri = len(post) - 1
+    while ri >= 0
+        invariant -1 <= ri && ri < len(post)
+    {
+        rpo.push(post[ri])
+        ri -= 1
+    }
+    rpo
+}
+
+pure fn map_kbc_vreg(val_map List[Int], v KirValId, mod_name Text, fn_name Text) Result[Int, P9Error] {
+    let raw = v.raw()
+    if raw < 0 || raw >= len(val_map) || val_map[raw] < 0 {
+        return Err(
+            P9Error.lower(
+                mod_name,
+                LineNo.first(),
+                fn_name,
+                f"KBC v1 emit: unresolved or non-dominating SSA value %v{raw} in `@{fn_name}`",
+            )
+        )
+    }
+    Ok(val_map[raw])
+}
+
+pure fn map_kbc_vreg_list(
+    val_map List[Int],
+    vals List[KirValId],
+    mod_name Text,
+    fn_name Text
+) Result[List[Int], P9Error] {
+    var out List[Int] = []
+    var i = 0
+    while i < len(vals) {
+        out.push(map_kbc_vreg(val_map, vals[i], mod_name, fn_name)?)
+        i += 1
+    }
+    Ok(out)
+}
+
+pure fn map_kbc_bb(bb_map List[Int], target KirBlockId, mod_name Text, fn_name Text) Result[Int, P9Error] {
+    let raw = target.raw()
+    if raw < 0 || raw >= len(bb_map) || bb_map[raw] < 0 {
+        return Err(
+            P9Error.lower(
+                mod_name,
+                LineNo.first(),
+                fn_name,
+                f"KBC v1 emit: invalid or unreachable branch target bb{raw} in `@{fn_name}`",
+            )
+        )
+    }
+    Ok(bb_map[raw])
+}
+
+pure fn check_kb_errors(kb ksdk.KbcBuilder, mod_name Text, fn_name Text) Result[Bool, P9Error] {
+    if kb.has_errors() {
+        let errs = kb.builder_errors()
+        let first = if len(errs) > 0 { errs[0] } else { "unknown KbcBuilder error" }
+        return Err(P9Error.lower(mod_name, LineNo.first(), fn_name, f"KBC v1 emit error in `@{fn_name}`: {first}"))
+    }
+    Ok(true)
+}
+
+@deny(wildcard_match)
+pure fn emit_kbc_const_int(
+    inout kb ksdk.KbcBuilder,
+    ty KirTy,
+    imm Int,
+    mod_name Text,
+    fn_name Text
+) Result[Int, P9Error]
+    ensures match result {
+    Ok(_) => ty == KirTy.I64 || ty == KirTy.I32 || ty == KirTy.I16 || ty == KirTy.I8 || ty == KirTy.I1
+    Err(_) => true
+}
+{
+    if ty != KirTy.I64 && ty != KirTy.I32 && ty != KirTy.I16 && ty != KirTy.I8 && ty != KirTy.I1 {
+        return Err(
+            P9Error.lower(
+                mod_name,
+                LineNo.first(),
+                fn_name,
+                f"KBC v1 emit: unsupported integer constant type `{ty.kir_name()}` in `@{fn_name}`",
+            )
+        )
+    }
+    match ty {
+        KirTy.I64 => Ok(kb.const_int(ksdk.K_TY_I64, imm.wrapping_as(UInt64)))
+        KirTy.I32 => Ok(kb.const_int(ksdk.K_TY_I32, imm.wrapping_as(UInt64) & 0xFFFFFFFFu64))
+        KirTy.I16 => Ok(kb.const_int(ksdk.K_TY_I16, imm.wrapping_as(UInt64) & 0xFFFFu64))
+        KirTy.I8 => Ok(kb.const_int(ksdk.K_TY_I8, imm.wrapping_as(UInt64) & 0xFFu64))
+        KirTy.I1 => Ok(kb.const_int(ksdk.K_TY_I1, imm.wrapping_as(UInt64) & 1u64))
+        KirTy.Void | KirTy.F32 | KirTy.F64 | KirTy.Ptr | KirTy.V128 => Err(
+            P9Error.lower(
+                mod_name,
+                LineNo.first(),
+                fn_name,
+                f"KBC v1 emit: unsupported integer constant type `{ty.kir_name()}` in `@{fn_name}`",
+            )
+        )
+    }
+}
+
+// =========================================================================
+// 3. Per-Function & Module-Level Direct Binary KBC Lowering
+// =========================================================================
+
+@deny(wildcard_match)
+pure fn lower_func_to_kbc(
+    fb KirFuncBuilder,
+    mod_name Text,
+    fn_idx_map collections.Map[Text, Int],
+    data_idx_map collections.Map[Text, Int]
+) Result[ksdk.KbcBuilder, P9Error]
+    ensures match result {
+    Ok(_) => len(fb.build_errors) == 0
+    Err(_) => true
+}
+{
+    if len(fb.build_errors) > 0 {
+        return Err(P9Error.lower(mod_name, LineNo.first(), fb.name, fb.build_errors[0]))
+    }
+
+    let cc = kbc_calling_conv(fb.cc, mod_name, fb.name)?
+    let p_tys = kbc_ty_list(fb.param_tys)
+    let r_tys = kbc_ty_list(fb.ret_tys)
+    var kb = ksdk.KbcBuilder.new(fb.name, p_tys, r_tys).with_calling_conv(cc)
+    if fb.is_local {
+        kb = kb.with_sym_flags(ksdk.K_SYM_LINK_LOCAL)
+    }
+
+    let nb = len(fb.blocks)
+    let rpo = compute_reachable_rpo(fb.blocks)
+    var bb_map = List.filled(nb, -1)
+    if len(rpo) > 0 {
+        let entry_idx = rpo[0]
+        if entry_idx >= 0 && entry_idx < nb {
+            bb_map[entry_idx] = 0
+        }
+        var ri = 1
+        while ri < len(rpo)
+            invariant 1 <= ri && ri <= len(rpo)
+        {
+            let bi = rpo[ri]
+            if bi >= 0 && bi < nb {
+                bb_map[bi] = kb.new_block()
+            }
+            ri += 1
+        }
+    }
+
+    let val_cap = if fb.next_val > 0 { fb.next_val } else { 1 }
+    var val_map = List.filled(val_cap, -1)
+    var pi = 0
+    while pi < len(fb.param_tys)
+        invariant 0 <= pi && pi <= len(fb.param_tys)
+    {
+        if pi < len(val_map) {
+            val_map[pi] = kb.param_vid(pi)
+        }
+        pi += 1
+    }
+
+    // Hoist all `stack_slot` declarations to the top of `bb0` (matching exact K_FLAG_NONE KIR semantics)
+    kb.switch_to(0)
+    var hi = 0
+    while hi < len(fb.hoisted_slots)
+        invariant 0 <= hi && hi <= len(fb.hoisted_slots)
+    {
+        let sl = fb.hoisted_slots[hi]
+        let kvid = match kb.try_emit(
+            ksdk.K_OP_STACK_SLOT,
+            ksdk.K_FLAG_NONE,
+            ksdk.K_TY_PTR,
+            0,
+            sl.size,
+            sl.align,
+            ksdk.MK_RAW
+        ) {
+            Ok(v) => v
+            Err(e) => return Err(P9Error.lower(mod_name, LineNo.first(), fb.name, e))
+        }
+        let raw_dst = sl.vid.raw()
+        if raw_dst < 0 || raw_dst >= len(val_map) {
+            return Err(P9Error.lower(mod_name, LineNo.first(), fb.name, f"KBC v1 emit: slot vreg %v{raw_dst} out of range"))
+        }
+        val_map[raw_dst] = kvid
+        hi += 1
+    }
+
+    let has_rets = len(fb.ret_tys) > 0
+    var ri = 0
+    while ri < len(rpo)
+        invariant 0 <= ri && ri <= len(rpo)
+    {
+        let bi = rpo[ri]
+        if bi < 0 || bi >= nb {
+            ri += 1
+            continue
+        }
+        let blk = fb.blocks[bi]
+        kb.switch_to(bb_map[bi])
+
+        var ii = 0
+        while ii < len(blk.insts)
+            invariant 0 <= ii && ii <= len(blk.insts)
+        {
+            let ins = blk.insts[ii]
+            let kty = ins.ty.to_kbc_tag()
+            var kdst = -1
+
+            match ins.kind {
+                KirInstKind.ConstInt => {
+                    kdst = emit_kbc_const_int(kb, ins.ty, ins.imm, mod_name, fb.name)?
+                }
+                KirInstKind.SymAddr => {
+                    match data_idx_map.get(ins.sym) {
+                        Some(didx) => {
+                            kdst = kb.emit_sym_addr_data(didx)
+                        }
+                        None => {
+                            match fn_idx_map.get(ins.sym) {
+                                Some(fidx) => {
+                                    kdst = kb.emit_sym_addr_fn(fidx)
+                                }
+                                None => {
+                                    return Err(
+                                        P9Error.lower(
+                                            mod_name,
+                                            LineNo.first(),
+                                            fb.name,
+                                            f"KBC v1 emit: unresolved sym_addr target `@{ins.sym}` in `@{fb.name}`",
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                KirInstKind.Bitcast => {
+                    let a0 = map_kbc_vreg(val_map, ins.a0, mod_name, fb.name)?
+                    kdst = kb.emit_unop(ksdk.K_OP_BITCAST, kty, a0)
+                }
+                KirInstKind.Zext => {
+                    let a0 = map_kbc_vreg(val_map, ins.a0, mod_name, fb.name)?
+                    kdst = kb.emit_unop(ksdk.K_OP_ZEXT, kty, a0)
+                }
+                KirInstKind.Sext => {
+                    let a0 = map_kbc_vreg(val_map, ins.a0, mod_name, fb.name)?
+                    kdst = kb.emit_unop(ksdk.K_OP_SEXT, kty, a0)
+                }
+                KirInstKind.Trunc => {
+                    let a0 = map_kbc_vreg(val_map, ins.a0, mod_name, fb.name)?
+                    kdst = kb.emit_unop(ksdk.K_OP_TRUNC, kty, a0)
+                }
+                KirInstKind.Sitofp => {
+                    let a0 = map_kbc_vreg(val_map, ins.a0, mod_name, fb.name)?
+                    kdst = kb.emit_unop(ksdk.K_OP_SITOFP, kty, a0)
+                }
+                KirInstKind.Uitofp => {
+                    let a0 = map_kbc_vreg(val_map, ins.a0, mod_name, fb.name)?
+                    kdst = kb.emit_unop(ksdk.K_OP_UITOFP, kty, a0)
+                }
+                KirInstKind.Fptosi => {
+                    let a0 = map_kbc_vreg(val_map, ins.a0, mod_name, fb.name)?
+                    kdst = kb.emit_unop(ksdk.K_OP_FPTOSI, kty, a0)
+                }
+                KirInstKind.Fptoui => {
+                    let a0 = map_kbc_vreg(val_map, ins.a0, mod_name, fb.name)?
+                    kdst = kb.emit_unop(ksdk.K_OP_FPTOUI, kty, a0)
+                }
+                KirInstKind.Fext => {
+                    let a0 = map_kbc_vreg(val_map, ins.a0, mod_name, fb.name)?
+                    kdst = kb.emit_unop(ksdk.K_OP_FEXT, kty, a0)
+                }
+                KirInstKind.Ftrunc => {
+                    let a0 = map_kbc_vreg(val_map, ins.a0, mod_name, fb.name)?
+                    kdst = kb.emit_unop(ksdk.K_OP_FTRUNC, kty, a0)
+                }
+                KirInstKind.NegWrap => {
+                    let a0 = map_kbc_vreg(val_map, ins.a0, mod_name, fb.name)?
+                    kdst = kb.emit(ksdk.K_OP_NEG, ksdk.K_FLAG_WRAP, kty, 0, a0, 0, ksdk.MK_A0_VID)
+                }
+                KirInstKind.Fneg => {
+                    let a0 = map_kbc_vreg(val_map, ins.a0, mod_name, fb.name)?
+                    kdst = kb.emit_unop(ksdk.K_OP_FNEG, kty, a0)
+                }
+                KirInstKind.BinOp => {
+                    let a0 = map_kbc_vreg(val_map, ins.a0, mod_name, fb.name)?
+                    let a1 = map_kbc_vreg(val_map, ins.a1, mod_name, fb.name)?
+                    let (kop, kflags) = kbc_binop_code(ins.bin_op)
+                    kdst = kb.emit_binop_flags(kop, kflags, kty, a0, a1)
+                }
+                KirInstKind.Icmp => {
+                    let a0 = map_kbc_vreg(val_map, ins.a0, mod_name, fb.name)?
+                    let a1 = map_kbc_vreg(val_map, ins.a1, mod_name, fb.name)?
+                    kdst = kb.emit_icmp(kbc_icmp_pred(ins.icmp_pred), a0, a1)
+                }
+                KirInstKind.Fcmp => {
+                    let a0 = map_kbc_vreg(val_map, ins.a0, mod_name, fb.name)?
+                    let a1 = map_kbc_vreg(val_map, ins.a1, mod_name, fb.name)?
+                    kdst = kb.emit_fcmp(kbc_fcmp_pred(ins.fcmp_pred), a0, a1)
+                }
+                KirInstKind.Select => {
+                    let a0 = map_kbc_vreg(val_map, ins.a0, mod_name, fb.name)?
+                    let a1 = map_kbc_vreg(val_map, ins.a1, mod_name, fb.name)?
+                    let a2 = map_kbc_vreg(val_map, ins.a2, mod_name, fb.name)?
+                    kdst = kb.emit_select(kty, a0, a1, a2)
+                }
+                KirInstKind.Load => {
+                    let a0 = map_kbc_vreg(val_map, ins.a0, mod_name, fb.name)?
+                    kdst = kb.load_ty(a0, kty, ins.imm)
+                }
+                KirInstKind.Store => {
+                    let a0 = map_kbc_vreg(val_map, ins.a0, mod_name, fb.name)?
+                    let a1 = map_kbc_vreg(val_map, ins.a1, mod_name, fb.name)?
+                    kb.store_ty(a0, a1, ins.imm)
+                }
+                KirInstKind.PtrAdd => {
+                    let a0 = map_kbc_vreg(val_map, ins.a0, mod_name, fb.name)?
+                    let a1 = map_kbc_vreg(val_map, ins.a1, mod_name, fb.name)?
+                    kdst = kb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, a0, a1)
+                }
+                KirInstKind.AtomicLoad => {
+                    let a0 = map_kbc_vreg(val_map, ins.a0, mod_name, fb.name)?
+                    kdst = kb.emit(
+                        ksdk.K_OP_ATOMIC_LOAD,
+                        ksdk.K_FLAG_NONE,
+                        kty,
+                        kbc_mem_order(ins.mem_ord),
+                        a0,
+                        0,
+                        ksdk.MK_A0_VID,
+                    )
+                }
+                KirInstKind.AtomicStore => {
+                    let a0 = map_kbc_vreg(val_map, ins.a0, mod_name, fb.name)?
+                    let a1 = map_kbc_vreg(val_map, ins.a1, mod_name, fb.name)?
+                    discard kb.emit(
+                        ksdk.K_OP_ATOMIC_STORE,
+                        ksdk.K_FLAG_NONE,
+                        ksdk.K_TY_VOID,
+                        kbc_mem_order(ins.mem_ord),
+                        a0,
+                        a1,
+                        ksdk.MK_A0_A1_VID,
+                    )
+                }
+                KirInstKind.AtomicRmw => {
+                    let a0 = map_kbc_vreg(val_map, ins.a0, mod_name, fb.name)?
+                    let a1 = map_kbc_vreg(val_map, ins.a1, mod_name, fb.name)?
+                    kdst = kb.emit(
+                        kbc_atomic_rmw_op(ins.rmw_op),
+                        ksdk.K_FLAG_NONE,
+                        kty,
+                        kbc_mem_order(ins.mem_ord),
+                        a0,
+                        a1,
+                        ksdk.MK_A0_A1_VID,
+                    )
+                }
+                KirInstKind.AtomicCas => {
+                    return Err(
+                        P9Error.unsupported_op(
+                            mod_name,
+                            LineNo.first(),
+                            "atomic_cas",
+                            f"KBC v1 emit: `atomic_cas` in `@{fb.name}` is not yet supported by taut_kit.kova_sdk KbcBuilder (use --emit-kir)",
+                        )
+                    )
+                }
+                KirInstKind.Intrin => {
+                    let kargs = map_kbc_vreg_list(val_map, ins.args, mod_name, fb.name)?
+                    kdst = kb.emit_intrin(kbc_intrin_id(ins.intrin_op), kty, kargs)
+                }
+                KirInstKind.Call => {
+                    let callee_idx = match fn_idx_map.get(ins.sym) {
+                        Some(fidx) => fidx
+                        None => {
+                            return Err(
+                                P9Error.lower(
+                                    mod_name,
+                                    LineNo.first(),
+                                    fb.name,
+                                    f"KBC v1 emit: unresolved call callee `@{ins.sym}` in `@{fb.name}`",
+                                )
+                            )
+                        }
+                    }
+                    let kargs = map_kbc_vreg_list(val_map, ins.args, mod_name, fb.name)?
+                    kdst = kb.emit_call(callee_idx, kty, kargs)
+                }
+                KirInstKind.CallIndirect => {
+                    let fp = map_kbc_vreg(val_map, ins.a0, mod_name, fb.name)?
+                    let kargs = map_kbc_vreg_list(val_map, ins.args, mod_name, fb.name)?
+                    kdst = kb.emit_call_ind(fp, kty, kargs)
+                }
+            }
+
+            discard check_kb_errors(kb, mod_name, fb.name)?
+            if ins.dst.is_valid() {
+                let raw_dst = ins.dst.raw()
+                if raw_dst < 0 || raw_dst >= len(val_map) || kdst < 0 {
+                    return Err(
+                        P9Error.lower(
+                            mod_name,
+                            LineNo.first(),
+                            fb.name,
+                            f"KBC v1 emit: failed to bind SSA destination %v{raw_dst} in `@{fb.name}`",
+                        )
+                    )
+                }
+                val_map[raw_dst] = kdst
+            }
+            ii += 1
+        }
+
+        // Emit CFG basic-block terminator
+        let term = blk.term
+        match term.kind {
+            KirTermKind.Unterminated => {
+                if !has_rets {
+                    kb.emit_ret_void()
+                } else {
+                    kb.emit_unreach()
+                }
+            }
+            KirTermKind.Jmp => {
+                let tbb = map_kbc_bb(bb_map, term.bb0, mod_name, fb.name)?
+                kb.emit_jmp(tbb)
+            }
+            KirTermKind.Br => {
+                let cond = map_kbc_vreg(val_map, term.cond, mod_name, fb.name)?
+                let tbb = map_kbc_bb(bb_map, term.bb0, mod_name, fb.name)?
+                let fbb = map_kbc_bb(bb_map, term.bb1, mod_name, fb.name)?
+                kb.emit_br(cond, tbb, fbb)
+            }
+            KirTermKind.Ret => {
+                if len(term.args) == 0 {
+                    kb.emit_ret_void()
+                } else {
+                    let rvals = map_kbc_vreg_list(val_map, term.args, mod_name, fb.name)?
+                    kb.emit_ret_vals(rvals)
+                }
+            }
+            KirTermKind.Tailcall => {
+                let callee_idx = match fn_idx_map.get(term.sym) {
+                    Some(fidx) => fidx
+                    None => {
+                        return Err(
+                            P9Error.lower(
+                                mod_name,
+                                LineNo.first(),
+                                fb.name,
+                                f"KBC v1 emit: unresolved tailcall callee `@{term.sym}` in `@{fb.name}`",
+                            )
+                        )
+                    }
+                }
+                let targs = map_kbc_vreg_list(val_map, term.args, mod_name, fb.name)?
+                kb.emit_tailcall(callee_idx, targs)
+            }
+            KirTermKind.Trap => {
+                match kb.try_emit(ksdk.K_OP_TRAP, ksdk.K_FLAG_NONE, ksdk.K_TY_VOID, 0, term.code, 0, ksdk.MK_RAW) {
+                    Ok(_) => {}
+                    Err(e) => return Err(P9Error.lower(mod_name, LineNo.first(), fb.name, e))
+                }
+            }
+        }
+        discard check_kb_errors(kb, mod_name, fb.name)?
+        ri += 1
+    }
+
+    Ok(kb)
+}
+
+impl KirModuleBuilder {
+    /// Emit canonical binary Kova `.kbc` v1 directly from structured SSA IR via `taut_kit.kova_sdk`
+    /// with ZERO KIR text generation or re-parsing, failing closed on any unsupported construct.
+    pub pure fn emit_kbc(self) Result[Bytes, P9Error]
+        ensures match result {
+        Ok(_) => len(self.legacy_func_blocks) == 0
+        Err(_) => true
+    }
+    {
+        if len(self.legacy_func_blocks) > 0 {
+            return Err(
+                P9Error.lower(
+                    self.name,
+                    LineNo.first(),
+                    "",
+                    "KBC v1 emit: module contains legacy text-only function(s) without structured SSA IR",
+                )
+            )
+        }
+
+        var modb = ksdk.KbcModuleBuilder.new(self.name)
+        var data_idx_map = collections.Map[Text, Int].new()
+        var fn_idx_map = collections.Map[Text, Int].new()
+
+        // 1. Register static `.rodata` / `.data` / `.bss` blobs and their Abs64 relocations
+        var di = 0
+        while di < len(self.data_blobs) {
+            let db = self.data_blobs[di]
+            if db.align < 1 || db.align > 65535 {
+                return Err(
+                    P9Error.lower(
+                        self.name,
+                        LineNo.first(),
+                        db.name,
+                        f"KBC v1 emit: data blob `@{db.name}` alignment {db.align} outside 1..=65535",
+                    )
+                )
+            }
+            let blob_id = if db.is_bss {
+                if db.bss_size <= 0 {
+                    return Err(
+                        P9Error.lower(
+                            self.name,
+                            LineNo.first(),
+                            db.name,
+                            f"KBC v1 emit: BSS blob `@{db.name}` size {db.bss_size} must be > 0",
+                        )
+                    )
+                }
+                modb.add_bss(db.name, db.bss_size, db.align)
+            } else if db.is_rodata {
+                modb.add_rodata(db.name, db.bytes, db.align)
+            } else {
+                modb.add_mut_data(db.name, db.bytes, db.align)
+            }
+            data_idx_map.set(db.name, blob_id.index())
+
+            var ri = 0
+            while ri < len(db.relocs) {
+                let dr = db.relocs[ri]
+                let off = dr.offset.raw()
+                if off < 0 {
+                    return Err(
+                        P9Error.lower(
+                            self.name,
+                            LineNo.first(),
+                            db.name,
+                            f"KBC v1 emit: negative relocation offset {off} in blob `@{db.name}`",
+                        )
+                    )
+                }
+                match modb.add_data_reloc(blob_id, ksdk.KbcDataReloc.abs64(off, dr.target_sym, 0)) {
+                    Ok(_) => {}
+                    Err(e) => return Err(P9Error.lower(self.name, LineNo.first(), db.name, e))
+                }
+                ri += 1
+            }
+            di += 1
+        }
+
+        // 1b. Register unresolved external data refs as 64B BSS stubs (parity with `finish_sections`)
+        var xdi = 0
+        while xdi < len(self.ext_data_refs) {
+            let xsym = self.ext_data_refs[xdi]
+            if !self.blob_seen.contains(xsym) && !self.defined_seen.contains(xsym) && !self.extern_seen.contains(xsym) {
+                let xid = modb.add_bss(xsym, 64, 8)
+                data_idx_map.set(xsym, xid.index())
+            }
+            xdi += 1
+        }
+
+        // 2. Pre-assign deterministic KBC function indices (externs first, then defined functions)
+        var active_externs List[KirExternDecl] = []
+        var ei = 0
+        while ei < len(self.externs) {
+            let ex = self.externs[ei]
+            if !self.defined_seen.contains(ex.name) {
+                if ex.is_variadic {
+                    return Err(
+                        P9Error.unsupported_op(
+                            self.name,
+                            LineNo.first(),
+                            ex.name,
+                            f"KBC v1 emit: variadic extern `@{ex.name}` is not supported by taut_kit.kova_sdk KbcModuleBuilder",
+                        )
+                    )
+                }
+                fn_idx_map.set(ex.name, len(active_externs))
+                active_externs.push(ex)
+            }
+            ei += 1
+        }
+
+        let base_def_idx = len(active_externs)
+        var fi = 0
+        while fi < len(self.func_builders) {
+            fn_idx_map.set(self.func_builders[fi].name, base_def_idx + fi)
+            fi += 1
+        }
+
+        // 3. Emit extern function declarations
+        ei = 0
+        while ei < len(active_externs) {
+            let ex = active_externs[ei]
+            let cc = kbc_calling_conv(ex.cc, self.name, ex.name)?
+            let ext_fb = ksdk.KbcBuilder.new_extern(
+                ex.name,
+                kbc_ty_list(ex.param_tys),
+                kbc_ty_list(ex.ret_tys),
+            ).with_calling_conv(cc)
+            discard modb.add_func(ext_fb)
+            ei += 1
+        }
+
+        // 4. Lower every structured `KirFuncBuilder` directly to `taut_kit.kova_sdk.KbcBuilder`
+        fi = 0
+        while fi < len(self.func_builders) {
+            let kb = lower_func_to_kbc(self.func_builders[fi], self.name, fn_idx_map, data_idx_map)?
+            discard modb.add_func(kb)
+            fi += 1
+        }
+
+        // 5. Encode binary `.kbc` v1 wire bytes & verify header fail-closed
+        let kbc_bytes = match modb.encode() {
+            Ok(b) => b
+            Err(e) => return Err(P9Error.lower(self.name, LineNo.first(), "", f"KBC v1 encode failed: {e}"))
+        }
+        match ksdk.KbcHeaderInfo.validate(kbc_bytes) {
+            Ok(_) => Ok(kbc_bytes)
+            Err(e) => Err(P9Error.lower(self.name, LineNo.first(), "", f"KBC v1 header validation failed: {e}"))
+        }
+    }
+}
