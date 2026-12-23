@@ -61,24 +61,39 @@ impl KirTy {
 impl Arch {
     /// Bridge a `p9ir` target architecture + GOOS string to canonical `taut_kit.kova_sdk.TargetTriple`.
     @deny(wildcard_match)
-    pub pure fn to_kova_target(self, goos Text) Result[ksdk.TargetTriple, P9Error] {
+    pub pure fn to_kova_target(self, goos Text) Result[ksdk.TargetTriple, P9Error]
+        ensures match result {
+        Ok(_) => self != Arch.X86_32 && self != Arch.Arm32
+        Err(_) => true
+    }
+    {
+        if self == Arch.X86_32 || self == Arch.Arm32 {
+            return Err(
+                P9Error.lower(
+                    "",
+                    LineNo.first(),
+                    "",
+                    f"Kova TargetTriple does not define a 32-bit native target for `{self.goarch_name()}`",
+                )
+            )
+        }
         match self {
-            Arch.Arm64 => {
+            Arch.Arm64 => Ok(
                 if goos == "darwin" || goos == "macos" {
-                    Ok(ksdk.TargetTriple.macos_arm64())
+                    ksdk.TargetTriple.macos_arm64()
                 } else if goos == "windows" {
-                    Ok(ksdk.TargetTriple.windows_arm64())
+                    ksdk.TargetTriple.windows_arm64()
                 } else {
-                    Ok(ksdk.TargetTriple.linux_arm64())
+                    ksdk.TargetTriple.linux_arm64()
                 }
-            }
-            Arch.Amd64 => {
+            )
+            Arch.Amd64 => Ok(
                 if goos == "windows" {
-                    Ok(ksdk.TargetTriple.windows_x86_64())
+                    ksdk.TargetTriple.windows_x86_64()
                 } else {
-                    Ok(ksdk.TargetTriple.linux_x86_64())
+                    ksdk.TargetTriple.linux_x86_64()
                 }
-            }
+            )
             Arch.Riscv64 => Ok(ksdk.TargetTriple.linux_riscv64())
             Arch.Wasm => Ok(ksdk.TargetTriple.wasm32())
             Arch.X86_32 | Arch.Arm32 => Err(
@@ -231,7 +246,9 @@ pure fn kbc_ty_list(tys List[KirTy]) List[Int] {
 // 2. Iterative DFS Reverse Post-Order & Checked VReg/Block Mapping
 // =========================================================================
 
-pure fn compute_reachable_rpo(blocks List[KirBlock]) List[Int] {
+pure fn compute_reachable_rpo(blocks List[KirBlock]) List[Int]
+    ensures len(blocks) > 0 || len(result) == 0
+{
     let nb = len(blocks)
     if nb == 0 {
         return []
@@ -242,10 +259,17 @@ pure fn compute_reachable_rpo(blocks List[KirBlock]) List[Int] {
     visited[0] = true
     var post List[Int] = []
 
-    while len(stack_bb) > 0 {
+    while len(stack_bb) > 0 && len(stack_ci) == len(stack_bb)
+        invariant len(stack_bb) == len(stack_ci)
+    {
         let top = len(stack_bb) - 1
         let b = stack_bb[top]
         let ci = stack_ci[top]
+        if b < 0 || b >= nb || ci < 0 {
+            discard stack_bb.pop()
+            discard stack_ci.pop()
+            continue
+        }
         let succs = blocks[b].succs
         if ci < len(succs) {
             stack_ci[top] = ci + 1
@@ -264,7 +288,9 @@ pure fn compute_reachable_rpo(blocks List[KirBlock]) List[Int] {
 
     var rpo List[Int] = []
     var ri = len(post) - 1
-    while ri >= 0 {
+    while ri >= 0
+        invariant -1 <= ri && ri < len(post)
+    {
         rpo.push(post[ri])
         ri -= 1
     }
@@ -332,7 +358,22 @@ pure fn emit_kbc_const_int(
     imm Int,
     mod_name Text,
     fn_name Text
-) Result[Int, P9Error] {
+) Result[Int, P9Error]
+    ensures match result {
+    Ok(_) => ty == KirTy.I64 || ty == KirTy.I32 || ty == KirTy.I16 || ty == KirTy.I8 || ty == KirTy.I1
+    Err(_) => true
+}
+{
+    if ty != KirTy.I64 && ty != KirTy.I32 && ty != KirTy.I16 && ty != KirTy.I8 && ty != KirTy.I1 {
+        return Err(
+            P9Error.lower(
+                mod_name,
+                LineNo.first(),
+                fn_name,
+                f"KBC v1 emit: unsupported integer constant type `{ty.kir_name()}` in `@{fn_name}`",
+            )
+        )
+    }
     match ty {
         KirTy.I64 => Ok(kb.const_int(ksdk.K_TY_I64, imm.wrapping_as(UInt64)))
         KirTy.I32 => Ok(kb.const_int(ksdk.K_TY_I32, imm.wrapping_as(UInt64) & 0xFFFFFFFFu64))
@@ -360,7 +401,12 @@ pure fn lower_func_to_kbc(
     mod_name Text,
     fn_idx_map collections.Map[Text, Int],
     data_idx_map collections.Map[Text, Int]
-) Result[ksdk.KbcBuilder, P9Error] {
+) Result[ksdk.KbcBuilder, P9Error]
+    ensures match result {
+    Ok(_) => len(fb.build_errors) == 0
+    Err(_) => true
+}
+{
     if len(fb.build_errors) > 0 {
         return Err(P9Error.lower(mod_name, LineNo.first(), fb.name, fb.build_errors[0]))
     }
@@ -377,10 +423,18 @@ pure fn lower_func_to_kbc(
     let rpo = compute_reachable_rpo(fb.blocks)
     var bb_map = List.filled(nb, -1)
     if len(rpo) > 0 {
-        bb_map[rpo[0]] = 0
+        let entry_idx = rpo[0]
+        if entry_idx >= 0 && entry_idx < nb {
+            bb_map[entry_idx] = 0
+        }
         var ri = 1
-        while ri < len(rpo) {
-            bb_map[rpo[ri]] = kb.new_block()
+        while ri < len(rpo)
+            invariant 1 <= ri && ri <= len(rpo)
+        {
+            let bi = rpo[ri]
+            if bi >= 0 && bi < nb {
+                bb_map[bi] = kb.new_block()
+            }
             ri += 1
         }
     }
@@ -388,7 +442,9 @@ pure fn lower_func_to_kbc(
     let val_cap = if fb.next_val > 0 { fb.next_val } else { 1 }
     var val_map = List.filled(val_cap, -1)
     var pi = 0
-    while pi < len(fb.param_tys) {
+    while pi < len(fb.param_tys)
+        invariant 0 <= pi && pi <= len(fb.param_tys)
+    {
         if pi < len(val_map) {
             val_map[pi] = kb.param_vid(pi)
         }
@@ -398,7 +454,9 @@ pure fn lower_func_to_kbc(
     // Hoist all `stack_slot` declarations to the top of `bb0` (matching exact K_FLAG_NONE KIR semantics)
     kb.switch_to(0)
     var hi = 0
-    while hi < len(fb.hoisted_slots) {
+    while hi < len(fb.hoisted_slots)
+        invariant 0 <= hi && hi <= len(fb.hoisted_slots)
+    {
         let sl = fb.hoisted_slots[hi]
         let kvid = match kb.try_emit(
             ksdk.K_OP_STACK_SLOT,
@@ -422,13 +480,21 @@ pure fn lower_func_to_kbc(
 
     let has_rets = len(fb.ret_tys) > 0
     var ri = 0
-    while ri < len(rpo) {
+    while ri < len(rpo)
+        invariant 0 <= ri && ri <= len(rpo)
+    {
         let bi = rpo[ri]
+        if bi < 0 || bi >= nb {
+            ri += 1
+            continue
+        }
         let blk = fb.blocks[bi]
         kb.switch_to(bb_map[bi])
 
         var ii = 0
-        while ii < len(blk.insts) {
+        while ii < len(blk.insts)
+            invariant 0 <= ii && ii <= len(blk.insts)
+        {
             let ins = blk.insts[ii]
             let kty = ins.ty.to_kbc_tag()
             var kdst = -1
@@ -701,7 +767,12 @@ pure fn lower_func_to_kbc(
 impl KirModuleBuilder {
     /// Emit canonical binary Kova `.kbc` v1 directly from structured SSA IR via `taut_kit.kova_sdk`
     /// with ZERO KIR text generation or re-parsing, failing closed on any unsupported construct.
-    pub pure fn emit_kbc(self) Result[Bytes, P9Error] {
+    pub pure fn emit_kbc(self) Result[Bytes, P9Error]
+        ensures match result {
+        Ok(_) => len(self.legacy_func_blocks) == 0
+        Err(_) => true
+    }
+    {
         if len(self.legacy_func_blocks) > 0 {
             return Err(
                 P9Error.lower(

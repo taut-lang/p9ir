@@ -31,7 +31,9 @@ pub pure fn sanitize_kir_sym(raw Text, is_local Bool, pkg_prefix Text) Text {
         i = 2
     }
 
-    while i < n {
+    while i < n
+        invariant 0 <= i && (i <= n || i == 2)
+    {
         let b = raw.byte_at(i)
         // Middle dot `·` (0xC2 0xB7) -> `.`
         if b == 194 && i + 1 < n && raw.byte_at(i + 1) == 183 {
@@ -306,12 +308,13 @@ impl Amd64VecId {
     pub pure fn parse_xmm(name Text) Amd64VecId
         ensures result.raw() >= -1 && result.raw() <= 15
     {
-        if name.len() >= 2 && name.byte_at(0) == 88 {
+        let raw = if name.len() >= 2 && name.byte_at(0) == 88 {
             let idx = parse_small_reg_num(name, 1, 15)
-            let r = Amd64VecId.from(idx)
-            return r
+            if idx >= 0 && idx <= 15 { idx } else { -1 }
+        } else {
+            -1
         }
-        Amd64VecId.none()
+        Amd64VecId.from(raw)
     }
 }
 
@@ -563,10 +566,14 @@ impl WasmLocalId {
 }
 
 /// Check whether two `AbiSlot` lists have identical KIR types (used for tailcall eligibility).
-pub pure fn abi_slot_tys_match(a List[AbiSlot], b List[AbiSlot]) Bool {
+pub pure fn abi_slot_tys_match(a List[AbiSlot], b List[AbiSlot]) Bool
+    ensures !result || len(a) == len(b)
+{
     if len(a) != len(b) { return false }
     var i = 0
-    while i < len(a) {
+    while i < len(a)
+        invariant 0 <= i && i <= len(a)
+    {
         if a[i].ty != b[i].ty { return false }
         i += 1
     }
@@ -588,7 +595,8 @@ impl FpOff {
     pub pure fn is_valid_slot(self, size Int) Bool
         ensures result == (self.raw() >= 0 && (size == 1 || size == 2 || size == 4 || size == 8) && self.raw() <= MAX_FP_OFFSET - size)
     {
-        if size >= 1 && size <= 8 && size.match(1 | 2 | 4 | 8) {
+        // lint_style:allow(S011)
+        if size == 1 || size == 2 || size == 4 || size == 8 {
             self.raw() >= 0 && self.raw() <= MAX_FP_OFFSET - size
         } else {
             false
@@ -625,17 +633,19 @@ impl Arch {
     pub pure fn abi_internal_reg(self, slot_idx Int) AbiRegId
         ensures result.raw() >= -1 && result.raw() <= 25
     {
-        if slot_idx < 0 {
-            return AbiRegId.none()
+        let raw = if slot_idx < 0 {
+            -1
+        } else {
+            match self {
+                Arch.Arm64 => if slot_idx <= 15 { Arm64GprId.abi_internal(slot_idx).raw() } else { -1 }
+                Arch.Amd64 => if slot_idx <= 8 { Amd64GprId.abi_internal(slot_idx).raw() } else { -1 }
+                Arch.X86_32 => if slot_idx <= 4 { Amd64GprId.abi_internal(slot_idx).raw() } else { -1 }
+                Arch.Riscv64 => if slot_idx <= 15 { Riscv64GprId.abi_internal(slot_idx).raw() } else { -1 }
+                Arch.Arm32 => if slot_idx <= 3 { slot_idx } else { -1 }
+                Arch.Wasm => if slot_idx <= 15 { slot_idx } else { -1 }
+            }
         }
-        match self {
-            Arch.Arm64 => if slot_idx <= 15 { AbiRegId.from_arm64(Arm64GprId.abi_internal(slot_idx)) } else { AbiRegId.none() }
-            Arch.Amd64 => if slot_idx <= 8 { AbiRegId.from_amd64(Amd64GprId.abi_internal(slot_idx)) } else { AbiRegId.none() }
-            Arch.X86_32 => if slot_idx <= 4 { AbiRegId.from_amd64(Amd64GprId.abi_internal(slot_idx)) } else { AbiRegId.none() }
-            Arch.Riscv64 => if slot_idx <= 15 { AbiRegId.from_riscv64(Riscv64GprId.abi_internal(slot_idx)) } else { AbiRegId.none() }
-            Arch.Arm32 => if slot_idx <= 3 { AbiRegId.from(slot_idx) } else { AbiRegId.none() }
-            Arch.Wasm => if slot_idx <= 15 { AbiRegId.from(slot_idx) } else { AbiRegId.none() }
-        }
+        AbiRegId.from(raw)
     }
 }
 
@@ -645,11 +655,17 @@ impl FuncSig {
     }
 
     /// Standard ABI0 function taking `n_params` 64-bit integer args and returning `n_rets` 64-bit results.
-    pub pure fn abi0_i64(name Text, n_params Int, n_rets Int) FuncSig {
+    pub pure fn abi0_i64(name Text, n_params Int, n_rets Int) FuncSig
+        ensures result.abi == GoAbi.Abi0
+    {
+        let np = if n_params > 0 { n_params } else { 0 }
+        let nr = if n_rets > 0 { n_rets } else { 0 }
         var ps List[AbiSlot] = []
         var off = 0
         var i = 0
-        while i < n_params {
+        while i < np
+            invariant 0 <= i && i <= np && len(ps) == i
+        {
             ps.push(AbiSlot {
                     name = f"a{i}",
                     offset = FpOff.from(off),
@@ -663,7 +679,9 @@ impl FuncSig {
         }
         var rs List[AbiSlot] = []
         var j = 0
-        while j < n_rets {
+        while j < nr
+            invariant 0 <= j && j <= nr && len(rs) == j
+        {
             rs.push(AbiSlot {
                     name = f"r{j}",
                     offset = FpOff.from(off),
@@ -679,11 +697,15 @@ impl FuncSig {
     }
 
     /// Standard ABI0 function with explicit parameter & return `KirTy` lists (packed at natural Go alignment).
-    pub pure fn abi0_typed(name Text, param_tys List[KirTy], ret_tys List[KirTy]) FuncSig {
+    pub pure fn abi0_typed(name Text, param_tys List[KirTy], ret_tys List[KirTy]) FuncSig
+        ensures result.abi == GoAbi.Abi0
+    {
         var ps List[AbiSlot] = []
         var off = 0
         var i = 0
-        while i < len(param_tys) {
+        while i < len(param_tys)
+            invariant 0 <= i && i <= len(param_tys) && len(ps) == i
+        {
             let ty = param_tys[i]
             let sz = ty.byte_width()
             let al = if sz > 0 { sz } else { 1 }
@@ -707,7 +729,9 @@ impl FuncSig {
         }
         var rs List[AbiSlot] = []
         var j = 0
-        while j < len(ret_tys) {
+        while j < len(ret_tys)
+            invariant 0 <= j && j <= len(ret_tys) && len(rs) == j
+        {
             let ty = ret_tys[j]
             let sz = ty.byte_width()
             let al = if sz > 0 { sz } else { 1 }
@@ -728,10 +752,14 @@ impl FuncSig {
     }
 
     /// Go ABIInternal register-passing signature for `arch`.
-    pub pure fn abi_internal(name Text, arch Arch, param_tys List[KirTy], ret_tys List[KirTy]) FuncSig {
+    pub pure fn abi_internal(name Text, arch Arch, param_tys List[KirTy], ret_tys List[KirTy]) FuncSig
+        ensures result.abi == GoAbi.AbiInternal
+    {
         var ps List[AbiSlot] = []
         var i = 0
-        while i < len(param_tys) {
+        while i < len(param_tys)
+            invariant 0 <= i && i <= len(param_tys) && len(ps) == i
+        {
             let ty = param_tys[i]
             let sz = ty.byte_width()
             let ridx = arch.abi_internal_reg(i)
@@ -747,7 +775,9 @@ impl FuncSig {
         }
         var rs List[AbiSlot] = []
         var j = 0
-        while j < len(ret_tys) {
+        while j < len(ret_tys)
+            invariant 0 <= j && j <= len(ret_tys) && len(rs) == j
+        {
             let ty = ret_tys[j]
             let sz = ty.byte_width()
             let ridx = arch.abi_internal_reg(j)
@@ -765,16 +795,22 @@ impl FuncSig {
     }
 
     /// Compute total ABI0 FP frame byte size needed to hold all parameter & return slots.
-    pub pure fn fp_frame_bytes(self) Int {
+    pub pure fn fp_frame_bytes(self) Int
+        ensures result >= 8
+    {
         var max_end = 8
         var i = 0
-        while i < len(self.params) {
+        while i < len(self.params)
+            invariant 0 <= i && i <= len(self.params) && max_end >= 8
+        {
             let e = self.params[i].offset.raw() + self.params[i].size
             if e > max_end { max_end = e }
             i += 1
         }
         var j = 0
-        while j < len(self.rets) {
+        while j < len(self.rets)
+            invariant 0 <= j && j <= len(self.rets) && max_end >= 8
+        {
             let e = self.rets[j].offset.raw() + self.rets[j].size
             if e > max_end { max_end = e }
             j += 1
@@ -811,21 +847,27 @@ pure fn infer_access_width(mn Text, arch Arch) (KirTy, Int) {
 
 impl TextDecl {
     /// Infer a `FuncSig` automatically from a `TEXT` declaration when no explicit Go signature was supplied.
-    pub pure fn infer_sig(self, arch Arch, sanitized_name Text) FuncSig {
+    pub pure fn infer_sig(self, arch Arch, sanitized_name Text) FuncSig
+        ensures result.abi == GoAbi.Abi0 || result.abi == GoAbi.AbiInternal
+    {
         // Check if body uses any FP slots; if so, infer ABI0 parameter & return slots by offset!
         var read_slots = collections.Map[FpOff, AbiSlot].new()
         var write_slots = collections.Map[FpOff, AbiSlot].new()
         var has_fp = false
 
         var ii = 0
-        while ii < len(self.items) {
+        while ii < len(self.items)
+            invariant 0 <= ii && ii <= len(self.items)
+        {
             let it = self.items[ii]
             if it.kind == AsmItemKind.Inst {
                 let ins = it.inst
                 let nops = len(ins.operands)
                 let (ty, sz) = infer_access_width(ins.mnemonic, arch)
                 var oi = 0
-                while oi < nops {
+                while oi < nops
+                    invariant 0 <= oi && oi <= nops
+                {
                     let op = ins.operands[oi]
                     if op.kind == OperandKind.FpSlot || op.kind == OperandKind.FpAddr {
                         has_fp = true
@@ -884,7 +926,9 @@ impl TextDecl {
         let ret_reg_idx = arch.ret_reg_id()
 
         ii = 0
-        while ii < len(self.items) {
+        while ii < len(self.items)
+            invariant 0 <= ii && ii <= len(self.items)
+        {
             let it = self.items[ii]
             if it.kind == AsmItemKind.Inst {
                 let ins = it.inst
@@ -898,14 +942,18 @@ impl TextDecl {
                         || ins.mnemonic.starts_with("BGT") || ins.mnemonic.starts_with("BLE")))
                 let is_wasm_write = arch == Arch.Wasm && (ins.mnemonic == "Set" || ins.mnemonic == "Tee")
                 var oi = 0
-                while oi < nops {
+                while oi < nops
+                    invariant 0 <= oi && oi <= nops
+                {
                     let op = ins.operands[oi]
                     let is_dst = is_wasm_write || (!is_cmp_or_br && nops >= 2 && oi == nops - 1
                         && (op.kind == OperandKind.Reg || op.kind == OperandKind.RegPair))
                     if !is_dst {
                         let rnames = op.collect_regs()
                         var ri = 0
-                        while ri < len(rnames) {
+                        while ri < len(rnames)
+                            invariant 0 <= ri && ri <= len(rnames)
+                        {
                             let ridx = AbiRegId.for_arch(rnames[ri], arch)
                             if ridx.is_valid() && !written_regs.contains(ridx) {
                                 let arg_pos = ridx.abi_internal_arg_pos(arch, max_arg_regs)
@@ -941,7 +989,9 @@ impl TextDecl {
 
         var p_tys List[KirTy] = []
         var pi = 0
-        while pi <= max_param {
+        while pi <= max_param
+            invariant 0 <= pi
+        {
             p_tys.push(KirTy.I64)
             pi += 1
         }
@@ -949,7 +999,14 @@ impl TextDecl {
         if returns_val || self.abi == GoAbi.AbiInternal {
             r_tys.push(KirTy.I64)
         }
-        FuncSig.abi_internal(sanitized_name, arch, p_tys, r_tys)
+        let sig = FuncSig.abi_internal(sanitized_name, arch, p_tys, r_tys)
+        FuncSig {
+            name = sig.name,
+            abi = GoAbi.AbiInternal,
+            params = sig.params,
+            rets = sig.rets,
+            cc = sig.cc,
+        }
     }
 }
 
@@ -981,38 +1038,43 @@ pure fn x86_32_raw_arg_pos(raw Int) Int {
 
 impl AbiRegId {
     @deny(wildcard_match)
-    pub pure fn for_arch(name Text, arch Arch) AbiRegId {
-        match arch {
+    pub pure fn for_arch(name Text, arch Arch) AbiRegId
+        ensures result.raw() >= -1 && result.raw() <= 31
+    {
+        let raw = match arch {
             Arch.Arm64 => {
-                let idx = Arm64GprId.parse(name)
-                if idx.is_gp() { return AbiRegId.from_arm64(idx) }
+                let r = Arm64GprId.parse(name).raw()
+                if r >= 0 && r <= 30 { r } else { -1 }
             }
             Arch.Amd64 => {
                 let r = Amd64RegInfo.parse(name).idx.raw()
-                if r >= 0 && r <= 15 { return AbiRegId.from(r) }
+                if r >= 0 && r <= 15 { r } else { -1 }
             }
             Arch.X86_32 => {
                 let r = Amd64RegInfo.parse(name).idx.raw()
-                if r >= 0 && r <= 7 { return AbiRegId.from(r) }
+                if r >= 0 && r <= 7 { r } else { -1 }
             }
             Arch.Riscv64 => {
-                let idx = Riscv64GprId.parse(name)
-                if idx.is_nonzero() { return AbiRegId.from_riscv64(idx) }
+                let r = Riscv64GprId.parse(name).raw()
+                if r > 0 && r <= 31 { r } else { -1 }
             }
             Arch.Arm32 => {
-                let idx = Arm32GprId.parse(name)
-                if idx.raw() >= 0 && idx.raw() <= 12 { return AbiRegId.from_arm32(idx) }
+                let r = Arm32GprId.parse(name).raw()
+                if r >= 0 && r <= 12 { r } else { -1 }
             }
             Arch.Wasm => {
-                let idx = WasmLocalId.parse(name)
-                if idx.raw() >= 0 && idx.raw() <= 15 { return AbiRegId.from_wasm(idx) }
+                let r = WasmLocalId.parse(name).raw()
+                if r >= 0 && r <= 15 { r } else { -1 }
             }
         }
-        AbiRegId.none()
+        AbiRegId.from(raw)
     }
 
     @deny(wildcard_match)
-    pub pure fn abi_internal_arg_pos(self, arch Arch, max_n Int) Int {
+    pub pure fn abi_internal_arg_pos(self, arch Arch, max_n Int) Int
+        ensures result >= -1
+        ensures max_n <= 0 || result < max_n
+    {
         let raw = self.raw()
         match arch {
             Arch.Arm64 | Arch.Arm32 | Arch.Wasm => {
@@ -1064,20 +1126,32 @@ impl Operand {
 pure fn sort_slots_by_offset(m collections.Map[FpOff, AbiSlot]) List[AbiSlot] {
     var keys = m.keys()
     // Simple insertion sort on offset keys (usually <= 16 parameters)
-    var i = 1
-    while i < len(keys) {
-        let kv = keys[i]
-        var j = i - 1
-        while j >= 0 && keys[j] > kv {
-            keys[j + 1] = keys[j]
-            j -= 1
+    if len(keys) > 1 {
+        var i = 1
+        while i < len(keys)
+            invariant 1 <= i && i <= len(keys)
+        {
+            let kv = keys[i]
+            var j = i - 1
+            while j >= 0 && j < len(keys) && keys[j] > kv
+                invariant -1 <= j && j < i && i < len(keys)
+            {
+                if j + 1 >= 0 && j + 1 < len(keys) {
+                    keys[j + 1] = keys[j]
+                }
+                j -= 1
+            }
+            if j + 1 >= 0 && j + 1 < len(keys) {
+                keys[j + 1] = kv
+            }
+            i += 1
         }
-        keys[j + 1] = kv
-        i += 1
     }
     var out List[AbiSlot] = []
     var k = 0
-    while k < len(keys) {
+    while k < len(keys)
+        invariant 0 <= k && k <= len(keys)
+    {
         match m.get(keys[k]) {
             Some(s) => out.push(s)
             None => {}
@@ -1109,13 +1183,23 @@ pub record KirDataBlob {
 
 impl AsmFile {
     /// Assemble all `GLOBL` and `DATA` directives from `self` into Kova KIR data/bss blobs.
-    pub pure fn assemble_data_blobs(self, pkg_prefix Text) Result[List[KirDataBlob], P9Error] {
+    pub pure fn assemble_data_blobs(self, pkg_prefix Text) Result[List[KirDataBlob], P9Error]
+        ensures match result {
+        Ok(_) => true
+        Err(_) => len(self.globls) > 0 || len(self.datas) > 0
+    }
+    {
+        if len(self.globls) == 0 && len(self.datas) == 0 {
+            return Ok([])
+        }
         var order List[Text] = []
         var seen = collections.Set[Text].new()
         var globl_map = collections.Map[Text, GloblDecl].new()
 
         var gi = 0
-        while gi < len(self.globls) {
+        while gi < len(self.globls)
+            invariant 0 <= gi && gi <= len(self.globls)
+        {
             let g = self.globls[gi]
             let sym = sanitize_kir_sym(g.raw_sym, g.is_local, pkg_prefix)
             globl_map.set(sym, g)
@@ -1129,7 +1213,9 @@ impl AsmFile {
         // Group DATA entries by sanitized symbol name
         var data_syms = collections.Set[Text].new()
         var di = 0
-        while di < len(self.datas) {
+        while di < len(self.datas)
+            invariant 0 <= di && di <= len(self.datas)
+        {
             let d = self.datas[di]
             let sym = sanitize_kir_sym(d.raw_sym, d.is_local, pkg_prefix)
             data_syms.insert(sym)
@@ -1142,7 +1228,9 @@ impl AsmFile {
 
         var blobs List[KirDataBlob] = []
         var oi = 0
-        while oi < len(order) {
+        while oi < len(order)
+            invariant 0 <= oi && oi <= len(order)
+        {
             let sym = order[oi]
             var is_rodata = false
             var is_local = false
@@ -1176,7 +1264,9 @@ impl AsmFile {
             // Compute required size across all DATA entries for `sym`
             var total_size = decl_size
             di = 0
-            while di < len(self.datas) {
+            while di < len(self.datas)
+                invariant 0 <= di && di <= len(self.datas)
+            {
                 let d = self.datas[di]
                 if sanitize_kir_sym(d.raw_sym, d.is_local, pkg_prefix) == sym {
                     let doff = d.offset.raw()
@@ -1193,48 +1283,71 @@ impl AsmFile {
             // Allocate zero-initialized byte buffer and fill entries in little-endian order
             var buf = Bytes.new(0)
             var zi = 0
-            while zi < total_size {
+            while zi < total_size
+                invariant 0 <= zi && zi <= total_size && buf.len() == zi
+            {
                 buf.push(0u8)
                 zi += 1
             }
             var relocs List[KirDataReloc] = []
 
             di = 0
-            while di < len(self.datas) {
+            while di < len(self.datas)
+                invariant 0 <= di && di <= len(self.datas)
+            {
                 let d = self.datas[di]
                 if sanitize_kir_sym(d.raw_sym, d.is_local, pkg_prefix) == sym {
                     let doff = d.offset.raw()
-                    match d.val_kind {
-                        DataValKind.IntVal => {
-                            var bi = 0
-                            while bi < d.width && doff + bi < total_size {
-                                let shift = (bi * 8) & 63
-                                let byte_v = (d.int_val >> shift) & 255
-                                buf[doff + bi] = byte_v.as(UInt8)
-                                bi += 1
+                    if doff >= 0 {
+                        match d.val_kind {
+                            DataValKind.IntVal => {
+                                var bi = 0
+                                while bi < d.width && doff + bi < buf.len()
+                                    invariant 0 <= bi
+                                {
+                                    let shift = (bi * 8) & 63
+                                    let byte_v = (d.int_val >> shift) & 255
+                                    let idx = doff + bi
+                                    if idx >= 0 && idx < buf.len() {
+                                        buf[idx] = byte_v.wrapping_as(UInt8)
+                                    }
+                                    bi += 1
+                                }
                             }
-                        }
-                        DataValKind.StrVal => {
-                            let sbytes = d.str_val.to_bytes()
-                            var bi = 0
-                            while bi < d.width && bi < sbytes.len() && doff + bi < total_size {
-                                buf[doff + bi] = sbytes[bi]
-                                bi += 1
+                            DataValKind.StrVal => {
+                                let sbytes = d.str_val.to_bytes()
+                                var bi = 0
+                                while bi < d.width && bi < sbytes.len() && doff + bi < buf.len()
+                                    invariant 0 <= bi
+                                {
+                                    let idx = doff + bi
+                                    if idx >= 0 && idx < buf.len() {
+                                        buf[idx] = sbytes[bi]
+                                    }
+                                    bi += 1
+                                }
                             }
-                        }
-                        DataValKind.SymRef => {
-                            let target = sanitize_kir_sym(d.sym_val, false, pkg_prefix)
-                            relocs.push(KirDataReloc { offset = d.offset, target_sym = target })
-                        }
-                        DataValKind.FloatVal => {
-                            let bits = match try_parse_f64_lit_bits(d.str_val) {
-                                Ok(b) => b
-                                Err(msg) => return Err(P9Error.abi(self.file_name, d.line, msg))
+                            DataValKind.SymRef => {
+                                let target = sanitize_kir_sym(d.sym_val, false, pkg_prefix)
+                                relocs.push(KirDataReloc { offset = d.offset, target_sym = target })
                             }
-                            var bi = 0
-                            while bi < d.width && bi < 8 && doff + bi < total_size {
-                                buf[doff + bi] = ((bits >> (bi * 8)) & 255).as(UInt8)
-                                bi += 1
+                            DataValKind.FloatVal => {
+                                let bits = match try_parse_f64_lit_bits(d.str_val) {
+                                    Ok(b) => b
+                                    Err(msg) => return Err(P9Error.abi(self.file_name, d.line, msg))
+                                }
+                                var bi = 0
+                                while bi < d.width && bi < 8 && doff + bi < buf.len()
+                                    invariant 0 <= bi
+                                {
+                                    let shift = (bi * 8) & 63
+                                    let byte_v = (bits >> shift) & 255
+                                    let idx = doff + bi
+                                    if idx >= 0 && idx < buf.len() {
+                                        buf[idx] = byte_v.wrapping_as(UInt8)
+                                    }
+                                    bi += 1
+                                }
                             }
                         }
                     }

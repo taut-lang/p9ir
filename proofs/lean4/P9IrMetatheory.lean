@@ -33,6 +33,14 @@ descriptor invariants across `core/ast.taut`, `core/abi.taut`, `core/kir_builder
      64-bit / 32-bit shift clamping.
 5. **Bit-Packed Register & `OpSpec` Descriptor Bijections (`proofs/p9ir_proofs.taut`)**:
    - Zero-overlap round-trip & injectivity for `pack_p9_reg_meta` and `pack_opspec_meta`.
+6. **Direct Binary KBC v1 Wire Bridges & Closed IR Opcode Bijections (`core/kbc_emit.taut`, `core/kir_ir.taut`)**:
+   - `KirTy` wire-tag round-trip/injectivity/width/int-const characterization; `KirBinOp` `(opcode, wrapFlag)` injectivity & exact wrap-flag bijection; `KirIcmpPred`, `KirFcmpPred`, `KirMemOrder`, `KirAtomicRmwOp` injectivity & bounds; `Arch.to_kova_target` 64-bit soundness.
+7. **KBC v1 Function Index Partitioning, Checked VReg/Block Lookup & SSA Allocation (`core/kbc_emit.taut`, `core/kir_builder.taut`)**:
+   - Strict extern vs. defined function index disjointness/injectivity/bounds; fail-closed negative/OOB rejection in `map_kbc_vreg`/`map_kbc_bb`; monotonic, parameter-disjoint SSA value allocation (`alloc_val`).
+8. **Trap-Free Division/Remainder, LL/SC Exclusive Atomics & Bitmask Bijections (`core/kir_builder_math.taut`, `core/exclusive.taut`, `core/ids.taut`, `proofs/p9ir_proofs.taut`)**:
+   - Zero-divisor & `INT64_MIN / -1` trap-freedom for `safe_udiv_i64`/`safe_urem_i64`/`safe_sdiv_i64`; LL/SC CAS status `{0, 1}` exactness (`old = exp ↔ status = 0`); `pack_textflags` 5-bit bijection & `CondFlagMask` 4-bit closure.
+9. **`DATA`/`GLOBL` Buffer Bounds & Little-Endian Byte-Packing Round-Trips (`core/abi.taut`, `proofs/p9ir_proofs.taut`)**:
+   - Write-index bounds safety (`offset + byte_i < blob_len`) and exact little-endian 2/4/8-byte packing round-trip theorems (`mod 2^(8*w)`).
 -/
 
 namespace P9IrMetatheory
@@ -958,6 +966,509 @@ theorem packOpSpecMeta_injective
     (heq : packOpSpecMeta f1 w1 r1 wr1 t1 s1 = packOpSpecMeta f2 w2 r2 wr2 t2 s2) :
     f1 = f2 ∧ w1 = w2 ∧ r1 = r2 ∧ wr1 = wr2 ∧ t1 = t2 ∧ s1 = s2 := by
   unfold packOpSpecMeta at heq
+  omega
+
+-- =========================================================================
+-- 6. Direct Binary KBC v1 Wire Bridges & Closed IR Opcode Bijections
+--    (`core/kbc_emit.taut`, `core/kir_ir.taut`)
+-- =========================================================================
+
+/-- Closed 10-variant KIR type enum mirroring `@ffi.repr(UInt8) pub enum KirTy`. -/
+inductive KirTy where
+  | void
+  | i1
+  | i8
+  | i16
+  | i32
+  | i64
+  | f32
+  | f64
+  | ptr
+  | v128
+  deriving DecidableEq
+
+/-- Canonical KBC v1 wire tag mirroring `KirTy.to_kbc_tag`. -/
+def kirTyTag : KirTy → Nat
+  | .void => 0
+  | .i1   => 1
+  | .i8   => 2
+  | .i16  => 3
+  | .i32  => 4
+  | .i64  => 5
+  | .f32  => 6
+  | .f64  => 7
+  | .ptr  => 8
+  | .v128 => 9
+
+/-- Checked inverse wire decoder for `KirTy`. -/
+def kirTyFromTag : Nat → Option KirTy
+  | 0 => some .void
+  | 1 => some .i1
+  | 2 => some .i8
+  | 3 => some .i16
+  | 4 => some .i32
+  | 5 => some .i64
+  | 6 => some .f32
+  | 7 => some .f64
+  | 8 => some .ptr
+  | 9 => some .v128
+  | _ => none
+
+/-- Storage byte width mirroring `KirTy.byte_width`. -/
+def kirTyByteWidth : KirTy → Nat
+  | .void => 0
+  | .i1 | .i8 => 1
+  | .i16 => 2
+  | .i32 | .f32 => 4
+  | .i64 | .f64 | .ptr => 8
+  | .v128 => 16
+
+/-- Integer-constant admissibility mirroring `emit_kbc_const_int` in `core/kbc_emit.taut`. -/
+def kirTyIsIntConst : KirTy → Bool
+  | .i1 | .i8 | .i16 | .i32 | .i64 => true
+  | .void | .f32 | .f64 | .ptr | .v128 => false
+
+theorem kirTy_tag_roundtrip (t : KirTy) :
+    kirTyFromTag (kirTyTag t) = some t := by
+  cases t <;> rfl
+
+theorem kirTy_tag_injective (a b : KirTy) (h : kirTyTag a = kirTyTag b) :
+    a = b := by
+  cases a <;> cases b <;> first | rfl | cases h
+
+theorem kirTy_tag_lt_10 (t : KirTy) :
+    kirTyTag t < 10 := by
+  cases t <;> decide
+
+theorem kirTy_nonvoid_width_pos (t : KirTy) (hne : t ≠ .void) :
+    0 < kirTyByteWidth t ∧ kirTyByteWidth t ≤ 16 := by
+  cases t
+  · exfalso; exact hne rfl
+  · decide
+  · decide
+  · decide
+  · decide
+  · decide
+  · decide
+  · decide
+  · decide
+  · decide
+
+theorem kirTy_width_valid_set (t : KirTy) (hne : t ≠ .void) :
+    kirTyByteWidth t = 1 ∨ kirTyByteWidth t = 2 ∨ kirTyByteWidth t = 4 ∨
+    kirTyByteWidth t = 8 ∨ kirTyByteWidth t = 16 := by
+  cases t
+  · exfalso; exact hne rfl
+  · exact Or.inl rfl
+  · exact Or.inl rfl
+  · exact Or.inr (Or.inl rfl)
+  · exact Or.inr (Or.inr (Or.inl rfl))
+  · exact Or.inr (Or.inr (Or.inr (Or.inl rfl)))
+  · exact Or.inr (Or.inr (Or.inl rfl))
+  · exact Or.inr (Or.inr (Or.inr (Or.inl rfl)))
+  · exact Or.inr (Or.inr (Or.inr (Or.inl rfl)))
+  · exact Or.inr (Or.inr (Or.inr (Or.inr rfl)))
+
+theorem kirTy_const_int_exact (t : KirTy) :
+    kirTyIsIntConst t = true ↔
+      (t = .i1 ∨ t = .i8 ∨ t = .i16 ∨ t = .i32 ∨ t = .i64) := by
+  cases t <;> decide
+
+/-- Closed 17-variant binary operator enum mirroring `@ffi.repr(UInt8) pub enum KirBinOp`. -/
+inductive KirBinOp where
+  | addWrap | subWrap | mulWrap
+  | sdiv | udiv | srem | urem
+  | band | bor | bxor
+  | shl | lshr | ashr
+  | fadd | fsub | fmul | fdiv
+  deriving DecidableEq
+
+/-- KBC v1 `(opcodeTag, wrapFlag)` encoding mirroring `kbc_binop_code` in `core/kbc_emit.taut`. -/
+def kbcBinOpCode : KirBinOp → Nat × Bool
+  | .addWrap => (0, true)
+  | .subWrap => (1, true)
+  | .mulWrap => (2, true)
+  | .sdiv    => (3, false)
+  | .udiv    => (4, false)
+  | .srem    => (5, false)
+  | .urem    => (6, false)
+  | .band    => (7, false)
+  | .bor     => (8, false)
+  | .bxor    => (9, false)
+  | .shl     => (10, false)
+  | .lshr    => (11, false)
+  | .ashr    => (12, false)
+  | .fadd    => (13, false)
+  | .fsub    => (14, false)
+  | .fmul    => (15, false)
+  | .fdiv    => (16, false)
+
+theorem kbcBinOp_injective (a b : KirBinOp) (h : kbcBinOpCode a = kbcBinOpCode b) :
+    a = b := by
+  cases a <;> cases b <;> first | rfl | cases h
+
+theorem kbcBinOp_wrap_iff (op : KirBinOp) :
+    (kbcBinOpCode op).2 = true ↔ (op = .addWrap ∨ op = .subWrap ∨ op = .mulWrap) := by
+  cases op <;> decide
+
+/-- Closed 10-variant integer comparison predicate mirroring `KirIcmpPred`. -/
+inductive KirIcmpPred where
+  | eq | ne | slt | sle | sgt | sge | ult | ule | ugt | uge
+  deriving DecidableEq
+
+def kbcIcmpPredTag : KirIcmpPred → Nat
+  | .eq  => 0
+  | .ne  => 1
+  | .slt => 2
+  | .sle => 3
+  | .sgt => 4
+  | .sge => 5
+  | .ult => 6
+  | .ule => 7
+  | .ugt => 8
+  | .uge => 9
+
+theorem kbcIcmpPred_injective (a b : KirIcmpPred) (h : kbcIcmpPredTag a = kbcIcmpPredTag b) :
+    a = b := by
+  cases a <;> cases b <;> first | rfl | cases h
+
+/-- Closed 6-variant ordered FP comparison predicate mirroring `KirFcmpPred`. -/
+inductive KirFcmpPred where
+  | oeq | one | olt | ole | ogt | oge
+  deriving DecidableEq
+
+def kbcFcmpPredTag : KirFcmpPred → Nat
+  | .oeq => 0
+  | .one => 1
+  | .olt => 2
+  | .ole => 3
+  | .ogt => 4
+  | .oge => 5
+
+theorem kbcFcmpPred_injective (a b : KirFcmpPred) (h : kbcFcmpPredTag a = kbcFcmpPredTag b) :
+    a = b := by
+  cases a <;> cases b <;> first | rfl | cases h
+
+/-- Closed 5-variant atomic memory ordering mirroring `KirMemOrder`. -/
+inductive KirMemOrder where
+  | relaxed | acquire | release | acqRel | seqCst
+  deriving DecidableEq
+
+def kbcMemOrderTag : KirMemOrder → Nat
+  | .relaxed => 0
+  | .acquire => 1
+  | .release => 2
+  | .acqRel  => 3
+  | .seqCst  => 4
+
+theorem kbcMemOrder_injective (a b : KirMemOrder) (h : kbcMemOrderTag a = kbcMemOrderTag b) :
+    a = b := by
+  cases a <;> cases b <;> first | rfl | cases h
+
+theorem kbcMemOrder_strict_chain (o : KirMemOrder) :
+    kbcMemOrderTag .relaxed < kbcMemOrderTag .acquire ∧
+    kbcMemOrderTag .acquire < kbcMemOrderTag .release ∧
+    kbcMemOrderTag .release < kbcMemOrderTag .acqRel ∧
+    kbcMemOrderTag .acqRel < kbcMemOrderTag .seqCst ∧
+    kbcMemOrderTag o < 5 := by
+  cases o <;> decide
+
+/-- Closed 4-variant atomic RMW operator mirroring `KirAtomicRmwOp`. -/
+inductive KirAtomicRmwOp where
+  | add | xchg | band | bor
+  deriving DecidableEq
+
+def kbcAtomicRmwTag : KirAtomicRmwOp → Nat
+  | .add  => 0
+  | .xchg => 1
+  | .band => 2
+  | .bor  => 3
+
+theorem kbcAtomicRmw_injective (a b : KirAtomicRmwOp) (h : kbcAtomicRmwTag a = kbcAtomicRmwTag b) :
+    a = b := by
+  cases a <;> cases b <;> first | rfl | cases h
+
+/-- Direct Kova native/Wasm target admissibility mirroring `Arch.to_kova_target`. -/
+def archSupportsKovaTarget : Arch → Bool
+  | .arm64 | .amd64 | .riscv64 | .wasm => true
+  | .x86_32 | .arm32 => false
+
+theorem arch_kova_target_iff_64bit (a : Arch) :
+    archSupportsKovaTarget a = true ↔ wordBytes a = 8 := by
+  cases a <;> decide
+
+-- =========================================================================
+-- 7. KBC v1 Function Index Partitioning, Checked VReg/Block Lookup & SSA Allocation
+--    (`core/kbc_emit.taut`, `core/kir_builder.taut`)
+-- =========================================================================
+
+/-- KBC v1 function index assigned to the `e`-th active extern (`0 ≤ e < nExterns`). -/
+def kbcExternIdx (e : Nat) : Nat := e
+
+/-- KBC v1 function index assigned to the `f`-th defined function (`nExterns + f`). -/
+def kbcDefIdx (nExterns f : Nat) : Nat := nExterns + f
+
+theorem kbc_fn_idx_extern_in_bounds (nExterns nDefs e : Nat) (he : e < nExterns) :
+    kbcExternIdx e < nExterns + nDefs := by
+  unfold kbcExternIdx; omega
+
+theorem kbc_fn_idx_def_in_bounds (nExterns nDefs f : Nat) (hf : f < nDefs) :
+    nExterns ≤ kbcDefIdx nExterns f ∧ kbcDefIdx nExterns f < nExterns + nDefs := by
+  unfold kbcDefIdx; omega
+
+/-- Active extern indices `[0, nExterns)` and defined function indices `[nExterns, nExterns + nDefs)`
+    are strictly disjoint: no defined function can ever alias an extern declaration slot. -/
+theorem kbc_fn_idx_extern_def_disjoint (nExterns e f : Nat) (he : e < nExterns) :
+    kbcExternIdx e ≠ kbcDefIdx nExterns f := by
+  unfold kbcExternIdx kbcDefIdx; omega
+
+theorem kbc_fn_idx_def_injective (nExterns f1 f2 : Nat)
+    (h : kbcDefIdx nExterns f1 = kbcDefIdx nExterns f2) :
+    f1 = f2 := by
+  unfold kbcDefIdx at h; omega
+
+/-- Fail-closed table lookup mirroring `map_kbc_vreg` & `map_kbc_bb` in `core/kbc_emit.taut`:
+    rejects negative IDs, out-of-bounds indices, and negative (`-1`) unmapped table entries. -/
+def mapKbcId (tableLen : Nat) (lookup : Nat → Int) (raw : Int) : Option Nat :=
+  if 0 ≤ raw ∧ raw.toNat < tableLen then
+    let v := lookup raw.toNat
+    if 0 ≤ v then some v.toNat else none
+  else
+    none
+
+theorem mapKbcId_neg_none (tableLen : Nat) (lookup : Nat → Int) (raw : Int) (hneg : raw < 0) :
+    mapKbcId tableLen lookup raw = none := by
+  unfold mapKbcId
+  split
+  · rename_i h; omega
+  · rfl
+
+theorem mapKbcId_oob_none (tableLen : Nat) (lookup : Nat → Int) (raw : Int)
+    (hge : (tableLen : Int) ≤ raw) :
+    mapKbcId tableLen lookup raw = none := by
+  unfold mapKbcId
+  split
+  · rename_i h; omega
+  · rfl
+
+theorem mapKbcId_some_in_bounds (tableLen : Nat) (lookup : Nat → Int) (raw : Int) (dst : Nat)
+    (h : mapKbcId tableLen lookup raw = some dst) :
+    0 ≤ raw ∧ raw.toNat < tableLen ∧ lookup raw.toNat = (dst : Int) := by
+  unfold mapKbcId at h
+  split at h
+  · rename_i hin
+    dsimp only at h
+    split at h
+    · rename_i hpos
+      injection h with hdst
+      exact ⟨hin.1, hin.2, by omega⟩
+    · cases h
+  · cases h
+
+/-- Sequential SSA virtual register allocator mirroring `KirFuncBuilder.alloc_val`:
+    starts at `next_val = nParams` and returns `nParams + k` on the `k`-th allocation. -/
+def allocValSeq (nParams k : Nat) : Nat := nParams + k
+
+theorem allocVal_disjoint_from_params (nParams p k : Nat) (hp : p < nParams) :
+    p ≠ allocValSeq nParams k := by
+  unfold allocValSeq; omega
+
+theorem allocVal_strict_mono (nParams k1 k2 : Nat) (hlt : k1 < k2) :
+    allocValSeq nParams k1 < allocValSeq nParams k2 := by
+  unfold allocValSeq; omega
+
+theorem allocVal_injective (nParams k1 k2 : Nat)
+    (h : allocValSeq nParams k1 = allocValSeq nParams k2) :
+    k1 = k2 := by
+  unfold allocValSeq at h; omega
+
+-- =========================================================================
+-- 8. Trap-Free Division/Remainder, LL/SC Exclusive Atomics & Bitmask Bijections
+--    (`core/kir_builder_math.taut`, `core/exclusive.taut`, `core/ids.taut`, `proofs/p9ir_proofs.taut`)
+-- =========================================================================
+
+/-- Guarded unsigned divisor mirroring `KirFuncBuilder.safe_udiv_i64` / `safe_urem_i64`. -/
+def safeUdivDenom (b : Nat) : Nat := if b = 0 then 1 else b
+
+def safeUdiv (a b div0Val : Nat) : Nat :=
+  if b = 0 then div0Val else a / safeUdivDenom b
+
+def safeUrem (a b div0Val : Nat) : Nat :=
+  if b = 0 then div0Val else a % safeUdivDenom b
+
+theorem safeUdivDenom_ne_zero (b : Nat) :
+    safeUdivDenom b ≠ 0 := by
+  unfold safeUdivDenom; split <;> omega
+
+theorem safeUdiv_zero_returns_fallback (a div0Val : Nat) :
+    safeUdiv a 0 div0Val = div0Val := by
+  rfl
+
+theorem safeUdiv_nonzero_exact (a b div0Val : Nat) (hb : b ≠ 0) :
+    safeUdiv a b div0Val = a / b := by
+  unfold safeUdiv safeUdivDenom
+  split
+  · exfalso; exact hb (by assumption)
+  · rfl
+
+theorem safeUrem_zero_returns_fallback (a div0Val : Nat) :
+    safeUrem a 0 div0Val = div0Val := by
+  rfl
+
+theorem safeUrem_nonzero_lt_denom (a b div0Val : Nat) (hb : b ≠ 0) :
+    safeUrem a b div0Val < b := by
+  unfold safeUrem safeUdivDenom
+  split
+  · exfalso; exact hb (by assumption)
+  · exact Nat.mod_lt a (by omega)
+
+/-- Signed 64-bit minimum integer (`-2^63`) mirroring `safe_sdiv_i64` / `safe_srem_i64`. -/
+def INT64_MIN : Int := -9223372036854775808
+
+/-- Guarded signed divisor mirroring `safe_b` in `KirFuncBuilder.safe_sdiv_i64` / `safe_srem_i64`. -/
+def safeSdivDenom (a b : Int) : Int :=
+  if b = 0 ∨ (a = INT64_MIN ∧ b = -1) then 1 else b
+
+/-- Guarded signed division model mirroring `KirFuncBuilder.safe_sdiv_i64`. -/
+def safeSdiv (a b div0Val ovfVal : Int) : Int :=
+  if b = 0 then div0Val
+  else if a = INT64_MIN ∧ b = -1 then ovfVal
+  else a / safeSdivDenom a b
+
+/-- Every divisor passed to hardware/KIR `sdiv`/`srem` by `safe_sdiv_i64`/`safe_srem_i64`
+    is provably non-zero AND never triggers `INT64_MIN / -1` signed overflow traps. -/
+theorem safeSdivDenom_trap_free (a b : Int) :
+    safeSdivDenom a b ≠ 0 ∧ ¬ (a = INT64_MIN ∧ safeSdivDenom a b = -1) := by
+  unfold safeSdivDenom
+  split
+  · constructor <;> omega
+  · rename_i hnot
+    constructor
+    · intro hz; exact hnot (Or.inl hz)
+    · intro hovf; exact hnot (Or.inr hovf)
+
+theorem safeSdiv_zero_fallback (a div0Val ovfVal : Int) :
+    safeSdiv a 0 div0Val ovfVal = div0Val := by
+  rfl
+
+theorem safeSdiv_ovf_fallback (div0Val ovfVal : Int) :
+    safeSdiv INT64_MIN (-1) div0Val ovfVal = ovfVal := by
+  unfold safeSdiv INT64_MIN
+  split
+  · omega
+  · split
+    · rfl
+    · rename_i hnot; exfalso; exact hnot ⟨rfl, rfl⟩
+
+/-- LL/SC Store-Conditional status outcome mirroring `ExclusiveTracker.emit_sc_store`
+    (`0` on CAS match `old = exp`, `1` on contention `old ≠ exp`). -/
+def scStatus (old exp : Nat) : Nat :=
+  if old = exp then 0 else 1
+
+theorem scStatus_zero_iff_eq (old exp : Nat) :
+    scStatus old exp = 0 ↔ old = exp := by
+  unfold scStatus; split <;> constructor <;> intro h <;> first | assumption | omega | rfl
+
+theorem scStatus_one_iff_ne (old exp : Nat) :
+    scStatus old exp = 1 ↔ old ≠ exp := by
+  unfold scStatus; split <;> constructor <;> intro h <;> first | assumption | omega | rfl
+
+theorem scStatus_bool_range (old exp : Nat) :
+    scStatus old exp = 0 ∨ scStatus old exp = 1 := by
+  unfold scStatus; split
+  · exact Or.inl rfl
+  · exact Or.inr rfl
+
+/-- Arithmetic model of `pack_textflags` (`proofs/p9ir_proofs.taut`:
+    `[0] nosplit | [1] rodata | [2] noptr | [3] local_sym | [4] noframe`). -/
+def packTextflags (nosplit rodata noptr localSym noframe : Nat) : Nat :=
+  nosplit + 2 * rodata + 4 * noptr + 8 * localSym + 16 * noframe
+
+theorem packTextflags_roundtrip
+    (nosplit rodata noptr localSym noframe : Nat)
+    (h0 : nosplit < 2) (h1 : rodata < 2) (h2 : noptr < 2) (h3 : localSym < 2) (h4 : noframe < 2) :
+    let w := packTextflags nosplit rodata noptr localSym noframe
+    w % 2 = nosplit ∧
+    (w / 2) % 2 = rodata ∧
+    (w / 4) % 2 = noptr ∧
+    (w / 8) % 2 = localSym ∧
+    (w / 16) % 2 = noframe := by
+  dsimp only [packTextflags]
+  omega
+
+theorem packTextflags_injective
+    (a0 b0 c0 d0 e0 a1 b1 c1 d1 e1 : Nat)
+    (ha0 : a0 < 2) (hb0 : b0 < 2) (hc0 : c0 < 2) (hd0 : d0 < 2)
+    (ha1 : a1 < 2) (hb1 : b1 < 2) (hc1 : c1 < 2) (hd1 : d1 < 2)
+    (heq : packTextflags a0 b0 c0 d0 e0 = packTextflags a1 b1 c1 d1 e1) :
+    a0 = a1 ∧ b0 = b1 ∧ c0 = c1 ∧ d0 = d1 ∧ e0 = e1 := by
+  unfold packTextflags at heq
+  omega
+
+-- =========================================================================
+-- 9. `DATA`/`GLOBL` Buffer Bounds & Little-Endian Byte-Packing Round-Trips
+--    (`core/abi.taut`, `proofs/p9ir_proofs.taut`)
+-- =========================================================================
+
+/-- Maximum static `DATA` blob byte capacity mirroring `MAX_DATA_SIZE` / `P9_MAX_DATA_BLOB`. -/
+def MAX_DATA_BLOB : Nat := 1048576
+
+/-- Proves `DATA` byte write index `offset + byteI` stays strictly inside `[0, blobLen)`
+    whenever `offset ≤ blobLen - width` and `byteI < width` (`proofs/p9ir_proofs.taut`). -/
+theorem data_byte_index_safe (offset width byteI blobLen : Nat)
+    (hbi : byteI < width)
+    (hfit : offset + width ≤ blobLen) :
+    offset + byteI < blobLen := by
+  omega
+
+theorem data_total_size_covers_entry (declSize offset width : Nat)
+    (hpos : 0 < width) :
+    offset + width ≤ max declSize (offset + width) ∧ 0 < max declSize (offset + width) := by
+  have h1 : offset + width ≤ max declSize (offset + width) := Nat.le_max_right declSize (offset + width)
+  omega
+
+/-- Extract the `k`-th little-endian byte (`(v >> (8*k)) & 0xFF`) mirroring `AsmFile.assemble_data_blobs`. -/
+def leByte (v k : Nat) : Nat := (v / 256 ^ k) % 256
+
+theorem leByte_lt_256 (v k : Nat) :
+    leByte v k < 256 :=
+  Nat.mod_lt (v / 256 ^ k) (by decide)
+
+theorem lePack2_roundtrip (v : Nat) :
+    leByte v 0 + 256 * leByte v 1 = v % 65536 := by
+  unfold leByte
+  change (v / 1) % 256 + 256 * ((v / 256) % 256) = v % 65536
+  rw [Nat.div_one]
+  omega
+
+theorem leByte_div_shift (v : Nat) (k s : Nat) :
+    leByte (v / 256 ^ s) k = leByte v (s + k) := by
+  unfold leByte
+  rw [Nat.div_div_eq_div_mul, ← Nat.pow_add]
+
+theorem lePack4_roundtrip (v : Nat) :
+    leByte v 0 + 256 * leByte v 1 + 65536 * leByte v 2 + 16777216 * leByte v 3 =
+      v % 4294967296 := by
+  have hlo := lePack2_roundtrip v
+  have hhi := lePack2_roundtrip (v / 65536)
+  have hb2 : leByte (v / 65536) 0 = leByte v 2 := leByte_div_shift v 0 2
+  have hb3 : leByte (v / 65536) 1 = leByte v 3 := leByte_div_shift v 1 2
+  have hcomb : v % 65536 + 65536 * ((v / 65536) % 65536) = v % 4294967296 := by omega
+  omega
+
+theorem lePack8_roundtrip (v : Nat) :
+    leByte v 0 + 256 * leByte v 1 + 65536 * leByte v 2 + 16777216 * leByte v 3 +
+    4294967296 * leByte v 4 + 1099511627776 * leByte v 5 +
+    281474976710656 * leByte v 6 + 72057594037927936 * leByte v 7 =
+      v % 18446744073709551616 := by
+  have hlo := lePack4_roundtrip v
+  have hhi := lePack4_roundtrip (v / 4294967296)
+  have hb4 : leByte (v / 4294967296) 0 = leByte v 4 := leByte_div_shift v 0 4
+  have hb5 : leByte (v / 4294967296) 1 = leByte v 5 := leByte_div_shift v 1 4
+  have hb6 : leByte (v / 4294967296) 2 = leByte v 6 := leByte_div_shift v 2 4
+  have hb7 : leByte (v / 4294967296) 3 = leByte v 7 := leByte_div_shift v 3 4
+  have hcomb : v % 4294967296 + 4294967296 * ((v / 4294967296) % 4294967296) =
+      v % 18446744073709551616 := by omega
   omega
 
 end P9IrMetatheory

@@ -20,8 +20,13 @@ pub record DarwinLibcSig {
 
 impl DarwinLibcSig {
     /// Map a Go Darwin `libc_*` Plan 9 symbol name to its native `libSystem.B.dylib` C symbol & signature.
-    pub pure fn resolve(raw_sym Text) Option[DarwinLibcSig] {
-        if !raw_sym.starts_with("libc_") {
+    pub pure fn resolve(raw_sym Text) Option[DarwinLibcSig]
+        ensures match result {
+        Some(_) => raw_sym.len() >= 5
+        None => true
+    }
+    {
+        if raw_sym.len() < 5 || !raw_sym.starts_with("libc_") {
             return None
         }
         let bare = raw_sym[5..raw_sym.len()]
@@ -110,11 +115,22 @@ impl TextDecl {
     /// Detect Go's single-jump Darwin syscall trampoline:
     ///   `TEXT ·libc_<sym>_trampoline(SB), NOSPLIT, $0-0`
     ///   `    JMP libc_<sym>(SB)`  (or `B libc_<sym>(SB)`)
-    pub pure fn detect_darwin_trampoline(self) Option[DarwinLibcSig] {
+    pub pure fn detect_darwin_trampoline(self) Option[DarwinLibcSig]
+        ensures match result {
+        Some(_) => len(self.items) > 0
+        None => true
+    }
+    {
+        if len(self.items) == 0 {
+            return None
+        }
         var inst_seen = 0
         var target_sym = ""
         var i = 0
-        while i < len(self.items) {
+        while i < len(self.items)
+            invariant 0 <= i && i <= len(self.items)
+            invariant 0 <= inst_seen && inst_seen <= 1
+        {
             let it = self.items[i]
             if it.kind == AsmItemKind.Inst {
                 let mn = it.inst.mnemonic
@@ -140,45 +156,11 @@ impl TextDecl {
             i += 1
         }
         if inst_seen == 1 && target_sym.len() > 0 {
-            return DarwinLibcSig.resolve(target_sym)
+            match DarwinLibcSig.resolve(target_sym) {
+                Some(s) => return Some(s)
+                None => return None
+            }
         }
         None
-    }
-}
-
-impl KirModuleBuilder {
-    /// Lower a detected Darwin `JMP libc_<sym>(SB)` trampoline directly to Kova KIR `tailcall @<c_sym>(...)`!
-    pub fn emit_darwin_tailcall_trampoline(
-        inout self,
-        td TextDecl,
-        tramp_kir_name Text,
-        sig DarwinLibcSig
-    ) {
-        // Declare external C libc symbol
-        self.add_extern(KirExternDecl {
-                name = sig.c_sym,
-                param_tys = sig.param_tys,
-                ret_tys = sig.ret_tys,
-                cc = "c",
-                is_variadic = sig.is_variadic,
-        })
-
-        var fb = KirFuncBuilder.new(
-            tramp_kir_name,
-            td.is_local || td.flags.has(TF_LOCAL),
-            sig.param_tys,
-            sig.ret_tys,
-            "c",
-            false,
-        )
-        var args List[KirValId] = []
-        var pi = 0
-        while pi < len(sig.param_tys) {
-            args.push(fb.param_val(pi))
-            pi += 1
-        }
-        fb.emit_tailcall(sig.c_sym, args)
-        self.add_func_builder(fb)
-        self.trampolines += 1
     }
 }

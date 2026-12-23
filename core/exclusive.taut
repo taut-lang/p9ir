@@ -17,7 +17,9 @@ pub record ExclusiveTracker {
 }
 
 impl ExclusiveTracker {
-    pub fn init(inout fb KirFuncBuilder) ExclusiveTracker {
+    pub fn init(inout fb KirFuncBuilder) ExclusiveTracker
+        ensures result.addr_slot.raw() >= -1 && result.val_slot.raw() >= -1 && result.val_hi_slot.raw() >= -1
+    {
         ExclusiveTracker {
             addr_slot = fb.alloc_slot(8, 8),
             val_slot = fb.alloc_slot(8, 8),
@@ -28,7 +30,9 @@ impl ExclusiveTracker {
     /// Lower a scalar Load-Linked (`LDAXR*`, `LDREX*`, `LRW`, `LRD`):
     /// performs an acquire `atomic_load` of `width` bytes, records `(addr, val)` in the
     /// exclusive reservation slots, and returns the loaded i64 value.
-    pub fn emit_ll_load(inout self, inout fb KirFuncBuilder, addr_i64 KirValId, width Int, is_signed Bool) KirValId {
+    pub fn emit_ll_load(inout self, inout fb KirFuncBuilder, addr_i64 KirValId, width Int, is_signed Bool) KirValId
+        ensures result.raw() >= -1
+    {
         let raw = fb.atomic_load_i64(addr_i64, width, "acquire")
         fb.store_slot_i64(self.addr_slot, addr_i64)
         fb.store_slot_i64(self.val_slot, raw)
@@ -52,7 +56,9 @@ impl ExclusiveTracker {
         addr_i64 KirValId,
         new_val_i64 KirValId,
         width Int
-    ) KirValId {
+    ) KirValId
+        ensures result.raw() >= -1
+    {
         let exp_raw = fb.load_slot_i64(self.val_slot)
         let old = fb.atomic_cas_i64(addr_i64, exp_raw, new_val_i64, width, "acq_rel")
         let exp_cmp = match width {
@@ -68,7 +74,9 @@ impl ExclusiveTracker {
 
     /// Lower ARM32 64-bit Load-Exclusive Doubleword (`LDREXD (addr), Rn` -> `(lo32, hi32)`):
     /// performs an 8-byte acquire `atomic_load`, records the 64-bit reservation, and returns `(lo32, hi32)`.
-    pub fn emit_ll_load64_pair(inout self, inout fb KirFuncBuilder, addr_i64 KirValId) (KirValId, KirValId) {
+    pub fn emit_ll_load64_pair(inout self, inout fb KirFuncBuilder, addr_i64 KirValId) (KirValId, KirValId)
+        ensures result.0.raw() >= -1 && result.1.raw() >= -1
+    {
         let raw64 = fb.atomic_load_i64(addr_i64, 8, "acquire")
         fb.store_slot_i64(self.addr_slot, addr_i64)
         fb.store_slot_i64(self.val_slot, raw64)
@@ -86,7 +94,9 @@ impl ExclusiveTracker {
         addr_i64 KirValId,
         lo32 KirValId,
         hi32 KirValId
-    ) KirValId {
+    ) KirValId
+        ensures result.raw() >= -1
+    {
         let exp64 = fb.load_slot_i64(self.val_slot)
         let v_e0 = fb.zext32_i64(lo32)
         let v_e1 = fb.zext32_i64(hi32)

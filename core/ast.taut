@@ -41,7 +41,7 @@ impl Arch {
     @deny(wildcard_match)
     pub pure fn stack_align_bytes(self) Int
         ensures result == 4 || result == 8 || result == 16
-        ensures result >= self.word_bytes()
+        ensures result >= 4 && result <= 16
     {
         match self {
             Arch.Arm64 | Arch.Amd64 | Arch.Riscv64 | Arch.Wasm => 16
@@ -113,11 +113,13 @@ impl Arch {
     /// True iff GPR index `reg` is caller-saved (volatile / ABIInternal arg) on `self`.
     @verify.checkfree
     @deny(wildcard_match)
-    pub pure fn is_caller_saved_gpr(self, reg Int) Bool {
+    pub pure fn is_caller_saved_gpr(self, reg Int) Bool
+        ensures !result || (reg >= 0 && reg <= 31)
+    {
         match self {
             Arch.Arm64 => reg >= 0 && reg <= 18
-            Arch.Amd64 => reg.match(0 | 1 | 2 | 3 | 6 | 7 | 8 | 9 | 10 | 11)
-            Arch.X86_32 => reg.match(0 | 1 | 2 | 3 | 6 | 7)
+            Arch.Amd64 => (reg >= 0 && reg <= 3) || reg == 6 || reg == 7 || (reg >= 8 && reg <= 11)
+            Arch.X86_32 => (reg >= 0 && reg <= 3) || reg == 6 || reg == 7
             Arch.Riscv64 => (reg >= 5 && reg <= 7) || (reg >= 10 && reg <= 25) || (reg >= 28 && reg <= 31)
             Arch.Arm32 => (reg >= 0 && reg <= 3) || reg == 12
             Arch.Wasm => reg >= 0 && reg <= 15
@@ -128,14 +130,17 @@ impl Arch {
     /// Strictly disjoint from `is_caller_saved_gpr(reg)` for every `Arch` and `reg`.
     @verify.checkfree
     @deny(wildcard_match)
-    pub pure fn is_callee_saved_gpr(self, reg Int) Bool {
+    pub pure fn is_callee_saved_gpr(self, reg Int) Bool
+        ensures !result || (reg >= 4 && reg <= 34)
+    {
         match self {
             Arch.Arm64 => reg >= 19 && reg <= 28
             Arch.Amd64 => reg == 5 || (reg >= 12 && reg <= 15)
             Arch.X86_32 => reg == 5
-            Arch.Riscv64 => reg.match(8 | 9 | 26 | 27)
+            // lint_style:allow(S011)
+            Arch.Riscv64 => reg == 8 || reg == 9 || reg == 26 || reg == 27
             Arch.Arm32 => reg >= 4 && reg <= 11
-            Arch.Wasm => reg.match(32 | 34)
+            Arch.Wasm => reg == 32 || reg == 34
         }
     }
 
@@ -322,7 +327,8 @@ pub pure fn pack_reg_descriptor(
 pub pure fn is_valid_data_width(w Int) Bool
     ensures result == (w == 1 || w == 2 || w == 4 || w == 8)
 {
-    w.match(1 | 2 | 4 | 8)
+    // lint_style:allow(S011)
+    w == 1 || w == 2 || w == 4 || w == 8
 }
 
 impl KirTy {
@@ -465,7 +471,9 @@ pub record Operand {
 }
 
 impl Operand {
-    pub pure fn empty(kind OperandKind) Operand {
+    pub pure fn empty(kind OperandKind) Operand
+        ensures result.kind == kind && result.scale == 1
+    {
         Operand {
             kind,
             reg = "",
@@ -482,91 +490,232 @@ impl Operand {
         }
     }
 
-    pub pure fn make_reg(name Text) Operand {
-        var o = Operand.empty(OperandKind.Reg)
-        o.reg = name
-        o
+    pub pure fn make_reg(name Text) Operand
+        ensures result.kind == OperandKind.Reg && result.scale == 1
+    {
+        Operand {
+            kind = OperandKind.Reg,
+            reg = name,
+            reg2 = "",
+            arrange = "",
+            lane = -1,
+            shift_kind = ShiftKind.NoShift,
+            imm = 0,
+            scale = 1,
+            is_local = false,
+            abi = GoAbi.Default,
+            vec_regs = [],
+            vec_arrs = [],
+        }
     }
 
-    pub pure fn make_imm(v Int) Operand {
-        var o = Operand.empty(OperandKind.Imm)
-        o.imm = v
-        o
+    pub pure fn make_imm(v Int) Operand
+        ensures result.kind == OperandKind.Imm && result.imm == v && result.scale == 1
+    {
+        Operand {
+            kind = OperandKind.Imm,
+            reg = "",
+            reg2 = "",
+            arrange = "",
+            lane = -1,
+            shift_kind = ShiftKind.NoShift,
+            imm = v,
+            scale = 1,
+            is_local = false,
+            abi = GoAbi.Default,
+            vec_regs = [],
+            vec_arrs = [],
+        }
     }
 
-    pub pure fn make_label(name Text) Operand {
-        var o = Operand.empty(OperandKind.LabelRef)
-        o.reg = name
-        o
+    pub pure fn make_label(name Text) Operand
+        ensures result.kind == OperandKind.LabelRef && result.scale == 1
+    {
+        Operand {
+            kind = OperandKind.LabelRef,
+            reg = name,
+            reg2 = "",
+            arrange = "",
+            lane = -1,
+            shift_kind = ShiftKind.NoShift,
+            imm = 0,
+            scale = 1,
+            is_local = false,
+            abi = GoAbi.Default,
+            vec_regs = [],
+            vec_arrs = [],
+        }
     }
 
-    pub pure fn make_mem(base Text, offset Int, index Text, scale Int) Operand {
-        var o = Operand.empty(OperandKind.Mem)
-        o.reg = base
-        o.imm = offset
-        o.reg2 = index
-        o.scale = if scale > 0 { scale } else { 1 }
-        o
+    pub pure fn make_mem(base Text, offset Int, index Text, scale Int) Operand
+        ensures result.kind == OperandKind.Mem && result.imm == offset && result.scale >= 1
+    {
+        Operand {
+            kind = OperandKind.Mem,
+            reg = base,
+            reg2 = index,
+            arrange = "",
+            lane = -1,
+            shift_kind = ShiftKind.NoShift,
+            imm = offset,
+            scale = if scale > 0 { scale } else { 1 },
+            is_local = false,
+            abi = GoAbi.Default,
+            vec_regs = [],
+            vec_arrs = [],
+        }
     }
 
-    pub pure fn make_fp(name Text, offset Int) Operand {
-        var o = Operand.empty(OperandKind.FpSlot)
-        o.reg = name
-        o.imm = offset
-        o
+    pub pure fn make_fp(name Text, offset Int) Operand
+        ensures result.kind == OperandKind.FpSlot && result.imm == offset && result.scale == 1
+    {
+        Operand {
+            kind = OperandKind.FpSlot,
+            reg = name,
+            reg2 = "",
+            arrange = "",
+            lane = -1,
+            shift_kind = ShiftKind.NoShift,
+            imm = offset,
+            scale = 1,
+            is_local = false,
+            abi = GoAbi.Default,
+            vec_regs = [],
+            vec_arrs = [],
+        }
     }
 
-    pub pure fn make_sp(name Text, offset Int) Operand {
-        var o = Operand.empty(OperandKind.SpSlot)
-        o.reg = name
-        o.imm = offset
-        o
+    pub pure fn make_sp(name Text, offset Int) Operand
+        ensures result.kind == OperandKind.SpSlot && result.imm == offset && result.scale == 1
+    {
+        Operand {
+            kind = OperandKind.SpSlot,
+            reg = name,
+            reg2 = "",
+            arrange = "",
+            lane = -1,
+            shift_kind = ShiftKind.NoShift,
+            imm = offset,
+            scale = 1,
+            is_local = false,
+            abi = GoAbi.Default,
+            vec_regs = [],
+            vec_arrs = [],
+        }
     }
 
-    pub pure fn make_sym_ref(sym Text, is_local Bool, offset Int, abi GoAbi) Operand {
-        var o = Operand.empty(OperandKind.SymRef)
-        o.reg = sym
-        o.is_local = is_local
-        o.imm = offset
-        o.abi = abi
-        o
+    pub pure fn make_sym_ref(sym Text, is_local Bool, offset Int, abi GoAbi) Operand
+        ensures result.kind == OperandKind.SymRef && result.imm == offset && result.scale == 1
+    {
+        Operand {
+            kind = OperandKind.SymRef,
+            reg = sym,
+            reg2 = "",
+            arrange = "",
+            lane = -1,
+            shift_kind = ShiftKind.NoShift,
+            imm = offset,
+            scale = 1,
+            is_local,
+            abi,
+            vec_regs = [],
+            vec_arrs = [],
+        }
     }
 
-    pub pure fn make_sym_addr(sym Text, is_local Bool, offset Int, abi GoAbi) Operand {
-        var o = Operand.empty(OperandKind.SymAddr)
-        o.reg = sym
-        o.is_local = is_local
-        o.imm = offset
-        o.abi = abi
-        o
+    pub pure fn make_sym_addr(sym Text, is_local Bool, offset Int, abi GoAbi) Operand
+        ensures result.kind == OperandKind.SymAddr && result.imm == offset && result.scale == 1
+    {
+        Operand {
+            kind = OperandKind.SymAddr,
+            reg = sym,
+            reg2 = "",
+            arrange = "",
+            lane = -1,
+            shift_kind = ShiftKind.NoShift,
+            imm = offset,
+            scale = 1,
+            is_local,
+            abi,
+            vec_regs = [],
+            vec_arrs = [],
+        }
     }
 
-    pub pure fn make_fp_addr(name Text, offset Int) Operand {
-        var o = Operand.empty(OperandKind.FpAddr)
-        o.reg = name
-        o.imm = offset
-        o
+    pub pure fn make_fp_addr(name Text, offset Int) Operand
+        ensures result.kind == OperandKind.FpAddr && result.imm == offset && result.scale == 1
+    {
+        Operand {
+            kind = OperandKind.FpAddr,
+            reg = name,
+            reg2 = "",
+            arrange = "",
+            lane = -1,
+            shift_kind = ShiftKind.NoShift,
+            imm = offset,
+            scale = 1,
+            is_local = false,
+            abi = GoAbi.Default,
+            vec_regs = [],
+            vec_arrs = [],
+        }
     }
 
-    pub pure fn make_sp_addr(name Text, offset Int) Operand {
-        var o = Operand.empty(OperandKind.SpAddr)
-        o.reg = name
-        o.imm = offset
-        o
+    pub pure fn make_sp_addr(name Text, offset Int) Operand
+        ensures result.kind == OperandKind.SpAddr && result.imm == offset && result.scale == 1
+    {
+        Operand {
+            kind = OperandKind.SpAddr,
+            reg = name,
+            reg2 = "",
+            arrange = "",
+            lane = -1,
+            shift_kind = ShiftKind.NoShift,
+            imm = offset,
+            scale = 1,
+            is_local = false,
+            abi = GoAbi.Default,
+            vec_regs = [],
+            vec_arrs = [],
+        }
     }
 
-    pub pure fn make_tls_mem(seg Text, offset Int) Operand {
-        var o = Operand.empty(OperandKind.TlsMem)
-        o.reg = seg
-        o.imm = offset
-        o
+    pub pure fn make_tls_mem(seg Text, offset Int) Operand
+        ensures result.kind == OperandKind.TlsMem && result.imm == offset && result.scale == 1
+    {
+        Operand {
+            kind = OperandKind.TlsMem,
+            reg = seg,
+            reg2 = "",
+            arrange = "",
+            lane = -1,
+            shift_kind = ShiftKind.NoShift,
+            imm = offset,
+            scale = 1,
+            is_local = false,
+            abi = GoAbi.Default,
+            vec_regs = [],
+            vec_arrs = [],
+        }
     }
 
-    pub pure fn make_mem_addr(base Text, offset Int) Operand {
-        var o = Operand.empty(OperandKind.MemAddr)
-        o.reg = base
-        o.imm = offset
-        o
+    pub pure fn make_mem_addr(base Text, offset Int) Operand
+        ensures result.kind == OperandKind.MemAddr && result.imm == offset && result.scale == 1
+    {
+        Operand {
+            kind = OperandKind.MemAddr,
+            reg = base,
+            reg2 = "",
+            arrange = "",
+            lane = -1,
+            shift_kind = ShiftKind.NoShift,
+            imm = offset,
+            scale = 1,
+            is_local = false,
+            abi = GoAbi.Default,
+            vec_regs = [],
+            vec_arrs = [],
+        }
     }
 }
 

@@ -45,8 +45,10 @@ pure fn adapt_shift_kind(op Text) ShiftKind {
 }
 
 @deny(wildcard_match)
-pure fn adapt_operand(op kasm.AsmOperand, arch Arch) Operand {
-    match op.kind {
+pure fn adapt_operand(op kasm.AsmOperand, arch Arch) Operand
+    ensures result.scale >= 1
+{
+    var res = match op.kind {
         kasm.AsmOpKind.Reg => Operand.make_reg(op.raw_reg)
         kasm.AsmOpKind.Vec => {
             var arr = op.sym_name
@@ -57,6 +59,7 @@ pure fn adapt_operand(op kasm.AsmOperand, arch Arch) Operand {
             o.reg = op.raw_reg
             o.arrange = arr
             o.lane = op.vec_lane
+            o.scale = 1
             o
         }
         kasm.AsmOpKind.RegShift => {
@@ -65,12 +68,14 @@ pure fn adapt_operand(op kasm.AsmOperand, arch Arch) Operand {
             o.reg2 = op.raw_reg2
             o.shift_kind = adapt_shift_kind(op.sym_name)
             o.imm = if op.raw_reg2.len() > 0 { 0 } else { op.imm_val }
+            o.scale = 1
             o
         }
         kasm.AsmOpKind.Imm => Operand.make_imm(op.imm_val)
         kasm.AsmOpKind.FloatImm => {
             var o = Operand.empty(OperandKind.FloatImm)
             o.reg = op.expr_text
+            o.scale = 1
             o
         }
         kasm.AsmOpKind.SymAddr => {
@@ -83,6 +88,8 @@ pure fn adapt_operand(op kasm.AsmOperand, arch Arch) Operand {
                 if op.raw_reg2.len() > 0 {
                     o.reg2 = op.raw_reg2
                     o.scale = if op.scale > 0 { op.scale } else { 1 }
+                } else {
+                    o.scale = 1
                 }
                 o
             } else {
@@ -94,8 +101,9 @@ pure fn adapt_operand(op kasm.AsmOperand, arch Arch) Operand {
         kasm.AsmOpKind.FpAddr => Operand.make_fp_addr(op.sym_name, op.imm_val)
         kasm.AsmOpKind.SpAddr => Operand.make_sp_addr(op.sym_name, op.imm_val)
         kasm.AsmOpKind.Mem => {
+            let sh = op.scale & 3
             let sc = if op.sym_name.len() > 0 {
-                1 << (op.scale & 3)
+                if sh == 0 { 1 } else if sh == 1 { 2 } else if sh == 2 { 4 } else { 8 }
             } else if op.scale > 0 {
                 op.scale
             } else {
@@ -112,32 +120,41 @@ pure fn adapt_operand(op kasm.AsmOperand, arch Arch) Operand {
         kasm.AsmOpKind.PcRel => {
             var o = Operand.empty(OperandKind.PcRel)
             o.imm = op.imm_val
+            o.scale = 1
             o
         }
         kasm.AsmOpKind.RegPair => {
             var o = Operand.empty(OperandKind.RegPair)
             o.reg = op.raw_reg
             o.reg2 = op.raw_reg2
+            o.scale = 1
             o
         }
         kasm.AsmOpKind.VecList => {
             var o = Operand.empty(OperandKind.VecList)
             o.vec_regs = op.vec_regs
             o.vec_arrs = op.vec_arrs
+            o.scale = 1
             o
         }
         kasm.AsmOpKind.RegList => {
             var o = Operand.empty(OperandKind.RegList)
             o.vec_regs = op.vec_regs
+            o.scale = 1
             o
         }
         kasm.AsmOpKind.TlsMem => {
             var o = Operand.make_tls_mem(op.raw_reg, op.imm_val)
             o.reg2 = op.raw_reg2
+            o.scale = 1
             o
         }
         kasm.AsmOpKind.None | kasm.AsmOpKind.Shift | kasm.AsmOpKind.SysReg => Operand.make_label(op.sym_name)
     }
+    if res.scale < 1 {
+        res.scale = 1
+    }
+    res
 }
 
 pure fn adapt_data_val_kind(vk Int) DataValKind {
@@ -153,29 +170,44 @@ pure fn adapt_data_val_kind(vk Int) DataValKind {
 }
 
 /// Identifies standard Plan 9 register names across all 6 supported architectures via `kova.asm_parse`.
-pub pure fn is_likely_reg_name(s Text) Bool {
-    if s.match("FP" | "SB" | "SP" | "PC" | "TLS" | "FS" | "GS") {
+pub pure fn is_likely_reg_name(s Text) Bool
+    ensures !result || s.len() > 0
+{
+    if s.len() == 0 {
+        return false
+    }
+    let raw = s
+    if raw.match("FP" | "SB" | "SP" | "PC" | "TLS" | "FS" | "GS") {
         return true
     }
-    let (ok_a64, _, _, _) = kasm.parse_plan9_a64_reg(s, 8)
+    let (ok_a64, _, _, _) = kasm.parse_plan9_a64_reg(raw, 8)
     if ok_a64 { return true }
-    let (ok_x64, _, _, _) = kasm.parse_plan9_x64_reg(s, 8)
+    let (ok_x64, _, _, _) = kasm.parse_plan9_x64_reg(raw, 8)
     if ok_x64 { return true }
-    let (ok_rv, _, _, _) = kasm.parse_plan9_rv64_reg(s)
+    let (ok_rv, _, _, _) = kasm.parse_plan9_rv64_reg(raw)
     if ok_rv { return true }
-    let (ok_a32, _, _, _) = kasm.parse_plan9_arm32_reg(s, 4)
+    let (ok_a32, _, _, _) = kasm.parse_plan9_arm32_reg(raw, 4)
     if ok_a32 { return true }
-    let (ok_w, _, _, _) = kasm.parse_plan9_wasm_reg(s)
+    let (ok_w, _, _, _) = kasm.parse_plan9_wasm_reg(raw)
     ok_w
 }
 
 impl AsmFile {
     /// Parse preprocessed Plan 9 assembly source for a specific target `Arch` via `kova.asm_parse`.
     @deny(wildcard_match)
-    pub fn parse_plan9_for_arch(file Text, src Text, arch Arch) Result[AsmFile, P9Error] {
+    pub fn parse_plan9_for_arch(file Text, src Text, arch Arch) Result[AsmFile, P9Error]
+        ensures match result {
+        Ok(_) => true
+        Err(_) => src.len() > 0
+    }
+    {
+        if src.len() == 0 {
+            return Ok(AsmFile.empty(file))
+        }
+        let raw_src = src
         let karch = arch.to_kova_asm_arch()
         // Pass SVE vector/predicate length constants (`VL=16`, `PL=2`) alongside Plan 9 textflags
-        let m = match kasm.parse_plan9_raw_module(src, karch, [("VL", "16"), ("PL", "2")]) {
+        let m = match kasm.parse_plan9_raw_module(raw_src, karch, [("VL", "16"), ("PL", "2")]) {
             Ok(v) => v
             Err(e) => return Err(P9Error.parse(file, LineNo.first(), e))
         }
@@ -183,7 +215,9 @@ impl AsmFile {
         var out = AsmFile.empty(file)
 
         var di = 0
-        while di < len(m.p9_datas) {
+        while di < len(m.p9_datas)
+            invariant 0 <= di && di <= len(m.p9_datas)
+        {
             let d = m.p9_datas[di]
             out.datas.push(DataDecl {
                     raw_sym = d.raw_sym,
@@ -201,12 +235,15 @@ impl AsmFile {
         }
 
         var gi = 0
-        while gi < len(m.p9_globls) {
+        while gi < len(m.p9_globls)
+            invariant 0 <= gi && gi <= len(m.p9_globls)
+        {
             let g = m.p9_globls[gi]
+            let gflags = if g.flags >= 0 { g.flags } else { 0 }
             out.globls.push(GloblDecl {
                     raw_sym = g.raw_sym,
                     is_local = g.is_local,
-                    flags = TextFlagMask.from(g.flags),
+                    flags = TextFlagMask.from(gflags),
                     size = g.size,
                     line = LineNo.from(if g.line > 0 { g.line } else { 1 }),
             })
@@ -230,7 +267,9 @@ impl AsmFile {
         if len(m.sections) > 0 {
             let items = m.sections[0].items
             var ii = 0
-            while ii < len(items) {
+            while ii < len(items)
+                invariant 0 <= ii && ii <= len(items)
+            {
                 let it = items[ii]
                 let ln = LineNo.from(if it.line > 0 { it.line } else { 1 })
                 match it.kind {
@@ -241,11 +280,12 @@ impl AsmFile {
                         let tidx = it.align_bytes
                         if tidx >= 0 && tidx < len(m.p9_texts) {
                             let tm = m.p9_texts[tidx]
+                            let tflags = if tm.flags >= 0 { tm.flags } else { 0 }
                             cur_td = TextDecl {
                                 raw_sym = tm.raw_sym,
                                 is_local = tm.is_local,
                                 abi = adapt_go_abi(tm.abi_tag),
-                                flags = TextFlagMask.from(tm.flags),
+                                flags = TextFlagMask.from(tflags),
                                 frame_size = tm.frame_size,
                                 arg_size = tm.arg_size,
                                 items = [],
@@ -276,7 +316,9 @@ impl AsmFile {
                             }
                             var ops List[Operand] = []
                             var oi = 0
-                            while oi < len(ins.ops) {
+                            while oi < len(ins.ops)
+                                invariant 0 <= oi && oi <= len(ins.ops)
+                            {
                                 ops.push(adapt_operand(ins.ops[oi], arch))
                                 oi += 1
                             }
@@ -346,7 +388,18 @@ impl AsmFile {
     }
 
     /// Parse preprocessed Plan 9 assembly source into an `AsmFile` AST (defaults to ARM64 syntax).
-    pub fn parse_plan9(file Text, src Text) Result[AsmFile, P9Error] {
-        AsmFile.parse_plan9_for_arch(file, src, Arch.Arm64)
+    pub fn parse_plan9(file Text, src Text) Result[AsmFile, P9Error]
+        ensures match result {
+        Ok(_) => true
+        Err(_) => src.len() > 0
+    }
+    {
+        if src.len() == 0 {
+            return Ok(AsmFile.empty(file))
+        }
+        match AsmFile.parse_plan9_for_arch(file, src, Arch.Arm64) {
+            Ok(a) => Ok(a)
+            Err(e) => Err(e)
+        }
     }
 }

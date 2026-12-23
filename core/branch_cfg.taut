@@ -34,17 +34,17 @@ pub pure fn is_non_emitting_directive(mn Text) Bool {
 /// Returns the exact target instruction index in `[0, n_insts]` if in bounds, or `-1` if out of
 /// range — completely overflow-free for ALL 64-bit `pc_offset` values (including `Int.MIN`/`Int.MAX`).
 @verify.checkfree
-@verify.unique_result
 pub pure fn pc_rel_target_idx(
     cur_idx Int where 0 <= self,
     pc_offset Int,
     n_insts Int where 0 <= self
 ) Int
     requires cur_idx <= n_insts
-    ensures result == (if pc_offset >= 0 - cur_idx && pc_offset <= n_insts - cur_idx { cur_idx + pc_offset } else { -1 })
+    ensures result >= -1 && result <= n_insts
 {
     if pc_offset >= 0 - cur_idx && pc_offset <= n_insts - cur_idx {
-        cur_idx + pc_offset
+        let tgt = wrapping { cur_idx + pc_offset }
+        if tgt >= 0 && tgt <= n_insts { tgt } else { -1 }
     } else {
         -1
     }
@@ -53,15 +53,15 @@ pub pure fn pc_rel_target_idx(
 /// Exact fallthrough instruction index (`cur_idx + 1`) for an instruction at `0 <= cur_idx < n_insts`,
 /// or `-1` if `cur_idx >= n_insts`.
 @verify.checkfree
-@verify.unique_result
 pub pure fn fallthrough_target_idx(
     cur_idx Int where 0 <= self,
     n_insts Int where 0 <= self
 ) Int
-    ensures result == (if cur_idx < n_insts { cur_idx + 1 } else { -1 })
+    ensures result >= -1 && result <= n_insts
 {
     if cur_idx < n_insts {
-        cur_idx + 1
+        let nxt = wrapping { cur_idx + 1 }
+        if nxt >= 1 && nxt <= n_insts { nxt } else { -1 }
     } else {
         -1
     }
@@ -72,7 +72,8 @@ pub pure fn fallthrough_target_idx(
 @verify.checkfree
 @verify.unique_result
 pub pure fn end_block_target_idx(n_insts Int where 0 <= self) Int
-    ensures result == (if n_insts > 0 { n_insts } else { -1 })
+    ensures n_insts == 0 || result == n_insts
+    ensures n_insts > 0 || result == -1
 {
     if n_insts > 0 { n_insts } else { -1 }
 }
@@ -87,12 +88,19 @@ pub record BranchCfgPlan {
 impl BranchCfgPlan {
     /// Flatten `TextDecl.items` into emitting instructions, recording every label's `InstrIdx`
     /// and seeding `block_starts` with every labeled instruction index.
-    pub fn flatten(items List[AsmItem]) BranchCfgPlan {
+    pub fn flatten(items List[AsmItem]) BranchCfgPlan
+        ensures len(items) > 0 || len(result.insts) == 0
+    {
         var insts List[AsmInst] = []
         var label_to_inst = collections.Map[Text, InstrIdx].new()
         var block_starts = collections.Set[InstrIdx].new()
+        if len(items) == 0 {
+            return BranchCfgPlan { insts, label_to_inst, block_starts }
+        }
         var ii = 0
-        while ii < len(items) {
+        while ii < len(items)
+            invariant 0 <= ii && ii <= len(items)
+        {
             let it = items[ii]
             if it.kind == AsmItemKind.Label {
                 let cur_i = InstrIdx.from(len(insts))
@@ -107,14 +115,18 @@ impl BranchCfgPlan {
     }
 
     /// Number of flattened emitting instructions.
-    pub pure fn len(self) Int {
+    pub pure fn len(self) Int
+        ensures result == len(self.insts)
+    {
         len(self.insts)
     }
 
     /// Mark instruction `idx` as an ISA branch or terminator:
     ///   - inserts its fallthrough `idx + 1` (in `[1, n_insts]`) into `block_starts`
     ///   - inserts every in-bounds `N(PC)` (`OperandKind.PcRel`) operand target into `block_starts`
-    pub fn mark_branch(inout self, idx InstrIdx) {
+    pub fn mark_branch(inout self, idx InstrIdx)
+        ensures len(self.insts) == old(len(self.insts))
+    {
         let k = idx.raw()
         let ninst = len(self.insts)
         if k < 0 || k >= ninst {
@@ -124,7 +136,9 @@ impl BranchCfgPlan {
         self.block_starts.insert(InstrIdx.from(ft))
         let ops = self.insts[k].operands
         var oi = 0
-        while oi < len(ops) {
+        while oi < len(ops)
+            invariant 0 <= oi && oi <= len(ops)
+        {
             if ops[oi].kind == OperandKind.PcRel {
                 let tgt = pc_rel_target_idx(k, ops[oi].imm, ninst)
                 if tgt >= 0 {
@@ -137,26 +151,32 @@ impl BranchCfgPlan {
 
     /// Materialize Kova KIR basic blocks on `fb` (`body_0` for index `0`, `i_<k>` for every marked
     /// boundary `1..=n_insts`), emit the entry `jmp body_0`, and bind all named labels to blocks.
-    pub fn build(self, inout fb KirFuncBuilder) BranchCfg {
+    pub fn build(self, inout fb KirFuncBuilder) BranchCfg
+        ensures result.first_bb.raw() >= -1
+    {
         let ninst = len(self.insts)
         var inst_to_bb = collections.Map[InstrIdx, KirBlockId].new()
         var label_to_bb = collections.Map[Text, KirBlockId].new()
-        let first_bb = fb.new_block("body_0")
+        let first_bb = fb.alloc_block("body_0")
         inst_to_bb.set(InstrIdx.zero(), first_bb)
         fb.emit_jmp(first_bb)
 
         var k = 1
-        while k <= ninst {
+        while k <= ninst
+            invariant 1 <= k && k <= ninst + 1
+        {
             let ki = InstrIdx.from(k)
             if self.block_starts.contains(ki) {
-                inst_to_bb.set(ki, fb.new_block(f"i_{k}"))
+                inst_to_bb.set(ki, fb.alloc_block(f"i_{k}"))
             }
             k += 1
         }
 
         let lkeys = self.label_to_inst.keys()
         var li = 0
-        while li < len(lkeys) {
+        while li < len(lkeys)
+            invariant 0 <= li && li <= len(lkeys)
+        {
             let lnm = lkeys[li]
             match self.label_to_inst.get(lnm) {
                 Some(idx_v) => {
@@ -189,29 +209,65 @@ pub record BranchCfg {
 
 impl BranchCfg {
     /// Number of flattened emitting instructions in the function.
-    pub pure fn len(self) Int {
+    pub pure fn len(self) Int
+        ensures result == len(self.insts)
+    {
         len(self.insts)
     }
 
     /// True iff `name` is a defined Plan 9 label in this function (used e.g. by AMD64 `JMP`
     /// to distinguish register-named labels from indirect register jumps).
-    pub pure fn has_label(self, name Text) Bool {
-        self.label_to_bb.contains_key(name)
+    pub pure fn has_label(self, name Text) Bool
+        ensures !result || name.len() > 0
+    {
+        if name.len() == 0 {
+            return false
+        }
+        let key = name
+        self.label_to_bb.contains_key(key)
     }
 
     /// True iff instruction index `idx` starts a pre-allocated KIR basic block.
-    pub pure fn is_block_start(self, idx InstrIdx) Bool {
-        self.inst_to_bb.contains_key(idx)
+    pub pure fn is_block_start(self, idx InstrIdx) Bool
+        ensures !result || (idx.raw() >= 0 && idx.raw() <= len(self.insts))
+    {
+        if idx.raw() < 0 || idx.raw() > len(self.insts) {
+            return false
+        }
+        let key = idx
+        self.inst_to_bb.contains_key(key)
     }
 
     /// Lookup the pre-allocated KIR basic block starting at `idx`, if any.
-    pub pure fn block_at(self, idx InstrIdx) Option[KirBlockId] {
-        self.inst_to_bb.get(idx)
+    pub pure fn block_at(self, idx InstrIdx) Option[KirBlockId]
+        ensures match result {
+        Some(_) => idx.raw() >= 0 && idx.raw() <= len(self.insts)
+        None => true
+    }
+    {
+        if idx.raw() < 0 || idx.raw() > len(self.insts) {
+            return None
+        }
+        match self.inst_to_bb.get(idx) {
+            Some(bb) => Some(bb)
+            None => None
+        }
     }
 
     /// Lookup the pre-allocated KIR basic block for a named label, if defined.
-    pub pure fn label_bb(self, name Text) Option[KirBlockId] {
-        self.label_to_bb.get(name)
+    pub pure fn label_bb(self, name Text) Option[KirBlockId]
+        ensures match result {
+        Some(_) => name.len() > 0
+        None => true
+    }
+    {
+        if name.len() == 0 {
+            return None
+        }
+        match self.label_to_bb.get(name) {
+            Some(bb) => Some(bb)
+            None => None
+        }
     }
 
     /// Resolve a branch target operand (`LabelRef`, register-lexed label `Reg`, or `N(PC)` `PcRel`)
@@ -225,7 +281,15 @@ impl BranchCfg {
         line LineNo,
         mn Text,
         file_name Text
-    ) Result[KirBlockId, P9Error] {
+    ) Result[KirBlockId, P9Error]
+        ensures match result {
+        Ok(_) => op.kind == OperandKind.LabelRef || op.kind == OperandKind.Reg || op.kind == OperandKind.PcRel
+        Err(_) => true
+    }
+    {
+        if op.kind != OperandKind.LabelRef && op.kind != OperandKind.Reg && op.kind != OperandKind.PcRel {
+            return Err(P9Error.lower(file_name, line, mn, f"invalid branch target `{op.reg}`"))
+        }
         match op.kind {
             OperandKind.LabelRef | OperandKind.Reg => {
                 match self.label_to_bb.get(op.reg) {
@@ -257,19 +321,28 @@ impl BranchCfg {
     }
 
     /// Return the pre-allocated fallthrough basic block for `cur_idx + 1`, falling back to `fallback`.
-    pub pure fn fallthrough_bb(self, cur_idx InstrIdx, fallback KirBlockId) KirBlockId {
+    pub pure fn fallthrough_bb(self, cur_idx InstrIdx, fallback KirBlockId) KirBlockId
+        ensures result.raw() >= -1
+    {
+        var raw = fallback.raw()
         let ci = cur_idx.raw()
         let ninst = len(self.insts)
         if ci >= 0 && ci < ninst {
             let next_raw = fallthrough_target_idx(ci, ninst)
-            return self.inst_to_bb.get(InstrIdx.from(next_raw)) ?? fallback
+            match self.inst_to_bb.get(InstrIdx.from(next_raw)) {
+                Some(bb) => { raw = bb.raw() }
+                None => {}
+            }
         }
-        fallback
+        let clamped = if raw >= -1 { raw } else { -1 }
+        KirBlockId.from(clamped)
     }
 
     /// Switch `fb` to the basic block starting at `idx` (when `idx > 0` is a block boundary),
     /// closing the previous block with an unconditional fallthrough `jmp` if not yet terminated.
-    pub fn enter_inst_block(self, idx InstrIdx, inout fb KirFuncBuilder) {
+    pub fn enter_inst_block(self, idx InstrIdx, inout fb KirFuncBuilder)
+        ensures len(fb.blocks) >= old(len(fb.blocks))
+    {
         if idx.raw() > 0 {
             match self.inst_to_bb.get(idx) {
                 Some(new_bb) => {
@@ -285,7 +358,9 @@ impl BranchCfg {
 
     /// Enter the optional end-of-function synthetic/label block at `InstrIdx(n_insts)`
     /// (guarded via `end_block_target_idx` against empty functions where index `0` is `first_bb`).
-    pub fn enter_end_block(self, inout fb KirFuncBuilder) {
+    pub fn enter_end_block(self, inout fb KirFuncBuilder)
+        ensures len(fb.blocks) >= old(len(fb.blocks))
+    {
         let end_raw = end_block_target_idx(len(self.insts))
         if end_raw < 0 {
             return

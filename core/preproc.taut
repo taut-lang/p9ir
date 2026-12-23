@@ -14,6 +14,7 @@ import std.mem
 import std.text
 
 pub const MAX_MACRO_EXPANSION_DEPTH Int = 32
+pub const MAX_INCLUDE_DEPTH Int = 16
 
 pub record MacroDef {
     pub name    Text
@@ -23,10 +24,11 @@ pub record MacroDef {
 }
 
 pub record PreprocConfig {
-    defines             collections.Map[Text, MacroDef]
-    headers             collections.Map[Text, Text]
-    build_tags          collections.Set[Text]
-    include_std_headers Bool
+    defines               collections.Map[Text, MacroDef]
+    headers               collections.Map[Text, Text]
+    build_tags            collections.Set[Text]
+    include_std_headers   Bool
+    pub max_include_depth Int
 }
 
 pub record PreprocOutput {
@@ -36,20 +38,27 @@ pub record PreprocOutput {
 }
 
 impl PreprocConfig {
-    pub pure fn new() PreprocConfig {
+    pub pure fn new() PreprocConfig
+        ensures result.max_include_depth == MAX_INCLUDE_DEPTH
+    {
         PreprocConfig {
             defines = collections.Map[Text, MacroDef].new(),
             headers = collections.Map[Text, Text].new(),
             build_tags = collections.Set[Text].new(),
             include_std_headers = true,
+            max_include_depth = MAX_INCLUDE_DEPTH,
         }
     }
 
-    pub pure fn default() PreprocConfig {
+    pub pure fn default() PreprocConfig
+        ensures result.max_include_depth == MAX_INCLUDE_DEPTH
+    {
         PreprocConfig.new()
     }
 
-    pub pure fn for_target(goos Text, goarch Text) PreprocConfig {
+    pub pure fn for_target(goos Text, goarch Text) PreprocConfig
+        ensures result.max_include_depth == MAX_INCLUDE_DEPTH
+    {
         var cfg = PreprocConfig.new()
         cfg.define(f"GOOS_{goos}", "1")
         cfg.define(f"GOARCH_{goarch}", "1")
@@ -57,31 +66,43 @@ impl PreprocConfig {
             cfg.define("GOARM", "7")
             cfg.define("GOARM_7", "1")
         }
-        cfg.build_tags.insert(goos)
-        cfg.build_tags.insert(goarch)
+        cfg.add_build_tag(goos)
+        cfg.add_build_tag(goarch)
         if goos.match("darwin" | "linux" | "freebsd" | "openbsd" | "netbsd") {
-            cfg.build_tags.insert("unix")
+            cfg.add_build_tag("unix")
         }
+        cfg.include_std_headers = true
+        cfg.max_include_depth = MAX_INCLUDE_DEPTH
         cfg
     }
 
-    pub pure fn define(inout self, name Text, body Text) {
+    pub pure fn define(inout self, name Text, body Text)
+        ensures self.max_include_depth == old(self.max_include_depth)
+    {
         self.defines.set(name, MacroDef { name, is_func = false, params = [], body })
     }
 
-    pub pure fn define_fn(inout self, name Text, params List[Text], body Text) {
+    pub pure fn define_fn(inout self, name Text, params List[Text], body Text)
+        ensures self.max_include_depth == old(self.max_include_depth)
+    {
         self.defines.set(name, MacroDef { name, is_func = true, params, body })
     }
 
-    pub pure fn undef(inout self, name Text) {
+    pub pure fn undef(inout self, name Text)
+        ensures self.max_include_depth == old(self.max_include_depth)
+    {
         self.defines.remove(name)
     }
 
-    pub pure fn add_header(inout self, name Text, content Text) {
+    pub pure fn add_header(inout self, name Text, content Text)
+        ensures self.max_include_depth == old(self.max_include_depth)
+    {
         self.headers.set(name, content)
     }
 
-    pub pure fn add_build_tag(inout self, tag Text) {
+    pub pure fn add_build_tag(inout self, tag Text)
+        ensures self.max_include_depth == old(self.max_include_depth)
+    {
         self.build_tags.insert(tag)
     }
 }
@@ -108,9 +129,6 @@ const BUILTIN_HEADERS EmbedDir
 
 pure fn span_to_text(sp mem.Span[UInt8]) Text {
     let n = sp.len()
-    if n == 0 {
-        return ""
-    }
     let tb = text.TextBuilder.new()
     var i = 0
     while i < n
@@ -122,7 +140,15 @@ pure fn span_to_text(sp mem.Span[UInt8]) Text {
     tb.finish()
 }
 
-pub pure fn std_header_content(name Text) Option[Text] {
+pub pure fn std_header_content(name Text) Option[Text]
+    ensures match result {
+    Some(_) => name.len() > 0
+    None => true
+}
+{
+    if name.len() == 0 {
+        return None
+    }
     let key = if name.match("abi_arm64.h" | "abi_amd64.h" | "abi_riscv64.h") {
         f"cgo/{name}"
     } else {
@@ -139,18 +165,25 @@ pure fn strip_comments_and_collect_build(
     file Text,
     src Text,
     inout build_exprs List[Text]
-) Result[Text, P9Error] {
+) Result[Text, P9Error]
+    ensures len(build_exprs) >= old(len(build_exprs))
+{
     let tb = text.TextBuilder.new()
     let n = src.len()
     var i = 0
     var line = 1
-    while i < n {
+    while i < n
+        invariant 0 <= i && i <= n && line >= 1
+        invariant len(build_exprs) >= old(len(build_exprs))
+    {
         let b = src.byte_at(i)
         if b == 34 {
             // Double-quoted string literal: preserve verbatim
             let st = i
             i += 1
-            while i < n {
+            while i < n
+                invariant st < i && i <= n && line >= 1
+            {
                 let c = src.byte_at(i)
                 if c == 92 && i + 1 < n {
                     i += 2
@@ -167,7 +200,9 @@ pure fn strip_comments_and_collect_build(
             // Single-quoted char literal: preserve verbatim
             let st = i
             i += 1
-            while i < n {
+            while i < n
+                invariant st < i && i <= n && line >= 1
+            {
                 let c = src.byte_at(i)
                 if c == 92 && i + 1 < n {
                     i += 2
@@ -183,7 +218,9 @@ pure fn strip_comments_and_collect_build(
         } else if b == 47 && i + 1 < n && src.byte_at(i + 1) == 47 {
             // Line comment `// ...`
             let st = i
-            while i < n && src.byte_at(i) != 10 {
+            while i < n && src.byte_at(i) != 10
+                invariant st <= i && i <= n
+            {
                 i += 1
             }
             let cmt = src[st..i].trim()
@@ -198,7 +235,9 @@ pure fn strip_comments_and_collect_build(
             let start_line = line
             i += 2
             var closed = false
-            while i + 1 < n {
+            while i + 1 < n
+                invariant 0 <= i && i <= n && line >= 1
+            {
                 let c0 = src.byte_at(i)
                 let c1 = src.byte_at(i + 1)
                 if c0 == 42 && c1 == 47 {
@@ -236,26 +275,38 @@ record LogicalLine {
     extra_nls  Int
 }
 
-pure fn split_logical_lines(src Text) List[LogicalLine] {
-    var out List[LogicalLine] = []
+pure fn split_logical_lines(src Text) List[LogicalLine]
+    ensures src.len() > 0 || len(result) == 0
+{
     let n = src.len()
+    if n == 0 {
+        return []
+    }
+    var out List[LogicalLine] = []
     var i = 0
     var cur_line = 1
-    while i <= n {
+    while i <= n
+        invariant 0 <= i && i <= n && cur_line >= 1
+    {
         let start_line = cur_line
         let tb = text.TextBuilder.new()
         var extra = 0
         var any_char = false
-        while i < n {
+        while i < n
+            invariant 0 <= i && i <= n && cur_line >= 1 && extra >= 0
+        {
             let st = i
-            while i < n && src.byte_at(i) != 10 {
+            while i < n && src.byte_at(i) != 10
+                invariant 0 <= st && st <= i && i <= n
+            {
                 i += 1
             }
             any_char = true
             let raw_seg = src[st..i]
             let seg = raw_seg.trim_end()
-            let has_nl = i < n && src.byte_at(i) == 10
-            if has_nl {
+            var has_nl = false
+            if i < n && src.byte_at(i) == 10 {
+                has_nl = true
                 i += 1
                 cur_line += 1
             }
@@ -281,208 +332,297 @@ pure fn split_logical_lines(src Text) List[LogicalLine] {
     out
 }
 
+// Non-negative byte cursor & value-returning results for recursive-descent `#if` / `//go:build` parsing.
+@derive(Eq, Ord, Hash)
+type ParsePos = Int where self >= 0
+
+record BuildEvalRes {
+    val Bool
+    pos Int
+}
+
+record PpEvalRes {
+    val Int
+    pos Int
+}
+
 // Evaluate simple `//go:build` boolean expressions (`&&`, `||`, `!`, parentheses, tag idents).
-pure fn eval_build_expr_at(expr Text, tags collections.Set[Text], inout pos Int) Bool {
-    eval_build_or(expr, tags, pos)
+pure fn eval_build_expr_at(expr Text, tags collections.Set[Text], pos ParsePos) BuildEvalRes
+    ensures result.pos >= 0
+{
+    let r = eval_build_or(expr, tags, pos)
+    let p = if r.pos >= 0 { r.pos } else { 0 }
+    BuildEvalRes { val = r.val, pos = p }
 }
 
-pure fn skip_expr_ws(s Text, inout pos Int) {
+pure fn skip_expr_ws(s Text, pos ParsePos) ParsePos
+    ensures result.raw() >= 0
+{
     let n = s.len()
-    while pos < n && pp_is_space(s.byte_at(pos)) {
-        pos += 1
+    var p = pos.raw()
+    while p < n && pp_is_space(s.byte_at(p))
+        invariant p >= 0
+    {
+        p += 1
     }
+    ParsePos.from(p)
 }
 
-pure fn eval_build_or(s Text, tags collections.Set[Text], inout pos Int) Bool {
-    var v = eval_build_and(s, tags, pos)
+pure fn eval_build_or(s Text, tags collections.Set[Text], pos ParsePos) BuildEvalRes
+    ensures result.pos >= 0
+{
+    let r0 = eval_build_and(s, tags, pos)
+    var v = r0.val
+    var cur = if r0.pos >= 0 { r0.pos } else { 0 }
     let n = s.len()
-    while true {
-        skip_expr_ws(s, pos)
-        if pos + 1 < n && s.byte_at(pos) == 124 && s.byte_at(pos + 1) == 124 {
-            pos += 2
-            let rhs = eval_build_and(s, tags, pos)
-            v = v || rhs
+    while true
+        invariant cur >= 0
+    {
+        cur = skip_expr_ws(s, ParsePos.from(cur)).raw()
+        if cur + 1 < n && s.byte_at(cur) == 124 && s.byte_at(cur + 1) == 124 {
+            let r2 = eval_build_and(s, tags, ParsePos.from(cur + 2))
+            cur = if r2.pos >= 0 { r2.pos } else { 0 }
+            v = v || r2.val
         } else {
             break
         }
     }
-    v
+    BuildEvalRes { val = v, pos = cur }
 }
 
-pure fn eval_build_and(s Text, tags collections.Set[Text], inout pos Int) Bool {
-    var v = eval_build_unary(s, tags, pos)
+pure fn eval_build_and(s Text, tags collections.Set[Text], pos ParsePos) BuildEvalRes
+    ensures result.pos >= 0
+{
+    let r0 = eval_build_unary(s, tags, pos)
+    var v = r0.val
+    var cur = if r0.pos >= 0 { r0.pos } else { 0 }
     let n = s.len()
-    while true {
-        skip_expr_ws(s, pos)
-        if pos + 1 < n && s.byte_at(pos) == 38 && s.byte_at(pos + 1) == 38 {
-            pos += 2
-            let rhs = eval_build_unary(s, tags, pos)
-            v = v && rhs
+    while true
+        invariant cur >= 0
+    {
+        cur = skip_expr_ws(s, ParsePos.from(cur)).raw()
+        if cur + 1 < n && s.byte_at(cur) == 38 && s.byte_at(cur + 1) == 38 {
+            let r2 = eval_build_unary(s, tags, ParsePos.from(cur + 2))
+            cur = if r2.pos >= 0 { r2.pos } else { 0 }
+            v = v && r2.val
         } else {
             break
         }
     }
-    v
+    BuildEvalRes { val = v, pos = cur }
 }
 
-pure fn eval_build_unary(s Text, tags collections.Set[Text], inout pos Int) Bool {
-    skip_expr_ws(s, pos)
+pure fn eval_build_unary(s Text, tags collections.Set[Text], pos ParsePos) BuildEvalRes
+    ensures result.pos >= 0
+{
+    let p0 = skip_expr_ws(s, pos).raw()
     let n = s.len()
-    if pos < n && s.byte_at(pos) == 33 {
-        pos += 1
-        return !eval_build_unary(s, tags, pos)
+    if p0 >= n {
+        return BuildEvalRes { val = false, pos = p0 }
     }
-    if pos < n && s.byte_at(pos) == 40 {
-        pos += 1
-        let inner = eval_build_or(s, tags, pos)
-        skip_expr_ws(s, pos)
-        if pos < n && s.byte_at(pos) == 41 {
-            pos += 1
-        }
-        return inner
+    if s.byte_at(p0) == 33 {
+        let r1 = eval_build_unary(s, tags, ParsePos.from(p0 + 1))
+        let rp = if r1.pos >= 0 { r1.pos } else { 0 }
+        return BuildEvalRes { val = !r1.val, pos = rp }
     }
-    let st = pos
-    while pos < n {
-        let c = s.byte_at(pos)
+    if s.byte_at(p0) == 40 {
+        let rin = eval_build_or(s, tags, ParsePos.from(p0 + 1))
+        let rin_p = if rin.pos >= 0 { rin.pos } else { 0 }
+        let p1 = skip_expr_ws(s, ParsePos.from(rin_p)).raw()
+        let p_end = if p1 < n && s.byte_at(p1) == 41 { p1 + 1 } else { p1 }
+        return BuildEvalRes { val = rin.val, pos = p_end }
+    }
+    let st = p0
+    var p = p0
+    while p < n
+        invariant 0 <= st && st <= p && p <= n
+    {
+        let c = s.byte_at(p)
         if pp_is_ident_cont(c) || c == 46 {
-            pos += 1
+            p += 1
         } else {
             break
         }
     }
-    let tag = s[st..pos]
-    tags.contains(tag)
+    let tag = s[st..p]
+    BuildEvalRes { val = tags.contains(tag), pos = p }
 }
 
 // Evaluate `#if` condition (`defined(X)`, `defined X`, `!`, `&&`, `||`, `==`, `!=`, integer constants).
-pure fn eval_pp_if(expr Text, defs collections.Map[Text, MacroDef]) Bool {
-    var pos = 0
-    eval_pp_or(expr, defs, pos) != 0
+pure fn eval_pp_if(expr Text, defs collections.Map[Text, MacroDef]) Bool
+    ensures expr.len() > 0 || !result
+{
+    if expr.len() == 0 { return false }
+    let r = eval_pp_or(expr, defs, ParsePos.from(0))
+    r.val != 0
 }
 
-pure fn eval_pp_or(s Text, defs collections.Map[Text, MacroDef], inout pos Int) Int {
-    var v = eval_pp_and(s, defs, pos)
+pure fn eval_pp_or(s Text, defs collections.Map[Text, MacroDef], pos ParsePos) PpEvalRes
+    ensures result.pos >= 0
+{
+    let r0 = eval_pp_and(s, defs, pos)
+    var v = r0.val
+    var cur = if r0.pos >= 0 { r0.pos } else { 0 }
     let n = s.len()
-    while true {
-        skip_expr_ws(s, pos)
-        if pos + 1 < n && s.byte_at(pos) == 124 && s.byte_at(pos + 1) == 124 {
-            pos += 2
-            let r = eval_pp_and(s, defs, pos)
-            v = if v != 0 || r != 0 { 1 } else { 0 }
+    while true
+        invariant cur >= 0
+    {
+        cur = skip_expr_ws(s, ParsePos.from(cur)).raw()
+        if cur + 1 < n && s.byte_at(cur) == 124 && s.byte_at(cur + 1) == 124 {
+            let r2 = eval_pp_and(s, defs, ParsePos.from(cur + 2))
+            cur = if r2.pos >= 0 { r2.pos } else { 0 }
+            v = if v != 0 || r2.val != 0 { 1 } else { 0 }
         } else {
             break
         }
     }
-    v
+    PpEvalRes { val = v, pos = cur }
 }
 
-pure fn eval_pp_and(s Text, defs collections.Map[Text, MacroDef], inout pos Int) Int {
-    var v = eval_pp_eq(s, defs, pos)
+pure fn eval_pp_and(s Text, defs collections.Map[Text, MacroDef], pos ParsePos) PpEvalRes
+    ensures result.pos >= 0
+{
+    let r0 = eval_pp_eq(s, defs, pos)
+    var v = r0.val
+    var cur = if r0.pos >= 0 { r0.pos } else { 0 }
     let n = s.len()
-    while true {
-        skip_expr_ws(s, pos)
-        if pos + 1 < n && s.byte_at(pos) == 38 && s.byte_at(pos + 1) == 38 {
-            pos += 2
-            let r = eval_pp_eq(s, defs, pos)
-            v = if v != 0 && r != 0 { 1 } else { 0 }
+    while true
+        invariant cur >= 0
+    {
+        cur = skip_expr_ws(s, ParsePos.from(cur)).raw()
+        if cur + 1 < n && s.byte_at(cur) == 38 && s.byte_at(cur + 1) == 38 {
+            let r2 = eval_pp_eq(s, defs, ParsePos.from(cur + 2))
+            cur = if r2.pos >= 0 { r2.pos } else { 0 }
+            v = if v != 0 && r2.val != 0 { 1 } else { 0 }
         } else {
             break
         }
     }
-    v
+    PpEvalRes { val = v, pos = cur }
 }
 
-pure fn eval_pp_eq(s Text, defs collections.Map[Text, MacroDef], inout pos Int) Int {
-    var v = eval_pp_unary(s, defs, pos)
+pure fn eval_pp_eq(s Text, defs collections.Map[Text, MacroDef], pos ParsePos) PpEvalRes
+    ensures result.pos >= 0
+{
+    let r0 = eval_pp_unary(s, defs, pos)
+    var v = r0.val
+    var cur = if r0.pos >= 0 { r0.pos } else { 0 }
     let n = s.len()
-    while true {
-        skip_expr_ws(s, pos)
-        if pos + 1 < n && s.byte_at(pos) == 61 && s.byte_at(pos + 1) == 61 {
-            pos += 2
-            let r = eval_pp_unary(s, defs, pos)
-            v = if v == r { 1 } else { 0 }
-        } else if pos + 1 < n && s.byte_at(pos) == 33 && s.byte_at(pos + 1) == 61 {
-            pos += 2
-            let r = eval_pp_unary(s, defs, pos)
-            v = if v != r { 1 } else { 0 }
+    while true
+        invariant cur >= 0
+    {
+        cur = skip_expr_ws(s, ParsePos.from(cur)).raw()
+        if cur + 1 < n && s.byte_at(cur) == 61 && s.byte_at(cur + 1) == 61 {
+            let r2 = eval_pp_unary(s, defs, ParsePos.from(cur + 2))
+            cur = if r2.pos >= 0 { r2.pos } else { 0 }
+            v = if v == r2.val { 1 } else { 0 }
+        } else if cur + 1 < n && s.byte_at(cur) == 33 && s.byte_at(cur + 1) == 61 {
+            let r2 = eval_pp_unary(s, defs, ParsePos.from(cur + 2))
+            cur = if r2.pos >= 0 { r2.pos } else { 0 }
+            v = if v != r2.val { 1 } else { 0 }
         } else {
             break
         }
     }
-    v
+    PpEvalRes { val = v, pos = cur }
 }
 
-pure fn eval_pp_unary(s Text, defs collections.Map[Text, MacroDef], inout pos Int) Int {
-    skip_expr_ws(s, pos)
+pure fn eval_pp_unary(s Text, defs collections.Map[Text, MacroDef], pos ParsePos) PpEvalRes
+    ensures result.pos >= 0
+{
+    let p0 = skip_expr_ws(s, pos).raw()
     let n = s.len()
-    if pos < n && s.byte_at(pos) == 33 {
-        pos += 1
-        return if eval_pp_unary(s, defs, pos) == 0 { 1 } else { 0 }
+    if p0 >= n {
+        return PpEvalRes { val = 0, pos = p0 }
     }
-    if pos < n && s.byte_at(pos) == 40 {
-        pos += 1
-        let inner = eval_pp_or(s, defs, pos)
-        skip_expr_ws(s, pos)
-        if pos < n && s.byte_at(pos) == 41 { pos += 1 }
-        return inner
+    if s.byte_at(p0) == 33 {
+        let r1 = eval_pp_unary(s, defs, ParsePos.from(p0 + 1))
+        let rp = if r1.pos >= 0 { r1.pos } else { 0 }
+        return PpEvalRes { val = if r1.val == 0 { 1 } else { 0 }, pos = rp }
     }
-    if pos < n && s.byte_at(pos) >= 48 && s.byte_at(pos) <= 57 {
-        let st = pos
-        while pos < n {
-            let c = s.byte_at(pos)
+    if s.byte_at(p0) == 40 {
+        let rin = eval_pp_or(s, defs, ParsePos.from(p0 + 1))
+        let rin_p = if rin.pos >= 0 { rin.pos } else { 0 }
+        let p1 = skip_expr_ws(s, ParsePos.from(rin_p)).raw()
+        let p_end = if p1 < n && s.byte_at(p1) == 41 { p1 + 1 } else { p1 }
+        return PpEvalRes { val = rin.val, pos = p_end }
+    }
+    if s.byte_at(p0) >= 48 && s.byte_at(p0) <= 57 {
+        let st = p0
+        var p = p0
+        while p < n
+            invariant 0 <= st && st <= p && p <= n
+        {
+            let c = s.byte_at(p)
             if (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) || c == 120 || c == 88 {
-                pos += 1
+                p += 1
             } else {
                 break
             }
         }
-        return parse_pp_int(s[st..pos])
+        return PpEvalRes { val = parse_pp_int(s[st..p]), pos = p }
     }
-    if pos < n && pp_is_ident_start(s.byte_at(pos)) {
-        let st = pos
-        while pos < n && pp_is_ident_cont(s.byte_at(pos)) {
-            pos += 1
+    if pp_is_ident_start(s.byte_at(p0)) {
+        let st = p0
+        var p = p0
+        while p < n && pp_is_ident_cont(s.byte_at(p))
+            invariant 0 <= st && st <= p && p <= n
+        {
+            p += 1
         }
-        let id = s[st..pos]
+        var cur = p
+        let id = s[st..p]
         if id == "defined" {
-            skip_expr_ws(s, pos)
+            let pd = skip_expr_ws(s, ParsePos.from(cur)).raw()
+            cur = pd
             var has_paren = false
-            if pos < n && s.byte_at(pos) == 40 {
+            if pd < n && s.byte_at(pd) == 40 {
                 has_paren = true
-                pos += 1
-                skip_expr_ws(s, pos)
+                cur = skip_expr_ws(s, ParsePos.from(pd + 1)).raw()
             }
-            let mst = pos
-            while pos < n && pp_is_ident_cont(s.byte_at(pos)) {
-                pos += 1
+            let mst = cur
+            var mname = ""
+            if mst < n {
+                var mp = mst
+                while mp < n && pp_is_ident_cont(s.byte_at(mp))
+                    invariant 0 <= mst && mst <= mp && mp <= n
+                {
+                    mp += 1
+                }
+                cur = mp
+                mname = s[mst..mp]
             }
-            let mname = s[mst..pos]
             if has_paren {
-                skip_expr_ws(s, pos)
-                if pos < n && s.byte_at(pos) == 41 { pos += 1 }
+                let pe = skip_expr_ws(s, ParsePos.from(cur)).raw()
+                cur = if pe < n && s.byte_at(pe) == 41 { pe + 1 } else { pe }
             }
-            return if defs.contains_key(mname) { 1 } else { 0 }
+            return PpEvalRes { val = if defs.contains_key(mname) { 1 } else { 0 }, pos = cur }
         }
         match defs.get(id) {
             Some(m) => {
                 if !m.is_func {
-                    return parse_pp_int(m.body.trim())
+                    return PpEvalRes { val = parse_pp_int(m.body.trim()), pos = cur }
                 }
-                return 1
+                return PpEvalRes { val = 1, pos = cur }
             }
-            None => return 0
+            None => return PpEvalRes { val = 0, pos = cur }
         }
     }
-    0
+    PpEvalRes { val = 0, pos = p0 }
 }
 
-pure fn parse_pp_int(s Text) Int {
+pure fn parse_pp_int(s Text) Int
+    ensures s.len() > 0 || result == 0
+{
     if s.len() == 0 { return 0 }
-    if s.starts_with("0x") || s.starts_with("0X") {
+    let raw = s
+    if (raw.starts_with("0x") || raw.starts_with("0X")) && raw.len() >= 2 {
         var acc = 0
         var i = 2
-        while i < s.len() {
-            let c = s.byte_at(i)
+        while i < raw.len()
+            invariant 2 <= i && i <= raw.len()
+        {
+            let c = raw.byte_at(i)
             let d = if c >= 48 && c <= 57 { c - 48 }
             else if c >= 65 && c <= 70 { c - 55 }
             else if c >= 97 && c <= 102 { c - 87 }
@@ -492,7 +632,7 @@ pure fn parse_pp_int(s Text) Int {
         }
         return acc
     }
-    match s.parse_int() {
+    match raw.parse_int() {
         Ok(v) => v
         // @allow(silent_err_swallow: C99/Plan9 #if evaluates non-numeric macro tokens to 0)
         Err(_) => 0
@@ -500,34 +640,61 @@ pure fn parse_pp_int(s Text) Int {
 }
 
 // Parse `#define` directive body after `#define`.
-pure fn parse_define_directive(rest Text) Option[MacroDef] {
+pure fn parse_define_directive(rest Text) Option[MacroDef]
+    ensures match result {
+    Some(_) => rest.len() > 0
+    None => true
+}
+{
     let n = rest.len()
     var i = 0
-    while i < n && pp_is_space(rest.byte_at(i)) { i += 1 }
+    while i < n && pp_is_space(rest.byte_at(i))
+        invariant 0 <= i && i <= n
+    {
+        i += 1
+    }
     if i >= n || !pp_is_ident_start(rest.byte_at(i)) {
         return None
     }
     let name_st = i
-    while i < n && pp_is_ident_cont(rest.byte_at(i)) { i += 1 }
+    while i < n && pp_is_ident_cont(rest.byte_at(i))
+        invariant name_st <= i && i <= n
+    {
+        i += 1
+    }
     let name = rest[name_st..i]
 
     // Function-like macro ONLY when `(` immediately follows macro name with NO whitespace!
     if i < n && rest.byte_at(i) == 40 {
         i += 1
         var params List[Text] = []
-        while i < n {
-            while i < n && pp_is_space(rest.byte_at(i)) { i += 1 }
+        while i < n
+            invariant 0 <= i && i <= n
+        {
+            while i < n && pp_is_space(rest.byte_at(i))
+                invariant 0 <= i && i <= n
+            {
+                i += 1
+            }
             if i < n && rest.byte_at(i) == 41 {
                 i += 1
                 break
             }
             let pst = i
-            while i < n && pp_is_ident_cont(rest.byte_at(i)) { i += 1 }
+            while i < n && pp_is_ident_cont(rest.byte_at(i))
+                invariant pst <= i && i <= n
+            {
+                i += 1
+            }
             let pname = rest[pst..i]
             if pname.len() > 0 {
                 params.push(pname)
             }
-            while i < n && pp_is_space(rest.byte_at(i)) { i += 1 }
+            while i < n && pp_is_space(rest.byte_at(i))
+                invariant 0 <= i && i <= n
+            {
+                i += 1
+            }
             if i < n && rest.byte_at(i) == 44 {
                 i += 1
             } else if i < n && rest.byte_at(i) == 41 {
@@ -546,15 +713,19 @@ pure fn parse_define_directive(rest Text) Option[MacroDef] {
 
 // Substitute parameter tokens in a function-like macro body.
 pure fn substitute_macro_params(body Text, params List[Text], args List[Text]) Text {
-    let tb = text.TextBuilder.new()
     let n = body.len()
+    let tb = text.TextBuilder.new()
     var i = 0
-    while i < n {
+    while i < n
+        invariant 0 <= i && i <= n
+    {
         let b = body.byte_at(i)
         if b == 34 {
             let st = i
             i += 1
-            while i < n {
+            while i < n
+                invariant st < i && i <= n
+            {
                 let c = body.byte_at(i)
                 if c == 92 && i + 1 < n { i += 2 }
                 else if c == 34 {
@@ -566,11 +737,17 @@ pure fn substitute_macro_params(body Text, params List[Text], args List[Text]) T
             tb.push(body[st..i])
         } else if pp_is_ident_start(b) {
             let st = i
-            while i < n && pp_is_ident_cont(body.byte_at(i)) { i += 1 }
+            while i < n && pp_is_ident_cont(body.byte_at(i))
+                invariant st <= i && i <= n
+            {
+                i += 1
+            }
             let id = body[st..i]
             var matched = false
             var pi = 0
-            while pi < len(params) {
+            while pi < len(params)
+                invariant 0 <= pi && pi <= len(params)
+            {
                 if params[pi] == id && pi < len(args) {
                     tb.push(args[pi])
                     matched = true
@@ -584,7 +761,11 @@ pure fn substitute_macro_params(body Text, params List[Text], args List[Text]) T
         } else if b == 35 && i + 1 < n && body.byte_at(i + 1) == 35 {
             // C preprocessor `##` token pasting
             i += 2
-            while i < n && pp_is_space(body.byte_at(i)) { i += 1 }
+            while i < n && pp_is_space(body.byte_at(i))
+                invariant 0 <= i && i <= n
+            {
+                i += 1
+            }
         } else {
             tb.push_byte(b)
             i += 1
@@ -600,7 +781,12 @@ pure fn expand_macros_line(
     line_text Text,
     defs collections.Map[Text, MacroDef],
     depth Int
-) Result[Text, P9Error] {
+) Result[Text, P9Error]
+    ensures match result {
+    Ok(_) => depth <= MAX_MACRO_EXPANSION_DEPTH
+    Err(_) => true
+}
+{
     if depth > MAX_MACRO_EXPANSION_DEPTH {
         return Err(P9Error.preproc(file, line_num, "macro expansion exceeded max depth (possible cycle)"))
     }
@@ -608,24 +794,35 @@ pure fn expand_macros_line(
     let n = line_text.len()
     var i = 0
     var changed = false
-    while i < n {
+    while i < n
+        invariant depth <= MAX_MACRO_EXPANSION_DEPTH
+    {
         let b = line_text.byte_at(i)
         if b == 34 {
             let st = i
             i += 1
-            while i < n {
+            var done_str = false
+            while i < n && !done_str
+                invariant depth <= MAX_MACRO_EXPANSION_DEPTH
+            {
                 let c = line_text.byte_at(i)
-                if c == 92 && i + 1 < n { i += 2 }
-                else if c == 34 {
+                if c == 92 && i + 1 < n {
+                    i += 2
+                } else if c == 34 {
                     i += 1
-                    break
+                    done_str = true
+                } else {
+                    i += 1
                 }
-                else { i += 1 }
             }
             tb.push(line_text[st..i])
         } else if pp_is_ident_start(b) {
             let st = i
-            while i < n && pp_is_ident_cont(line_text.byte_at(i)) { i += 1 }
+            while i < n && pp_is_ident_cont(line_text.byte_at(i))
+                invariant depth <= MAX_MACRO_EXPANSION_DEPTH
+            {
+                i += 1
+            }
             let id = line_text[st..i]
             match defs.get(id) {
                 Some(m) => {
@@ -635,14 +832,20 @@ pure fn expand_macros_line(
                     } else {
                         // Look ahead for `(`
                         var j = i
-                        while j < n && pp_is_space(line_text.byte_at(j)) { j += 1 }
+                        while j < n && pp_is_space(line_text.byte_at(j))
+                            invariant depth <= MAX_MACRO_EXPANSION_DEPTH
+                        {
+                            j += 1
+                        }
                         if j < n && line_text.byte_at(j) == 40 {
                             j += 1
                             var args List[Text] = []
                             var arg_st = j
                             var pdepth = 0
                             var closed = false
-                            while j < n {
+                            while j < n && !closed
+                                invariant depth <= MAX_MACRO_EXPANSION_DEPTH
+                            {
                                 let c = line_text.byte_at(j)
                                 if c == 40 {
                                     pdepth += 1
@@ -655,14 +858,15 @@ pure fn expand_macros_line(
                                         }
                                         j += 1
                                         closed = true
-                                        break
+                                    } else {
+                                        pdepth -= 1
+                                        j += 1
                                     }
-                                    pdepth -= 1
-                                    j += 1
                                 } else if c == 44 && pdepth == 0 {
                                     args.push(line_text[arg_st..j].trim())
-                                    j += 1
-                                    arg_st = j
+                                    let nj = j + 1
+                                    j = nj
+                                    arg_st = nj
                                 } else {
                                     j += 1
                                 }
@@ -686,7 +890,11 @@ pure fn expand_macros_line(
             }
         } else if b == 35 && i + 1 < n && line_text.byte_at(i + 1) == 35 {
             i += 2
-            while i < n && pp_is_space(line_text.byte_at(i)) { i += 1 }
+            while i < n && pp_is_space(line_text.byte_at(i))
+                invariant depth <= MAX_MACRO_EXPANSION_DEPTH
+            {
+                i += 1
+            }
         } else {
             tb.push_byte(b)
             i += 1
@@ -694,7 +902,10 @@ pure fn expand_macros_line(
     }
     let out = tb.finish()
     if changed {
-        return expand_macros_line(file, line_num, out, defs, depth + 1)
+        match expand_macros_line(file, line_num, out, defs, depth + 1) {
+            Ok(v) => return Ok(v)
+            Err(e) => return Err(e)
+        }
     }
     Ok(out)
 }
@@ -710,9 +921,13 @@ pure fn eval_macro_body_conditionals(body Text, defs collections.Map[Text, Macro
     let n = body.len()
     var pos = 0
     var first = true
-    while pos <= n {
+    while pos <= n
+        invariant 0 <= pos && pos <= n
+    {
         var end = pos
-        while end < n && body.byte_at(end) != 59 {
+        while end < n && body.byte_at(end) != 59
+            invariant pos <= end && end <= n
+        {
             end += 1
         }
         let seg = body[pos..end].trim()
@@ -771,12 +986,17 @@ pure fn pack_if_frame(parent_active Bool, this_active Bool, any_taken Bool) Int 
 pure fn preprocess_internal(
     file Text,
     src Text,
-    inout cfg PreprocConfig,
+    cfg PreprocConfig,
     inout defs collections.Map[Text, MacroDef],
     inout build_exprs List[Text],
     include_depth Int
-) Result[Text, P9Error] {
-    if include_depth > 16 {
+) Result[Text, P9Error]
+    ensures match result {
+    Ok(_) => include_depth <= cfg.max_include_depth
+    Err(_) => true
+}
+{
+    if include_depth > cfg.max_include_depth {
         return Err(P9Error.preproc(file, LineNo.first(), "nested #include exceeded max depth"))
     }
     let stripped = strip_comments_and_collect_build(file, src, build_exprs)?
@@ -785,7 +1005,9 @@ pure fn preprocess_internal(
     var if_stack List[Int] = []
 
     var li = 0
-    while li < len(lines) {
+    while li < len(lines)
+        invariant 0 <= li && li <= len(lines)
+    {
         let ln = lines[li]
         let trimmed = ln.text.trim()
         let active = if len(if_stack) == 0 {
@@ -886,7 +1108,9 @@ pure fn preprocess_internal(
             // Emit blank lines to preserve exact line numbers!
             tb.push("\n")
             var en = 0
-            while en < ln.extra_nls {
+            while en < ln.extra_nls
+                invariant 0 <= en
+            {
                 tb.push("\n")
                 en += 1
             }
@@ -895,7 +1119,9 @@ pure fn preprocess_internal(
             tb.push(expanded)
             tb.push("\n")
             var en = 0
-            while en < ln.extra_nls {
+            while en < ln.extra_nls
+                invariant 0 <= en
+            {
                 tb.push("\n")
                 en += 1
             }
@@ -903,7 +1129,9 @@ pure fn preprocess_internal(
             // Skipped inactive conditional branch: preserve line numbers!
             tb.push("\n")
             var en = 0
-            while en < ln.extra_nls {
+            while en < ln.extra_nls
+                invariant 0 <= en
+            {
                 tb.push("\n")
                 en += 1
             }
@@ -931,12 +1159,27 @@ pure fn strip_include_quotes(s Text) Text {
 
 impl PreprocConfig {
     /// Preprocess a Plan 9 `.s` assembly file using `self`.
-    pub pure fn preprocess(self, file Text, src Text) Result[PreprocOutput, P9Error] {
+    pub pure fn preprocess(self, file Text, src Text) Result[PreprocOutput, P9Error]
+        ensures match result {
+        Ok(_) => true
+        Err(_) => src.len() > 0
+    }
+    {
+        if src.len() == 0 {
+            return Ok(PreprocOutput {
+                    source = "",
+                    build_exprs = [],
+                    build_match = true,
+            })
+        }
+        let raw_src = src
         // Clone initial defines so preprocessing is pure and repeatable.
         var defs = collections.Map[Text, MacroDef].new()
         let keys = self.defines.keys()
         var ki = 0
-        while ki < len(keys) {
+        while ki < len(keys)
+            invariant 0 <= ki && ki <= len(keys)
+        {
             let k = keys[ki]
             match self.defines.get(k) {
                 Some(v) => defs.set(k, v)
@@ -944,16 +1187,17 @@ impl PreprocConfig {
             }
             ki += 1
         }
-        var cfg_mut = self
         var build_exprs List[Text] = []
-        let out_src = preprocess_internal(file, src, cfg_mut, defs, build_exprs, 0)?
+        let out_src = preprocess_internal(file, raw_src, self, defs, build_exprs, 0)?
 
         var matches = true
-        if cfg_mut.build_tags.len() > 0 && len(build_exprs) > 0 {
+        if self.build_tags.len() > 0 && len(build_exprs) > 0 {
             var bi = 0
-            while bi < len(build_exprs) {
-                var pos = 0
-                if !eval_build_expr_at(build_exprs[bi], cfg_mut.build_tags, pos) {
+            while bi < len(build_exprs)
+                invariant 0 <= bi && bi <= len(build_exprs)
+            {
+                let br = eval_build_expr_at(build_exprs[bi], self.build_tags, ParsePos.from(0))
+                if !br.val {
                     matches = false
                     break
                 }

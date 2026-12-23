@@ -18,32 +18,52 @@ import std.verify
 
 /// Kova KIR SSA virtual register ID (`%v0`, `%v1`, ...; sentinel `-1` for void/none).
 @derive(Eq, Ord, Hash)
-pub type KirValId = Int
+pub type KirValId = Int where self >= -1
 
 impl KirValId {
-    pub pure fn none() KirValId { KirValId.from(-1) }
+    pub pure fn none() KirValId
+        ensures result.raw() == -1
+    {
+        KirValId.from(-1)
+    }
     pub pure fn is_valid(self) Bool { self.raw() >= 0 }
 }
 
 /// Hoisted `stack_slot.ptr<as0>` pointer ID allocated in `bb0` (sentinel `-1` for none).
 /// Nominally distinct from `KirValId` so `store_slot_i64(slot, val)` can never swap args!
 @derive(Eq, Ord, Hash)
-pub type KirSlotId = Int
+pub type KirSlotId = Int where self >= -1
 
 impl KirSlotId {
-    pub pure fn none() KirSlotId { KirSlotId.from(-1) }
+    pub pure fn none() KirSlotId
+        ensures result.raw() == -1
+    {
+        KirSlotId.from(-1)
+    }
     pub pure fn is_valid(self) Bool { self.raw() >= 0 }
     /// Explicit projection of a hoisted stack-slot pointer into an SSA `ptr<as0>` value ID.
-    pub pure fn as_val(self) KirValId { KirValId.from(self.raw()) }
+    pub pure fn as_val(self) KirValId
+        ensures result.raw() == self.raw()
+    {
+        KirValId.from(self.raw())
+    }
 }
 
 /// Kova KIR basic block ID (`bb0`, `bb1`, ...; sentinel `-1` for none).
 @derive(Eq, Ord, Hash)
-pub type KirBlockId = Int
+pub type KirBlockId = Int where self >= -1
 
 impl KirBlockId {
-    pub pure fn entry() KirBlockId { KirBlockId.from(0) }
-    pub pure fn none() KirBlockId { KirBlockId.from(-1) }
+    pub pure fn entry() KirBlockId
+        ensures result.raw() == 0
+    {
+        KirBlockId.from(0)
+    }
+    pub pure fn none() KirBlockId
+        ensures result.raw() == -1
+    {
+        KirBlockId.from(-1)
+    }
     pub pure fn is_valid(self) Bool { self.raw() >= 0 }
 }
 
@@ -53,8 +73,16 @@ pub type InstrIdx = Int
 
 impl InstrIdx {
     pub pure fn zero() InstrIdx { InstrIdx.from(0) }
-    pub pure fn next(self) InstrIdx { InstrIdx.from(self.raw() + 1) }
-    pub pure fn offset(self, delta Int) InstrIdx { InstrIdx.from(self.raw() + delta) }
+    pub pure fn next(self) InstrIdx
+        ensures result.raw() == self.raw() + 1
+    {
+        InstrIdx.from(self.raw() + 1)
+    }
+    pub pure fn offset(self, delta Int) InstrIdx
+        ensures result.raw() == self.raw() + delta
+    {
+        InstrIdx.from(self.raw() + delta)
+    }
 }
 
 // =========================================================================
@@ -199,11 +227,31 @@ pub type AbiRegId = Int where self >= -1 && self <= 40
 impl AbiRegId {
     pub pure fn none() AbiRegId { AbiRegId.from(-1) }
     pub pure fn is_valid(self) Bool { self.raw() >= 0 }
-    pub pure fn from_arm64(r Arm64GprId) AbiRegId { AbiRegId.from(r.raw()) }
-    pub pure fn from_amd64(r Amd64GprId) AbiRegId { AbiRegId.from(r.raw()) }
-    pub pure fn from_riscv64(r Riscv64GprId) AbiRegId { AbiRegId.from(r.raw()) }
-    pub pure fn from_arm32(r Arm32GprId) AbiRegId { AbiRegId.from(r.raw()) }
-    pub pure fn from_wasm(r WasmLocalId) AbiRegId { AbiRegId.from(r.raw()) }
+    pub pure fn from_arm64(r Arm64GprId) AbiRegId
+        ensures result.raw() == r.raw()
+    {
+        AbiRegId.from(r.raw())
+    }
+    pub pure fn from_amd64(r Amd64GprId) AbiRegId
+        ensures result.raw() == r.raw()
+    {
+        AbiRegId.from(r.raw())
+    }
+    pub pure fn from_riscv64(r Riscv64GprId) AbiRegId
+        ensures result.raw() == r.raw()
+    {
+        AbiRegId.from(r.raw())
+    }
+    pub pure fn from_arm32(r Arm32GprId) AbiRegId
+        ensures result.raw() == r.raw()
+    {
+        AbiRegId.from(r.raw())
+    }
+    pub pure fn from_wasm(r WasmLocalId) AbiRegId
+        ensures result.raw() == r.raw()
+    {
+        AbiRegId.from(r.raw())
+    }
 }
 
 // =========================================================================
@@ -216,7 +264,11 @@ pub type FpOff = Int
 
 impl FpOff {
     pub pure fn zero() FpOff { FpOff.from(0) }
-    pub pure fn offset(self, delta Int) FpOff { FpOff.from(self.raw() + delta) }
+    pub pure fn offset(self, delta Int) FpOff
+        ensures result.raw() == self.raw() + delta
+    {
+        FpOff.from(self.raw() + delta)
+    }
 }
 
 /// `DATA` / `GLOBL` static symbol byte offset & relocation offset.
@@ -225,7 +277,11 @@ pub type DataOff = Int
 
 impl DataOff {
     pub pure fn zero() DataOff { DataOff.from(0) }
-    pub pure fn offset(self, delta Int) DataOff { DataOff.from(self.raw() + delta) }
+    pub pure fn offset(self, delta Int) DataOff
+        ensures result.raw() == self.raw() + delta
+    {
+        DataOff.from(self.raw() + delta)
+    }
 }
 
 /// One-based Plan 9 source line number (nominally distinct from widths, indices, and offsets).
@@ -234,7 +290,11 @@ pub type LineNo = Int
 
 impl LineNo {
     pub pure fn first() LineNo { LineNo.from(1) }
-    pub pure fn next(self) LineNo { LineNo.from(self.raw() + 1) }
+    pub pure fn next(self) LineNo
+        ensures result.raw() == self.raw() + 1
+    {
+        LineNo.from(self.raw() + 1)
+    }
 }
 
 /// One-based Plan 9 source column number.
@@ -243,17 +303,27 @@ pub type ColNo = Int
 
 impl ColNo {
     pub pure fn first() ColNo { ColNo.from(1) }
-    pub pure fn next(self) ColNo { ColNo.from(self.raw() + 1) }
+    pub pure fn next(self) ColNo
+        ensures result.raw() == self.raw() + 1
+    {
+        ColNo.from(self.raw() + 1)
+    }
 }
 
 /// Go `textflag.h` attribute bitmask (`NOSPLIT`, `NOFRAME`, `RODATA`, `NOPTR`, `LOCAL`, ...).
 @derive(Eq, Ord, Hash)
-pub type TextFlagMask = Int
+pub type TextFlagMask = Int where self >= 0
 
 impl TextFlagMask {
     pub pure fn empty() TextFlagMask { TextFlagMask.from(0) }
-    pub pure fn has(self, flag TextFlagMask) Bool { (self.raw() & flag.raw()) != 0 }
-    pub pure fn with(self, flag TextFlagMask) TextFlagMask {
+    pub pure fn has(self, flag TextFlagMask) Bool
+        ensures result == ((self.raw() & flag.raw()) != 0)
+    {
+        (self.raw() & flag.raw()) != 0
+    }
+    pub pure fn with(self, flag TextFlagMask) TextFlagMask
+        ensures result.raw() >= 0
+    {
         TextFlagMask.from(self.raw() | flag.raw())
     }
 }
@@ -263,8 +333,14 @@ impl TextFlagMask {
 pub type CondFlagMask = Int where self >= 0 && self <= 15
 
 impl CondFlagMask {
-    pub pure fn has(self, flag CondFlagMask) Bool { (self.raw() & flag.raw()) != 0 }
-    pub pure fn with(self, flag CondFlagMask) CondFlagMask {
+    pub pure fn has(self, flag CondFlagMask) Bool
+        ensures result == ((self.raw() & flag.raw()) != 0)
+    {
+        (self.raw() & flag.raw()) != 0
+    }
+    pub pure fn with(self, flag CondFlagMask) CondFlagMask
+        ensures result.raw() >= 0 && result.raw() <= 15
+    {
         CondFlagMask.from((self.raw() | flag.raw()) & 15)
     }
 }
@@ -274,8 +350,14 @@ impl CondFlagMask {
 pub type CpuFeatureMask = Int where self >= 0
 
 impl CpuFeatureMask {
-    pub pure fn has(self, feat CpuFeatureMask) Bool { (self.raw() & feat.raw()) != 0 }
-    pub pure fn with(self, feat CpuFeatureMask) CpuFeatureMask {
+    pub pure fn has(self, feat CpuFeatureMask) Bool
+        ensures result == ((self.raw() & feat.raw()) != 0)
+    {
+        (self.raw() & feat.raw()) != 0
+    }
+    pub pure fn with(self, feat CpuFeatureMask) CpuFeatureMask
+        ensures result.raw() >= 0
+    {
         CpuFeatureMask.from(self.raw() | feat.raw())
     }
 }
