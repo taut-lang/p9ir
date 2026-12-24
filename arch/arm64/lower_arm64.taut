@@ -395,10 +395,28 @@ impl Arm64Lower {
         ins core.AsmInst,
         inout mb core.KirModuleBuilder
     ) Result[Bool, core.P9Error] {
-        let mn = ins.mnemonic
-        let ops = ins.operands
+        // Decode `WORD $imm32` inline once (provably non-recursive: eliminates self-SCC frame blowup
+        // under Kova Gate P2 `E_RECURSIVE_STACK_FRAME_LIMIT`).
+        var cur_ins = ins
+        if cur_ins.mnemonic == "WORD" {
+            if len(cur_ins.operands) == 1 && cur_ins.operands[0].kind == core.OperandKind.Imm {
+                match decode_arm64_raw_word(cur_ins.operands[0].imm, cur_ins.line) {
+                    Some(decoded) => {
+                        cur_ins = decoded
+                    }
+                    None => {
+                        self.fb.emit_asm_word(cur_ins.operands[0].imm)
+                        return Ok(true)
+                    }
+                }
+            } else {
+                return Err(core.P9Error.lower(self.ctx.file_name, cur_ins.line, cur_ins.mnemonic, "WORD requires $imm32"))
+            }
+        }
+        let mn = cur_ins.mnemonic
+        let ops = cur_ins.operands
         let nops = len(ops)
-        let line = ins.line
+        let line = cur_ins.line
 
         // Directives / Hardware hints / No-ops / Barriers / System
         if mn.match("PCALIGN" | "NOP" | "NOOP" | "HINT" | "PRFM" | "FUNCDATA" | "PCDATA") {
@@ -411,20 +429,6 @@ impl Arm64Lower {
         if mn == "YIELD" {
             self.fb.emit_pause()
             return Ok(true)
-        }
-        if mn == "WORD" {
-            if nops == 1 && ops[0].kind == core.OperandKind.Imm {
-                match decode_arm64_raw_word(ops[0].imm, line) {
-                    Some(decoded) => {
-                        return self.lower_inst(idx, decoded, mb)
-                    }
-                    None => {
-                        self.fb.emit_asm_word(ops[0].imm)
-                        return Ok(true)
-                    }
-                }
-            }
-            return Err(core.P9Error.lower(self.ctx.file_name, line, mn, "WORD requires $imm32"))
         }
         if mn == "SVC" {
             // Linux ARM64 syscall: nr in R8, args in R0..R5, result in R0
@@ -1038,13 +1042,13 @@ impl Arm64Lower {
         }
 
         // ---- 8, 9 & 10. Scalar FP, NEON, Crypto & SVE/SVE2 (`lower_arm64_{vec,crypto,sve}.taut`) ----
-        if self.lower_arm64_fp_neon(ins)? {
+        if self.lower_arm64_fp_neon(cur_ins)? {
             return Ok(true)
         }
-        if self.lower_arm64_ext(ins, mb)? {
+        if self.lower_arm64_ext(cur_ins, mb)? {
             return Ok(true)
         }
-        if self.lower_arm64_sve(ins, mb)? {
+        if self.lower_arm64_sve(cur_ins, mb)? {
             return Ok(true)
         }
 
