@@ -190,6 +190,158 @@ pub fn main() Int {
         "Lean4:DirectExport+P9IrMetatheory.data_byte_index_safe"
     )
 
+    // 8. Extended Frame (`NOSPLIT`/`NOFRAME`), `DATA`/`GLOBL`, Vector & Extended `FACT` Kernels (`core/kernels/opt_kernels.taut`)
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_nosplit_frame_ok",
+        "Lean4:DirectExport+P9IrMetatheory.p9_nosplit_frame_ok_iff"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_noframe_valid",
+        "Lean4:DirectExport+P9IrMetatheory.p9_noframe_valid_iff"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_data_spans_disjoint",
+        "Lean4:DirectExport+P9IrMetatheory.p9_data_spans_disjoint_symm"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_data_within_globl",
+        "Lean4:DirectExport+P9IrMetatheory.p9_data_within_globl_byte_in_bounds"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_nonnull_slot_addr_valid",
+        "Lean4:DirectExport+P9IrMetatheory.p9_nonnull_slot_addr_pos"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_aligned_fact_valid",
+        "Lean4:DirectExport+P9IrMetatheory.p9_aligned_fact_valid_bounds"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_bitcount_range_hi",
+        "Lean4:DirectExport+P9IrMetatheory.p9_bitcount_range_hi_exact"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_shift_range_valid",
+        "Lean4:DirectExport+P9IrMetatheory.p9_shift_range_valid_64_iff"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_vec_lane_count",
+        "Lean4:DirectExport+P9IrMetatheory.p9_vec_lane_count_mul_eq_vecBits"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_plan9_dst_operand_idx",
+        "Lean4:DirectExport+P9IrMetatheory.p9_dst_operand_idx_bounds"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_zext32_upper_zero",
+        "Lean4:DirectExport+P9IrMetatheory.p9_zext32_upper_zero_iff"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_int_range_add_nsw_valid",
+        "Lean4:DirectExport+P9IrMetatheory.p9_intRange_narrow_add_no_signed_overflow"
+    )
+
+    // 9. `A-11 v2` `TargetCaps` & `TargetLoweringPolicy` Bridges (`core/target_caps.taut`)
+    manifest.add(
+        "core/target_caps.taut",
+        "x64_mnemonic_bitmanip_kind",
+        "Lean4:P9IrMetatheory.p9_x64_bitmanip_req_feat_code_exact"
+    )
+    manifest.add(
+        "core/target_caps.taut",
+        "x64_mnemonic_req_feat_lo",
+        "Lean4:P9IrMetatheory.p9_x64_bitmanip_req_feat_code_exact"
+    )
+    manifest.add(
+        "core/target_caps.taut",
+        "to_cap_arch",
+        "Lean4:P9IrMetatheory.target_cap_arch_bridge_roundtrip"
+    )
+    manifest.add(
+        "core/target_caps.taut",
+        "default_target_caps",
+        "Lean4:P9IrMetatheory.target_cap_arch_bridge_roundtrip"
+    )
+    manifest.add(
+        "core/target_caps.taut",
+        "target_caps_for_profile",
+        "Lean4:P9IrMetatheory.p9_def296_v3_has_all_three_and_fma"
+    )
+    manifest.add(
+        "core/target_caps.taut",
+        "should_expand_clz",
+        "Lean4:P9IrMetatheory.p9_should_expand_caps_enforced_iff_no_hw"
+    )
+    manifest.add(
+        "core/target_caps.taut",
+        "should_expand_ctz",
+        "Lean4:P9IrMetatheory.p9_should_expand_caps_enforced_iff_no_hw"
+    )
+    manifest.add(
+        "core/target_caps.taut",
+        "should_expand_popcnt",
+        "Lean4:P9IrMetatheory.p9_should_expand_caps_enforced_iff_no_hw"
+    )
+    manifest.add(
+        "core/target_caps.taut",
+        "should_expand_bitrev",
+        "Lean4:P9IrMetatheory.p9_should_expand_caps_enforced_iff_no_hw"
+    )
+    manifest.add(
+        "core/target_caps.taut",
+        "can_contract_fma",
+        "Lean4:P9IrMetatheory.p9_def295_contraction_iff_dual_gate"
+    )
+
+    // 10. Direct Binary KBC v1/v2 Wire Bridges & Checked Mappers (`core/kbc_emit.taut`)
+    manifest.add("core/kbc_emit.taut", "to_kbc_tag", "Lean4:P9IrMetatheory.kirTy_tag_roundtrip")
+    manifest.add("core/kbc_emit.taut", "to_kova_target", "Lean4:P9IrMetatheory.arch_kova_target_iff_64bit")
+    manifest.add("core/kbc_emit.taut", "kbc_binop_code", "Lean4:P9IrMetatheory.kbcBinOp_injective")
+    manifest.add("core/kbc_emit.taut", "kbc_icmp_pred", "Lean4:P9IrMetatheory.kbcIcmpPred_injective")
+    manifest.add("core/kbc_emit.taut", "kbc_fcmp_pred", "Lean4:P9IrMetatheory.kbcFcmpPred_injective")
+    manifest.add("core/kbc_emit.taut", "kbc_mem_order", "Lean4:P9IrMetatheory.kbcMemOrder_injective")
+    manifest.add("core/kbc_emit.taut", "kbc_atomic_rmw_op", "Lean4:P9IrMetatheory.kbcAtomicRmw_injective")
+    manifest.add("core/kbc_emit.taut", "map_kbc_vreg", "Lean4:P9IrMetatheory.mapKbcId_some_in_bounds")
+    manifest.add("core/kbc_emit.taut", "map_kbc_bb", "Lean4:P9IrMetatheory.mapKbcId_some_in_bounds")
+    manifest.add("core/kbc_emit.taut", "emit_kbc_const_int", "Lean4:P9IrMetatheory.kirTy_const_int_exact")
+
+    // 11. ABI0/ABIInternal Frame Layout, Slot Sort & DATA Blob Packer (`core/abi.taut`)
+    manifest.add("core/abi.taut", "abi0_i64", "Lean4:P9IrMetatheory.layoutSlots_pairwise_disjoint")
+    manifest.add("core/abi.taut", "abi0_typed", "Lean4:P9IrMetatheory.abi0_params_rets_disjoint")
+    manifest.add("core/abi.taut", "fp_frame_bytes", "Lean4:P9IrMetatheory.fpFrameBytes_invariants")
+    manifest.add("core/abi.taut", "amd64_raw_arg_pos", "Lean4:P9IrMetatheory.amd64_raw_arg_pos_roundtrip")
+    manifest.add("core/abi.taut", "x86_32_raw_arg_pos", "Lean4:P9IrMetatheory.x86_32_raw_arg_pos_roundtrip")
+    manifest.add("core/abi.taut", "abi_internal_arg_pos", "Lean4:P9IrMetatheory.arch_abi_arg_pos_roundtrip")
+    manifest.add("core/abi.taut", "sort_slots_by_offset", "Lean4:P9IrMetatheory.insertionSort_sorted")
+    manifest.add("core/abi.taut", "assemble_data_blobs", "Lean4:P9IrMetatheory.lePack8_roundtrip")
+
+    // 12. Adapter, Trap-Free Div, LL/SC Atomics & SSA Allocator (`core/{mod_asm_adapter,kir_builder*,exclusive}.taut`)
+    manifest.add(
+        "core/mod_asm_adapter.taut",
+        "to_kova_asm_arch",
+        "Lean4:P9IrMetatheory.kova_asm_arch_bridge_bijection"
+    )
+    manifest.add(
+        "core/mod_asm_adapter.taut",
+        "adapt_data_val_kind",
+        "Lean4:P9IrMetatheory.adapt_data_val_kind_bijection"
+    )
+    manifest.add("core/kir_builder_math.taut", "safe_udiv_i64", "Lean4:P9IrMetatheory.safeUdivDenom_ne_zero")
+    manifest.add("core/kir_builder_math.taut", "safe_sdiv_i64", "Lean4:P9IrMetatheory.safeSdivDenom_trap_free")
+    manifest.add("core/exclusive.taut", "emit_sc_store", "Lean4:P9IrMetatheory.llsc_step_success_iff_match")
+    manifest.add("core/kir_builder.taut", "alloc_val", "Lean4:P9IrMetatheory.allocVal_strict_mono")
+
     var update_mode = (env.Env.get("P9IR_PINS_UPDATE") ?? "0") == "1"
     var self_test = true
     for _, a in args.program_args() {

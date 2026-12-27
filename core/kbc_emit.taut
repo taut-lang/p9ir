@@ -301,7 +301,7 @@ pure fn compute_reachable_rpo(blocks List[KirBlock]) List[Int]
 
 pure fn map_kbc_vreg(val_map List[Int], v KirValId, mod_name Text, fn_name Text) Result[Int, P9Error] {
     let raw = v.raw()
-    if raw < 0 || raw >= val_map.len() || val_map[raw] < 0 {
+    if raw < 0 || raw >= val_map.len() {
         return Err(
             P9Error.lower(
                 mod_name,
@@ -311,7 +311,18 @@ pure fn map_kbc_vreg(val_map List[Int], v KirValId, mod_name Text, fn_name Text)
             )
         )
     }
-    Ok(val_map[raw])
+    let mapped = val_map[raw]
+    if mapped < 0 {
+        return Err(
+            P9Error.lower(
+                mod_name,
+                LineNo.first(),
+                fn_name,
+                f"KBC v1 emit: unresolved or non-dominating SSA value %v{raw} in `@{fn_name}`",
+            )
+        )
+    }
+    Ok(mapped)
 }
 
 pure fn map_kbc_vreg_list(
@@ -331,7 +342,7 @@ pure fn map_kbc_vreg_list(
 
 pure fn map_kbc_bb(bb_map List[Int], target KirBlockId, mod_name Text, fn_name Text) Result[Int, P9Error] {
     let raw = target.raw()
-    if raw < 0 || raw >= bb_map.len() || bb_map[raw] < 0 {
+    if raw < 0 || raw >= bb_map.len() {
         return Err(
             P9Error.lower(
                 mod_name,
@@ -341,7 +352,18 @@ pure fn map_kbc_bb(bb_map List[Int], target KirBlockId, mod_name Text, fn_name T
             )
         )
     }
-    Ok(bb_map[raw])
+    let mapped = bb_map[raw]
+    if mapped < 0 {
+        return Err(
+            P9Error.lower(
+                mod_name,
+                LineNo.first(),
+                fn_name,
+                f"KBC v1 emit: invalid or unreachable branch target bb{raw} in `@{fn_name}`",
+            )
+        )
+    }
+    Ok(mapped)
 }
 
 pure fn check_kb_errors(kb ksdk.KbcBuilder, mod_name Text, fn_name Text) Result[Bool, P9Error] {

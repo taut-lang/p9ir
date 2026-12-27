@@ -594,16 +594,24 @@ impl ScanFileReport {
         var supported_insts = 0
 
         var ti = 0
-        while ti < len(asm.texts) {
+        while ti < asm.texts.len()
+            invariant 0 <= ti && ti <= asm.texts.len()
+            invariant 0 <= total_insts && total_insts <= 1000000000
+            invariant 0 <= supported_insts && supported_insts <= 1000000000
+        {
             let items = asm.texts[ti].items
             var ii = 0
-            while ii < len(items) {
+            while ii < items.len()
+                invariant 0 <= ii && ii <= items.len()
+                invariant 0 <= total_insts && total_insts <= 1000000000
+                invariant 0 <= supported_insts && supported_insts <= 1000000000
+            {
                 let it = items[ii]
                 if it.kind == AsmItemKind.Inst {
                     let mn = it.inst.mnemonic
                     let base_mn = strip_mnemonic_suffixes(mn)
                     let fmt = it.inst.describe_form(arch)
-                    total_insts += 1
+                    if total_insts < 1000000000 { total_insts += 1 }
                     let spec = OpSpec.lookup(arch, mn)
                     if !seen_mn.contains(base_mn) {
                         seen_mn.insert(base_mn)
@@ -614,7 +622,7 @@ impl ScanFileReport {
                         unique_fmts.push(fmt)
                     }
                     if spec.supported {
-                        supported_insts += 1
+                        if supported_insts < 1000000000 { supported_insts += 1 }
                         if !supp_fmt_seen.contains(fmt) {
                             supp_fmt_seen.insert(fmt)
                             supp_fmts.push(fmt)
@@ -659,7 +667,10 @@ pure fn single_tailjump_target(td TextDecl) Option[(Text, Bool)] {
     var sym = ""
     var is_loc = false
     var i = 0
-    while i < len(td.items) {
+    while i < td.items.len()
+        invariant 0 <= i && i <= td.items.len()
+        invariant 0 <= count && count <= 2
+    {
         let it = td.items[i]
         if it.kind == AsmItemKind.Inst {
             let mn = it.inst.mnemonic
@@ -669,7 +680,7 @@ pure fn single_tailjump_target(td TextDecl) Option[(Text, Bool)] {
             }
             count += 1
             if count > 1 { return None }
-            if (mn == "B" || mn == "JMP") && len(it.inst.operands) == 1 {
+            if (mn == "B" || mn == "JMP") && it.inst.operands.len() == 1 {
                 let op = it.inst.operands[0]
                 if op.kind == OperandKind.SymRef {
                     sym = op.reg

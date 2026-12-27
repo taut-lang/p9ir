@@ -799,7 +799,7 @@ pub pure fn try_parse_f64_lit_bits(s Text) Result[Int, Text]
         var saw_digit = false
         while i < n
             invariant 2 <= i && i <= n
-            invariant frac_bits >= 0
+            invariant 0 <= frac_bits && frac_bits <= 100004
         {
             let b = body.byte_at(i)
             if b == 112 || b == 80 {
@@ -818,7 +818,7 @@ pub pure fn try_parse_f64_lit_bits(s Text) Result[Int, Text]
             if d >= 0 {
                 saw_digit = true
                 mant = mant * 16.0 + d.as(Float)
-                if in_frac { frac_bits += 4 }
+                if in_frac && frac_bits <= 100000 { frac_bits += 4 }
             }
             i += 1
         }
@@ -835,10 +835,13 @@ pub pure fn try_parse_f64_lit_bits(s Text) Result[Int, Text]
         var exp_val = 0
         while i < n
             invariant 0 <= i && i <= n
+            invariant 0 <= exp_val && exp_val <= 10000000
         {
             let b = body.byte_at(i)
             if b >= 48 && b <= 57 {
-                exp_val = exp_val * 10 + (b - 48)
+                if exp_val < 1000000 {
+                    exp_val = exp_val * 10 + (b - 48)
+                }
             }
             i += 1
         }

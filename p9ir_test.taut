@@ -3336,3 +3336,62 @@ fn test_kbc_v2_fact_adversarial_tamper_and_forgery_negative_controls() {
     assert ksdk.kbc_mem_fact_invalidated_by_write(true, 1, true, 2, false)
     assert !ksdk.kbc_mem_fact_invalidated_by_write(true, 1, true, 2, true)
 }
+
+@test
+fn test_formal500_extended_checkfree_kernels_and_negative_controls() {
+    // 1. Go `NOSPLIT` (`StackLimit = 792`) & `NOFRAME` preconditions + negative controls
+    assert p9_nosplit_frame_ok(0)
+    assert p9_nosplit_frame_ok(128)
+    assert p9_nosplit_frame_ok(792)
+    assert !p9_nosplit_frame_ok(-8)
+    assert !p9_nosplit_frame_ok(793)
+    assert p9_noframe_valid(0, true)
+    assert !p9_noframe_valid(8, true)
+    assert !p9_noframe_valid(0, false)
+
+    // 2. `DATA`/`GLOBL` span disjointness & envelope containment + negative controls
+    assert p9_data_spans_disjoint(0, 8, 8, 8)
+    assert p9_data_spans_disjoint(16, 4, 0, 8)
+    assert !p9_data_spans_disjoint(0, 8, 4, 8)
+    assert !p9_data_spans_disjoint(0, 16, 4, 4)
+    assert p9_data_within_globl(0, 8, 16)
+    assert p9_data_within_globl(8, 8, 16)
+    assert !p9_data_within_globl(12, 8, 16)
+
+    // 3. `.kbc` v2 `NonNull`, `Aligned`, `Bitcount`, `Shift`, `IntRange` add NSW + negative controls
+    assert p9_nonnull_slot_addr_valid(4096, 16)
+    assert !p9_nonnull_slot_addr_valid(0, 16)
+    assert !p9_nonnull_slot_addr_valid(4096, -8)
+    assert p9_aligned_fact_valid(1)
+    assert p9_aligned_fact_valid(8)
+    assert p9_aligned_fact_valid(16)
+    assert p9_aligned_fact_valid(4096)
+    assert !p9_aligned_fact_valid(0)
+    assert !p9_aligned_fact_valid(3)
+    assert !p9_aligned_fact_valid(8192)
+    assert p9_bitcount_range_hi(32) == 32
+    assert p9_bitcount_range_hi(64) == 64
+    assert p9_bitcount_range_hi(16) == -1
+    assert p9_shift_range_valid(32, 0)
+    assert p9_shift_range_valid(32, 31)
+    assert !p9_shift_range_valid(32, 32)
+    assert p9_shift_range_valid(64, 63)
+    assert !p9_shift_range_valid(64, 64)
+    assert p9_int_range_add_nsw_valid(-100, 100, -2147483648, 2147483647)
+    assert !p9_int_range_add_nsw_valid(10, 5, 0, 10)
+    assert !p9_int_range_add_nsw_valid(0, 2147483648, 0, 1)
+
+    // 4. Vector geometry, Plan 9 dst operand index & 32-bit zero-extension bounds
+    assert p9_vec_lane_count(128, 8) == 16
+    assert p9_vec_lane_count(256, 32) == 8
+    assert p9_vec_lane_count(512, 64) == 8
+    assert p9_vec_lane_count(128, 24) == 0
+    assert p9_plan9_dst_operand_idx(2) == 1
+    assert p9_plan9_dst_operand_idx(3) == 2
+    assert p9_plan9_dst_operand_idx(1) == -1
+    assert p9_plan9_dst_operand_idx(7) == -1
+    assert p9_zext32_upper_zero(0)
+    assert p9_zext32_upper_zero(4294967295)
+    assert !p9_zext32_upper_zero(4294967296)
+    assert !p9_zext32_upper_zero(-1)
+}

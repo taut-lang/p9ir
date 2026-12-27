@@ -264,7 +264,7 @@ pure fn attach_p9ir_sealed_facts(
                     && val_is_const[a1_raw]
                 {
                     let sh = val_const_imm[a1_raw]
-                    if sh >= 0 && sh <= 63 {
+                    if p9_shift_range_valid(64, sh) {
                         p9_try_attach_int_range(
                             kb,
                             val_has_fact,
@@ -304,71 +304,79 @@ pure fn attach_p9ir_sealed_facts(
                     && val_is_narrow32[a0_raw]
                     && val_is_narrow32[a1_raw]
                     && dst_raw >= 0
-                    && dst_raw < val_cap
+                    && dst_raw < val_has_fact.len()
                     && kdst >= 0
-                    && !val_has_fact[dst_raw]
                 {
-                    val_has_fact[dst_raw] = true
-                    kb.add_sealed_fact(
-                        ksdk.KbcFact.no_signed_overflow(
-                            kdst,
-                            kbb,
-                            ksdk.KbcFactEvidenceKind.DomDerived,
-                            "auto",
-                        ),
-                        "p9ir:narrow_add_sub_nsw",
-                    )
+                    if !val_has_fact[dst_raw] {
+                        val_has_fact[dst_raw] = true
+                        kb.add_sealed_fact(
+                            ksdk.KbcFact.no_signed_overflow(
+                                kdst,
+                                kbb,
+                                ksdk.KbcFactEvidenceKind.DomDerived,
+                                "auto",
+                            ),
+                            "p9ir:narrow_add_sub_nsw",
+                        )
+                    }
                 }
             } else if ins.kind == KirInstKind.Intrin && ins.ty == KirTy.I64
                 && ins.intrin_op.match(KirIntrinOp.Clz | KirIntrinOp.Ctz | KirIntrinOp.Popcnt)
             {
-                p9_try_attach_int_range(
-                    kb,
-                    val_has_fact,
-                    dst_raw,
-                    kdst,
-                    kbb,
-                    0,
-                    64,
-                    ksdk.KbcFactEvidenceKind.DomDerived,
-                    "p9ir:bitcount64_range",
-                )
+                let bc_hi = p9_bitcount_range_hi(64)
+                if bc_hi >= 0 {
+                    p9_try_attach_int_range(
+                        kb,
+                        val_has_fact,
+                        dst_raw,
+                        kdst,
+                        kbb,
+                        0,
+                        bc_hi,
+                        ksdk.KbcFactEvidenceKind.DomDerived,
+                        "p9ir:bitcount64_range",
+                    )
+                }
                 if dst_raw >= 0 && dst_raw < val_cap {
                     val_is_narrow32[dst_raw] = true
                 }
-            } else if ins.kind == KirInstKind.Bitcast && ins.ty == KirTy.F64 && dst_raw >= 0 && dst_raw < val_cap
+            } else if ins.kind == KirInstKind.Bitcast && ins.ty == KirTy.F64 && dst_raw >= 0
+                && dst_raw < val_has_fact.len()
                 && kdst >= 0
             {
                 let a0_raw = ins.a0.raw()
                 if a0_raw >= 0 && a0_raw < val_cap && val_is_const[a0_raw]
                     && p9_f64_bits_are_finite(val_const_imm[a0_raw])
-                    && !val_has_fact[dst_raw]
                 {
+                    if !val_has_fact[dst_raw] {
+                        val_has_fact[dst_raw] = true
+                        kb.add_sealed_fact(
+                            ksdk.KbcFact.finite_float(
+                                kdst,
+                                kbb,
+                                ksdk.KbcFactEvidenceKind.FrontendReceipt,
+                                "auto",
+                            ),
+                            "p9ir:const_finite_f64",
+                        )
+                    }
+                }
+            } else if ins.kind.match(KirInstKind.Sitofp | KirInstKind.Uitofp) && ins.ty == KirTy.F64
+                && dst_raw >= 0 && dst_raw < val_has_fact.len() && kdst >= 0
+            {
+                // Every 64-bit signed/unsigned integer converts to a finite IEEE-754 binary64 value (|x| <= 2^64 < 2^1024).
+                if !val_has_fact[dst_raw] {
                     val_has_fact[dst_raw] = true
                     kb.add_sealed_fact(
                         ksdk.KbcFact.finite_float(
                             kdst,
                             kbb,
-                            ksdk.KbcFactEvidenceKind.FrontendReceipt,
+                            ksdk.KbcFactEvidenceKind.DomDerived,
                             "auto",
                         ),
-                        "p9ir:const_finite_f64",
+                        "p9ir:int_to_f64_finite",
                     )
                 }
-            } else if ins.kind.match(KirInstKind.Sitofp | KirInstKind.Uitofp) && ins.ty == KirTy.F64
-                && dst_raw >= 0 && dst_raw < val_cap && kdst >= 0 && !val_has_fact[dst_raw]
-            {
-                // Every 64-bit signed/unsigned integer converts to a finite IEEE-754 binary64 value (|x| <= 2^64 < 2^1024).
-                val_has_fact[dst_raw] = true
-                kb.add_sealed_fact(
-                    ksdk.KbcFact.finite_float(
-                        kdst,
-                        kbb,
-                        ksdk.KbcFactEvidenceKind.DomDerived,
-                        "auto",
-                    ),
-                    "p9ir:int_to_f64_finite",
-                )
             }
 
             ii += 1

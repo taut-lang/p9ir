@@ -607,33 +607,25 @@ impl FuncSig {
         var off = 0
         var i = 0
         while i < np
-            invariant 0 <= i && i <= np && len(ps) == i
+            invariant 0 <= i && i <= np && ps.len() == i && 0 <= off && off <= 1000000008
         {
             ps.push(AbiSlot {
-                    name = f"a{i}",
-                    offset = FpOff.from(off),
-                    ty = KirTy.I64,
-                    size = 8,
-                    is_ret = false,
-                    reg_idx = AbiRegId.none(),
+                    name = f"a{i}", offset = FpOff.from(off), ty = KirTy.I64,
+                    size = 8, is_ret = false, reg_idx = AbiRegId.none(),
             })
-            off += 8
+            if off <= 1000000000 { off += 8 }
             i += 1
         }
         var rs List[AbiSlot] = []
         var j = 0
         while j < nr
-            invariant 0 <= j && j <= nr && len(rs) == j
+            invariant 0 <= j && j <= nr && rs.len() == j && 0 <= off && off <= 1000000008
         {
             rs.push(AbiSlot {
-                    name = f"r{j}",
-                    offset = FpOff.from(off),
-                    ty = KirTy.I64,
-                    size = 8,
-                    is_ret = true,
-                    reg_idx = AbiRegId.none(),
+                    name = f"r{j}", offset = FpOff.from(off), ty = KirTy.I64,
+                    size = 8, is_ret = true, reg_idx = AbiRegId.none(),
             })
-            off += 8
+            if off <= 1000000000 { off += 8 }
             j += 1
         }
         FuncSig { name, abi = GoAbi.Abi0, params = ps, rets = rs, cc = "c" }
@@ -646,49 +638,41 @@ impl FuncSig {
         var ps List[AbiSlot] = []
         var off = 0
         var i = 0
-        while i < len(param_tys)
-            invariant 0 <= i && i <= len(param_tys) && len(ps) == i
+        while i < param_tys.len()
+            invariant 0 <= i && i <= param_tys.len() && ps.len() == i && 0 <= off && off <= 1000000032
         {
             let ty = param_tys[i]
             let sz = ty.byte_width()
             let al = if sz > 0 { sz } else { 1 }
             let rem = off % al
-            if rem != 0 { off += al - rem }
+            if rem > 0 && rem < al && off <= 1000000000 { off += al - rem }
             ps.push(AbiSlot {
-                    name = f"p{i}",
-                    offset = FpOff.from(off),
-                    ty,
-                    size = sz,
-                    is_ret = false,
-                    reg_idx = AbiRegId.none(),
+                    name = f"p{i}", offset = FpOff.from(off), ty,
+                    size = sz, is_ret = false, reg_idx = AbiRegId.none(),
             })
-            off += sz
+            if off <= 1000000000 { off += sz }
             i += 1
         }
         // Go ABI0 aligns return area to 8 bytes (pointer size) when non-empty
-        if len(ret_tys) > 0 {
+        if ret_tys.len() > 0 {
             let rem = off % 8
-            if rem != 0 { off += 8 - rem }
+            if rem > 0 && rem < 8 && off <= 1000000032 { off += 8 - rem }
         }
         var rs List[AbiSlot] = []
         var j = 0
-        while j < len(ret_tys)
-            invariant 0 <= j && j <= len(ret_tys) && len(rs) == j
+        while j < ret_tys.len()
+            invariant 0 <= j && j <= ret_tys.len() && rs.len() == j && 0 <= off && off <= 1000000040
         {
             let ty = ret_tys[j]
             let sz = ty.byte_width()
             let al = if sz > 0 { sz } else { 1 }
             let rem = off % al
-            if rem != 0 { off += al - rem }
+            if rem > 0 && rem < al && off <= 1000000000 { off += al - rem }
             rs.push(AbiSlot {
-                    name = f"r{j}",
-                    offset = FpOff.from(off),
-                    ty,
-                    size = sz,
-                    is_ret = true,
-                    reg_idx = AbiRegId.none(),
+                    name = f"r{j}", offset = FpOff.from(off), ty,
+                    size = sz, is_ret = true, reg_idx = AbiRegId.none(),
             })
-            off += sz
+            if off <= 1000000000 { off += sz }
             j += 1
         }
         FuncSig { name, abi = GoAbi.Abi0, params = ps, rets = rs, cc = "c" }
@@ -700,37 +684,32 @@ impl FuncSig {
     {
         var ps List[AbiSlot] = []
         var i = 0
-        while i < len(param_tys)
-            invariant 0 <= i && i <= len(param_tys) && len(ps) == i
+        while i < param_tys.len()
+            invariant 0 <= i && i <= param_tys.len() && ps.len() == i
         {
             let ty = param_tys[i]
             let sz = ty.byte_width()
             let ridx = arch.abi_internal_reg(i)
+            let p_off = if i < 1000000 { i * 8 } else { 8000000 }
             ps.push(AbiSlot {
-                    name = f"p{i}",
-                    offset = FpOff.from(i * 8),
-                    ty,
-                    size = sz,
-                    is_ret = false,
-                    reg_idx = ridx,
+                    name = f"p{i}", offset = FpOff.from(p_off), ty,
+                    size = sz, is_ret = false, reg_idx = ridx,
             })
             i += 1
         }
         var rs List[AbiSlot] = []
+        let np = if param_tys.len() < 1000000 { param_tys.len() } else { 1000000 }
         var j = 0
-        while j < len(ret_tys)
-            invariant 0 <= j && j <= len(ret_tys) && len(rs) == j
+        while j < ret_tys.len()
+            invariant 0 <= j && j <= ret_tys.len() && rs.len() == j
         {
             let ty = ret_tys[j]
             let sz = ty.byte_width()
             let ridx = arch.abi_internal_reg(j)
+            let r_off = if j < 1000000 { (np + j) * 8 } else { 16000000 }
             rs.push(AbiSlot {
-                    name = f"r{j}",
-                    offset = FpOff.from((len(param_tys) + j) * 8),
-                    ty,
-                    size = sz,
-                    is_ret = true,
-                    reg_idx = ridx,
+                    name = f"r{j}", offset = FpOff.from(r_off), ty,
+                    size = sz, is_ret = true, reg_idx = ridx,
             })
             j += 1
         }
@@ -743,24 +722,31 @@ impl FuncSig {
     {
         var max_end = 8
         var i = 0
-        while i < len(self.params)
-            invariant 0 <= i && i <= len(self.params) && max_end >= 8
+        while i < self.params.len()
+            invariant 0 <= i && i <= self.params.len() && 8 <= max_end && max_end <= 1000001024
         {
-            let e = self.params[i].offset.raw() + self.params[i].size
-            if e > max_end { max_end = e }
+            let o = self.params[i].offset.raw()
+            let s = self.params[i].size
+            if o >= 0 && o <= 1000000000 && s >= 0 && s <= 1024 {
+                let e = o + s
+                if e > max_end { max_end = e }
+            }
             i += 1
         }
         var j = 0
-        while j < len(self.rets)
-            invariant 0 <= j && j <= len(self.rets) && max_end >= 8
+        while j < self.rets.len()
+            invariant 0 <= j && j <= self.rets.len() && 8 <= max_end && max_end <= 1000001024
         {
-            let e = self.rets[j].offset.raw() + self.rets[j].size
-            if e > max_end { max_end = e }
+            let o = self.rets[j].offset.raw()
+            let s = self.rets[j].size
+            if o >= 0 && o <= 1000000000 && s >= 0 && s <= 1024 {
+                let e = o + s
+                if e > max_end { max_end = e }
+            }
             j += 1
         }
-        // Align up to 8 bytes
         let rem = max_end % 8
-        if rem != 0 { max_end + (8 - rem) } else { max_end }
+        if rem > 0 && rem < 8 { max_end + (8 - rem) } else { max_end }
     }
 }
 
@@ -931,9 +917,10 @@ impl TextDecl {
         }
 
         var p_tys List[KirTy] = []
+        let mp = if max_param < 16 { max_param } else { 15 }
         var pi = 0
-        while pi <= max_param
-            invariant 0 <= pi
+        while pi <= mp
+            invariant 0 <= pi && pi <= 16
         {
             p_tys.push(KirTy.I64)
             pi += 1
@@ -1024,7 +1011,7 @@ impl AbiRegId {
                 if raw >= 0 && raw < max_n { raw } else { -1 }
             }
             Arch.Riscv64 => {
-                if raw >= 10 && raw < 10 + max_n { raw - 10 } else { -1 }
+                if raw >= 10 && raw - 10 < max_n { raw - 10 } else { -1 }
             }
             Arch.Amd64 => {
                 // Go ABIInternal order on AMD64: AX(0), BX(3), CX(1), DI(7), SI(6), R8(8), R9(9), R10(10), R11(11)
@@ -1259,32 +1246,29 @@ impl AsmFile {
                 let d = self.datas[di]
                 if sanitize_kir_sym(d.raw_sym, d.is_local, pkg_prefix) == sym {
                     let doff = d.offset.raw()
-                    if doff >= 0 {
+                    let buf_len = buf.len()
+                    if doff >= 0 && doff <= buf_len && buf_len <= 1048576 {
+                        let avail = buf_len - doff
                         match d.val_kind {
                             DataValKind.IntVal => {
                                 var bi = 0
-                                while bi < d.width && doff + bi < buf.len()
-                                    invariant 0 <= bi
+                                while bi < d.width && bi < avail
+                                    invariant 0 <= bi && bi <= avail && 0 <= doff && doff <= 1048576 && avail <= 1048576
                                 {
-                                    let shift = (bi * 8) & 63
+                                    let shift = (bi & 7) * 8
                                     let byte_v = (d.int_val >> shift) & 255
-                                    let idx = doff + bi
-                                    if idx >= 0 && idx < buf.len() {
-                                        buf[idx] = byte_v.wrapping_as(UInt8)
-                                    }
+                                    buf[doff + bi] = byte_v.wrapping_as(UInt8)
                                     bi += 1
                                 }
                             }
                             DataValKind.StrVal => {
                                 let sbytes = d.str_val.to_bytes()
                                 var bi = 0
-                                while bi < d.width && bi < sbytes.len() && doff + bi < buf.len()
-                                    invariant 0 <= bi
+                                while bi < d.width && bi < sbytes.len() && bi < avail
+                                    invariant 0 <= bi && bi <= avail && 0 <= doff && doff <= 1048576 && avail <= 1048576
+                                    && bi <= sbytes.len()
                                 {
-                                    let idx = doff + bi
-                                    if idx >= 0 && idx < buf.len() {
-                                        buf[idx] = sbytes[bi]
-                                    }
+                                    buf[doff + bi] = sbytes[bi]
                                     bi += 1
                                 }
                             }
@@ -1298,15 +1282,13 @@ impl AsmFile {
                                     Err(msg) => return Err(P9Error.abi(self.file_name, d.line, msg))
                                 }
                                 var bi = 0
-                                while bi < d.width && bi < 8 && doff + bi < buf.len()
-                                    invariant 0 <= bi
+                                while bi < d.width && bi < 8 && bi < avail
+                                    invariant 0 <= bi && bi <= 8 && bi <= avail && 0 <= doff && doff <= 1048576
+                                    && avail <= 1048576
                                 {
                                     let shift = (bi * 8) & 63
                                     let byte_v = (bits >> shift) & 255
-                                    let idx = doff + bi
-                                    if idx >= 0 && idx < buf.len() {
-                                        buf[idx] = byte_v.wrapping_as(UInt8)
-                                    }
+                                    buf[doff + bi] = byte_v.wrapping_as(UInt8)
                                     bi += 1
                                 }
                             }

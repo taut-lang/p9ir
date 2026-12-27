@@ -162,14 +162,20 @@ impl BranchCfgPlan {
         fb.emit_jmp(first_bb)
 
         var k = 1
-        while k <= ninst
-            invariant 1 <= k && k <= ninst + 1
+        while k < ninst
+            invariant 1 <= k && (ninst == 0 || k <= ninst)
         {
             let ki = InstrIdx.from(k)
             if self.block_starts.contains(ki) {
                 inst_to_bb.set(ki, fb.alloc_block(f"i_{k}"))
             }
             k += 1
+        }
+        if ninst >= 1 {
+            let ki = InstrIdx.from(ninst)
+            if self.block_starts.contains(ki) {
+                inst_to_bb.set(ki, fb.alloc_block(f"i_{ninst}"))
+            }
         }
 
         let lkeys = self.label_to_inst.keys()
