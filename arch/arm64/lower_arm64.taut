@@ -1092,6 +1092,7 @@ impl Arm64Lower {
             sig.cc,
             ctx.expand_non_tv,
         )
+        fb.set_target_policy(ctx.target_policy)
 
         // Hoist register, FP, vector, flag, SP, TLS, exclusive & ABI0 FP frame slots into `bb0`
         var gpr_slots List[core.KirSlotId] = []

@@ -1179,6 +1179,7 @@ impl WasmLower {
             sig.cc,
             ctx.expand_non_tv,
         )
+        fb.set_target_policy(ctx.target_policy)
 
         var local_lo List[KirSlotId] = []
         var local_hi List[KirSlotId] = []

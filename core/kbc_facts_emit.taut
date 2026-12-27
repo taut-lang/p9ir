@@ -1,0 +1,379 @@
+// core/kbc_facts_emit.taut — Opt-In `.kbc` v2 Proof-Carrying `FACT` Synthesis & Tamper-Evident Sealing (`OPT-10`)
+//
+// Attaches provably sound, SHA-256-sealed `taut_kit.kova_sdk.KbcFact` records onto lowered
+// `KbcBuilder` functions when callers opt into `.kbc` v2 `FACT` emission (`emit_kbc_v2_facts`),
+// while keeping default `emit_kbc()` 100% `.kbc` v1 wire-compatible (`version == 1`, zero `FACT` trailer).
+//
+// Synthesized proof-carrying facts (all automatically sealed as `kbc-cert-sha256:<64-hex>:<origin>`):
+//   1. `DisjointRegion`: pairwise non-aliasing hoisted Plan 9 stack slots (`bb0` `stack_slot` allocations)
+//   2. `IntRange`: zero-extended 1/8/16/32 -> 64 register ranges (`[0, 1]`, `[0, 255]`, `[0, 65535]`, `[0, 4294967295]`)
+//   3. `IntRange`: sign-extended 8/16/32 -> 64 register ranges (`[-128, 127]`, `[-32768, 32767]`, `[-2^31, 2^31-1]`)
+//   4. `IntRange`: masked shift-count & bitmask bounds (`x & mask` -> `[0, mask]` for `0 <= mask <= 2^32-1`)
+//   5. `IntRange`: proven Plan 9 FP/SP frame offsets (`[off, off]` in `[0, MAX_FP_OFFSET]`) and non-zero div/shift constants
+//   6. `IntRange`: bit-count intrinsic outputs (`clz`/`ctz`/`popcnt` on `i64` -> `[0, 64]`)
+//   7. `NoSignedOverflow`: `add.wrap`/`sub.wrap` over proven narrow (`[-2^31, 2^31-1]`) i64 operands
+//   8. `FiniteFloat`: `bitcast.f64` from proven finite IEEE-754 `ConstInt` bit patterns (strictly non-contracting, `DEF-295`)
+
+import std.verify
+import taut_kit.kova_sdk as ksdk
+import core.kernels.*
+
+/// Maximum hoisted stack-slot region count paired for `DisjointRegion` facts per function.
+pub const P9_FACT_MAX_DISJOINT_SLOTS Int = 6
+
+// =========================================================================
+// 1. IEEE-754 Binary64 Finite-Bit Kernel (`@verify.checkfree`)
+//    Linear arithmetic `.kbc` v2 `FACT` kernels live in `core/opt_kernels.taut`
+//    for zero-`sorry` direct Lean 4 kernel export (`tools/verify_lean4`).
+// =========================================================================
+
+/// Returns `true` iff an IEEE-754 binary64 bit pattern represents a finite float (exponent bits `!= 0x7FF`).
+@verify.checkfree
+pub pure fn p9_f64_bits_are_finite(bits Int) Bool
+    ensures result == (((bits >> 52) & 2047) != 2047)
+{
+    ((bits >> 52) & 2047) != 2047
+}
+
+// =========================================================================
+// 2. Deterministic SHA-256-Sealed `KbcFact` Synthesizer for `KirFuncBuilder`
+// =========================================================================
+
+pure fn p9_try_attach_int_range(
+    inout kb ksdk.KbcBuilder,
+    inout val_has_fact List[Bool],
+    raw_vid Int,
+    kvid Int,
+    kbb Int,
+    lo Int,
+    hi Int,
+    ev_kind ksdk.KbcFactEvidenceKind,
+    origin Text,
+)
+    ensures val_has_fact.len() == old(val_has_fact.len())
+{
+    if raw_vid < 0 || raw_vid >= val_has_fact.len() || kvid < 0 || kbb < 0 || lo > hi {
+        return
+    }
+    if val_has_fact[raw_vid] {
+        return
+    }
+    val_has_fact[raw_vid] = true
+    kb.add_sealed_fact(ksdk.KbcFact.int_range(kvid, kbb, lo, hi, ev_kind, "auto"), origin)
+}
+
+/// Synthesizes and attaches tamper-evident SHA-256-sealed `.kbc` v2 `KbcFact` records for a single
+/// lowered `KirFuncBuilder` onto `kb` (using pre-compaction builder vreg/bb IDs remapped cleanly
+/// by `taut_kit.kova_sdk`'s `kbc_map_and_verify_builder_facts`). Returns the number of attached facts.
+pure fn attach_p9ir_sealed_facts(
+    fb KirFuncBuilder,
+    rpo List[Int],
+    bb_map List[Int],
+    val_map List[Int],
+    inout kb ksdk.KbcBuilder,
+) Int
+    ensures result >= 0
+    ensures val_map.len() > 0 || result == 0
+{
+    let val_cap = val_map.len()
+    if val_cap == 0 || fb.blocks.len() == 0 {
+        return 0
+    }
+    var attached = 0
+
+    // 1. Hoisted Plan 9 `bb0` stack slots are pairwise strictly non-aliasing memory regions.
+    let slot_lim = if fb.hoisted_slots.len() < P9_FACT_MAX_DISJOINT_SLOTS {
+        fb.hoisted_slots.len()
+    } else {
+        P9_FACT_MAX_DISJOINT_SLOTS
+    }
+    var si = 0
+    while si < slot_lim
+        invariant 0 <= si && si <= slot_lim && slot_lim <= P9_FACT_MAX_DISJOINT_SLOTS && attached >= 0
+    {
+        var sj = si + 1
+        while sj < slot_lim
+            invariant si + 1 <= sj && sj <= slot_lim && slot_lim <= P9_FACT_MAX_DISJOINT_SLOTS && attached >= 0
+        {
+            if p9_disjoint_slot_pair_valid(si, sj) {
+                kb.add_sealed_fact(
+                    ksdk.KbcFact.disjoint_region(
+                        ksdk.KbcMemRegionId.from_int(si),
+                        ksdk.KBC_MEM_VER_ZERO,
+                        ksdk.KbcMemRegionId.from_int(sj),
+                        0,
+                        ksdk.KbcFactEvidenceKind.CheckedGuard,
+                        "auto",
+                    ),
+                    "p9ir:stack_slot_disjoint",
+                )
+                if attached < 1000000 { attached += 1 }
+            }
+            sj += 1
+        }
+        si += 1
+    }
+
+    // 2. Track SSA value types, known constants, defining blocks, and narrow-i32 bounds along RPO.
+    var val_ty = List.filled(val_cap, KirTy.Void)
+    var val_def_bb = List.filled(val_cap, -1)
+    var val_is_const = List.filled(val_cap, false)
+    var val_const_imm = List.filled(val_cap, 0)
+    var val_is_narrow32 = List.filled(val_cap, false)
+    var val_has_fact = List.filled(val_cap, false)
+
+    var pi = 0
+    while pi < fb.param_tys.len() && pi < val_cap
+        invariant 0 <= pi && pi <= val_cap
+    {
+        val_ty[pi] = fb.param_tys[pi]
+        val_def_bb[pi] = 0
+        pi += 1
+    }
+    var hi = 0
+    while hi < fb.hoisted_slots.len()
+        invariant 0 <= hi && hi <= fb.hoisted_slots.len()
+    {
+        let rv = fb.hoisted_slots[hi].vid.raw()
+        if rv >= 0 && rv < val_cap {
+            val_ty[rv] = KirTy.Ptr
+            val_def_bb[rv] = 0
+        }
+        hi += 1
+    }
+
+    let nb = fb.blocks.len()
+    var ri = 0
+    while ri < rpo.len()
+        invariant 0 <= ri && ri <= rpo.len() && attached >= 0
+    {
+        let bi = rpo[ri]
+        if bi < 0 || bi >= nb || bi >= bb_map.len() {
+            ri += 1
+            continue
+        }
+        let kbb = bb_map[bi]
+        if kbb < 0 {
+            ri += 1
+            continue
+        }
+        let blk = fb.blocks[bi]
+        var ii = 0
+        while ii < blk.insts.len()
+            invariant 0 <= ii && ii <= blk.insts.len() && attached >= 0
+        {
+            let ins = blk.insts[ii]
+            let dst_raw = ins.dst.raw()
+            let kdst = if dst_raw >= 0 && dst_raw < val_cap { val_map[dst_raw] } else { -1 }
+            if dst_raw >= 0 && dst_raw < val_cap {
+                val_ty[dst_raw] = ins.ty
+                val_def_bb[dst_raw] = kbb
+            }
+
+            if ins.kind == KirInstKind.ConstInt && dst_raw >= 0 && dst_raw < val_cap {
+                val_is_const[dst_raw] = true
+                val_const_imm[dst_raw] = ins.imm
+                if ins.ty == KirTy.I64 && p9_narrow_i32_add_sub_no_signed_overflow(ins.imm, ins.imm) {
+                    val_is_narrow32[dst_raw] = true
+                }
+            } else if ins.kind == KirInstKind.Zext && ins.ty == KirTy.I64 && dst_raw >= 0 && dst_raw < val_cap {
+                let a0_raw = ins.a0.raw()
+                if a0_raw >= 0 && a0_raw < val_cap {
+                    let st_tag = val_ty[a0_raw].tag().as(Int)
+                    let hi_bound = p9_zext_range_hi(st_tag)
+                    if hi_bound >= 0 {
+                        p9_try_attach_int_range(
+                            kb,
+                            val_has_fact,
+                            dst_raw,
+                            kdst,
+                            kbb,
+                            0,
+                            hi_bound,
+                            ksdk.KbcFactEvidenceKind.DomDerived,
+                            "p9ir:zext_i64_range",
+                        )
+                        if hi_bound <= 65535 {
+                            val_is_narrow32[dst_raw] = true
+                        }
+                    }
+                }
+            } else if ins.kind == KirInstKind.Sext && ins.ty == KirTy.I64 && dst_raw >= 0 && dst_raw < val_cap {
+                let a0_raw = ins.a0.raw()
+                if a0_raw >= 0 && a0_raw < val_cap {
+                    let st_tag = val_ty[a0_raw].tag().as(Int)
+                    let lo_b = p9_sext_range_lo(st_tag)
+                    let hi_b = p9_sext_range_hi(st_tag)
+                    if lo_b <= hi_b {
+                        p9_try_attach_int_range(
+                            kb,
+                            val_has_fact,
+                            dst_raw,
+                            kdst,
+                            kbb,
+                            lo_b,
+                            hi_b,
+                            ksdk.KbcFactEvidenceKind.DomDerived,
+                            "p9ir:sext_i64_range",
+                        )
+                        val_is_narrow32[dst_raw] = true
+                    }
+                }
+            } else if ins.kind == KirInstKind.PtrAdd {
+                let a1_raw = ins.a1.raw()
+                if a1_raw >= 0 && a1_raw < val_cap && val_is_const[a1_raw] && val_ty[a1_raw] == KirTy.I64 {
+                    let off = val_const_imm[a1_raw]
+                    if p9_fp_offset_fact_valid(off) {
+                        p9_try_attach_int_range(
+                            kb,
+                            val_has_fact,
+                            a1_raw,
+                            val_map[a1_raw],
+                            val_def_bb[a1_raw],
+                            off,
+                            off,
+                            ksdk.KbcFactEvidenceKind.FrontendReceipt,
+                            "p9ir:fp_frame_offset",
+                        )
+                    }
+                }
+            } else if ins.kind == KirInstKind.BinOp && ins.ty == KirTy.I64 {
+                let a0_raw = ins.a0.raw()
+                let a1_raw = ins.a1.raw()
+                if ins.bin_op == KirBinOp.And && a1_raw >= 0 && a1_raw < val_cap && val_is_const[a1_raw] {
+                    let mask = val_const_imm[a1_raw]
+                    if p9_and_mask_range_valid(mask) {
+                        p9_try_attach_int_range(
+                            kb,
+                            val_has_fact,
+                            dst_raw,
+                            kdst,
+                            kbb,
+                            0,
+                            mask,
+                            ksdk.KbcFactEvidenceKind.DomDerived,
+                            "p9ir:and_mask_range",
+                        )
+                        if mask <= 2147483647 && dst_raw >= 0 && dst_raw < val_cap {
+                            val_is_narrow32[dst_raw] = true
+                        }
+                    }
+                } else if ins.bin_op.match(KirBinOp.Shl | KirBinOp.Lshr | KirBinOp.Ashr)
+                    && a1_raw >= 0
+                    && a1_raw < val_cap
+                    && val_is_const[a1_raw]
+                {
+                    let sh = val_const_imm[a1_raw]
+                    if sh >= 0 && sh <= 63 {
+                        p9_try_attach_int_range(
+                            kb,
+                            val_has_fact,
+                            a1_raw,
+                            val_map[a1_raw],
+                            val_def_bb[a1_raw],
+                            sh,
+                            sh,
+                            ksdk.KbcFactEvidenceKind.CheckedGuard,
+                            "p9ir:shift64_const",
+                        )
+                    }
+                } else if ins.bin_op.match(KirBinOp.Udiv | KirBinOp.Sdiv | KirBinOp.Urem | KirBinOp.Srem)
+                    && a1_raw >= 0
+                    && a1_raw < val_cap
+                    && val_is_const[a1_raw]
+                {
+                    let dv = val_const_imm[a1_raw]
+                    if p9_nonzero_range_valid(dv, dv) {
+                        p9_try_attach_int_range(
+                            kb,
+                            val_has_fact,
+                            a1_raw,
+                            val_map[a1_raw],
+                            val_def_bb[a1_raw],
+                            dv,
+                            dv,
+                            ksdk.KbcFactEvidenceKind.CheckedGuard,
+                            "p9ir:nonzero_div_const",
+                        )
+                    }
+                } else if (ins.bin_op == KirBinOp.AddWrap || ins.bin_op == KirBinOp.SubWrap)
+                    && a0_raw >= 0
+                    && a0_raw < val_cap
+                    && a1_raw >= 0
+                    && a1_raw < val_cap
+                    && val_is_narrow32[a0_raw]
+                    && val_is_narrow32[a1_raw]
+                    && dst_raw >= 0
+                    && dst_raw < val_cap
+                    && kdst >= 0
+                    && !val_has_fact[dst_raw]
+                {
+                    val_has_fact[dst_raw] = true
+                    kb.add_sealed_fact(
+                        ksdk.KbcFact.no_signed_overflow(
+                            kdst,
+                            kbb,
+                            ksdk.KbcFactEvidenceKind.DomDerived,
+                            "auto",
+                        ),
+                        "p9ir:narrow_add_sub_nsw",
+                    )
+                }
+            } else if ins.kind == KirInstKind.Intrin && ins.ty == KirTy.I64
+                && ins.intrin_op.match(KirIntrinOp.Clz | KirIntrinOp.Ctz | KirIntrinOp.Popcnt)
+            {
+                p9_try_attach_int_range(
+                    kb,
+                    val_has_fact,
+                    dst_raw,
+                    kdst,
+                    kbb,
+                    0,
+                    64,
+                    ksdk.KbcFactEvidenceKind.DomDerived,
+                    "p9ir:bitcount64_range",
+                )
+                if dst_raw >= 0 && dst_raw < val_cap {
+                    val_is_narrow32[dst_raw] = true
+                }
+            } else if ins.kind == KirInstKind.Bitcast && ins.ty == KirTy.F64 && dst_raw >= 0 && dst_raw < val_cap
+                && kdst >= 0
+            {
+                let a0_raw = ins.a0.raw()
+                if a0_raw >= 0 && a0_raw < val_cap && val_is_const[a0_raw]
+                    && p9_f64_bits_are_finite(val_const_imm[a0_raw])
+                    && !val_has_fact[dst_raw]
+                {
+                    val_has_fact[dst_raw] = true
+                    kb.add_sealed_fact(
+                        ksdk.KbcFact.finite_float(
+                            kdst,
+                            kbb,
+                            ksdk.KbcFactEvidenceKind.FrontendReceipt,
+                            "auto",
+                        ),
+                        "p9ir:const_finite_f64",
+                    )
+                }
+            } else if ins.kind.match(KirInstKind.Sitofp | KirInstKind.Uitofp) && ins.ty == KirTy.F64
+                && dst_raw >= 0 && dst_raw < val_cap && kdst >= 0 && !val_has_fact[dst_raw]
+            {
+                // Every 64-bit signed/unsigned integer converts to a finite IEEE-754 binary64 value (|x| <= 2^64 < 2^1024).
+                val_has_fact[dst_raw] = true
+                kb.add_sealed_fact(
+                    ksdk.KbcFact.finite_float(
+                        kdst,
+                        kbb,
+                        ksdk.KbcFactEvidenceKind.DomDerived,
+                        "auto",
+                    ),
+                    "p9ir:int_to_f64_finite",
+                )
+            }
+
+            ii += 1
+        }
+        ri += 1
+    }
+    attached
+}

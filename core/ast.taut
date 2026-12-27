@@ -437,10 +437,11 @@ impl P9Error {
 
     pub pure fn format(self) Text {
         let kname = self.kind.name()
+        let line_s = Text.from_int(self.line.raw())
         if self.mnemonic.len() > 0 {
-            f"[{kname}] {self.file}:{self.line.raw()} ({self.mnemonic}): {self.message}"
+            "[" ++ kname ++ "] " ++ self.file ++ ":" ++ line_s ++ " (" ++ self.mnemonic ++ "): " ++ self.message
         } else {
-            f"[{kname}] {self.file}:{self.line.raw()}: {self.message}"
+            "[" ++ kname ++ "] " ++ self.file ++ ":" ++ line_s ++ ": " ++ self.message
         }
     }
 

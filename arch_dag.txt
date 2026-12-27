@@ -5,7 +5,7 @@
 #            proofs                 -> std.verify (standalone @verify.checkfree proof kernels)
 #   Layer 1: arch.{arm64,amd64,riscv64,arm,wasm} -> core (strictly isolated from sibling arches & upper layers)
 #   Layer 2: . (`driver.taut` / `p9ir`)          -> core, arch.*
-#   Layer 3: cmd.p9ir                            -> p9ir (.), core (CLI driver entrypoint)
+#   Layer 3: cmd.p9ir, tools.*                   -> p9ir (.), core, taut_kit.verifykit (CLI & formal audit entrypoints)
 
 forbid_cycles
 
@@ -14,17 +14,20 @@ forbid core -> arch      # shared core IR/ABI must stay independent of target ar
 forbid core -> p9ir      # shared core must not depend on top-level driver facade
 forbid core -> driver    # shared core must not depend on top-level driver
 forbid core -> cmd       # shared core must not depend on CLI entrypoint
+forbid core -> tools     # shared core must not depend on formal verification CLI tools
 forbid core -> proofs    # shared core must not depend on standalone verification proofs
 
 forbid proofs -> core    # standalone @verify.checkfree proofs stay decoupled from compiler implementation
 forbid proofs -> arch    # standalone proofs must not depend on arch backends
 forbid proofs -> p9ir    # standalone proofs must not depend on driver facade
 forbid proofs -> cmd     # standalone proofs must not depend on CLI entrypoint
+forbid proofs -> tools   # standalone proofs must not depend on verification CLI tools
 
 # Layer 1 (`arch.*`): per-architecture lowering backends cannot depend on upper layers or sibling arches
 forbid arch -> p9ir      # arch lowering backends must stay strictly below top-level driver facade
 forbid arch -> driver    # arch lowering backends must stay strictly below driver
 forbid arch -> cmd       # arch lowering backends must not depend on CLI entrypoint
+forbid arch -> tools     # arch lowering backends must not depend on verification CLI tools
 forbid arch -> proofs    # arch lowering backends must not depend on standalone proofs
 
 forbid arch.arm64 -> arch.amd64     # ARM64 backend must stay isolated from AMD64 backend
@@ -54,5 +57,7 @@ forbid arch.wasm -> arch.arm        # Wasm backend must stay isolated from ARM32
 
 # Layer 2 (root `.` / `driver.taut`): driver facade stays strictly below CLI entrypoint
 forbid . -> cmd          # library driver facade must not depend on CLI entrypoint
+forbid . -> tools        # library driver facade must not depend on verification CLI tools
 forbid . -> proofs       # library driver facade must not depend on standalone proofs
 forbid cmd -> proofs     # CLI entrypoint must not depend on standalone proofs
+forbid cmd -> tools      # CLI entrypoint must not depend on verification CLI tools

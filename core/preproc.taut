@@ -127,19 +127,6 @@ pure fn pp_is_space(b Int) Bool {
 @embed("include/")
 const BUILTIN_HEADERS EmbedDir
 
-pure fn span_to_text(sp mem.Span[UInt8]) Text {
-    let n = sp.len()
-    let tb = text.TextBuilder.new()
-    var i = 0
-    while i < n
-        invariant 0 <= i && i <= n
-    {
-        tb.push_byte(sp[i].as(Int))
-        i += 1
-    }
-    tb.finish()
-}
-
 pub pure fn std_header_content(name Text) Option[Text]
     ensures match result {
     Some(_) => name.len() > 0
@@ -155,7 +142,17 @@ pub pure fn std_header_content(name Text) Option[Text]
         name
     }
     match BUILTIN_HEADERS.get(key) {
-        Some(sp) => Some(span_to_text(sp))
+        Some(sp) => {
+            let tb = text.TextBuilder.new()
+            var i = 0
+            while i < sp.len()
+                invariant 0 <= i && i <= sp.len()
+            {
+                tb.push_byte(sp[i].as(Int))
+                i += 1
+            }
+            Some(tb.finish())
+        }
         None => None
     }
 }
@@ -912,7 +909,12 @@ pure fn expand_macros_line(
 
 // Evaluate embedded `#ifdef`/`#ifndef`/`#if`/`#else`/`#endif` clauses inside a `\`-continued `#define` body
 // (e.g. Go `runtime/asm_arm64.s` `#define BREAK \ #ifdef GOOS_windows ... #endif`).
-pure fn eval_macro_body_conditionals(body Text, defs collections.Map[Text, MacroDef]) Text {
+pure fn eval_macro_body_conditionals(body Text, defs collections.Map[Text, MacroDef]) Text
+    ensures body.len() > 0 || result.len() == 0
+{
+    if body.len() == 0 {
+        return body
+    }
     if !body.contains("#") {
         return body
     }

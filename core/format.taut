@@ -47,60 +47,68 @@ pure fn is_sys_reg_name(name Text) Bool {
     }
 }
 
+pure fn describe_reg_shape(arch Arch, reg Text) Text {
+    if arch.is_mask_reg_name(reg) {
+        "Mask"
+    } else if arch.is_vec_reg_name(reg) {
+        if (arch == Arch.Amd64 || arch == Arch.X86_32) && reg.starts_with("Z") {
+            "Zmm"
+        } else if (arch == Arch.Amd64 || arch == Arch.X86_32) && reg.starts_with("Y") {
+            "Ymm"
+        } else if arch == Arch.Amd64 || arch == Arch.X86_32 {
+            "Xmm"
+        } else {
+            "Vec"
+        }
+    } else if arch.is_fp_reg_name(reg) {
+        "Fp"
+    } else if is_sys_reg_name(reg) {
+        "Sys"
+    } else {
+        "Reg"
+    }
+}
+
+pure fn describe_mem_shape(reg Text, reg2 Text) Text {
+    if reg2.len() > 0 {
+        if reg.len() == 0 { "MemScaled" } else { "MemIdx" }
+    } else if reg.len() == 0 {
+        "MemAbs"
+    } else {
+        "Mem"
+    }
+}
+
+pure fn describe_sym_shape(reg2 Text) Text {
+    if reg2.len() > 0 { "SymIdx" } else { "Sym" }
+}
+
+pure fn describe_vec_shape(lane Int) Text {
+    if lane >= 0 { "VecLane" } else { "VecArr" }
+}
+
 impl Operand {
     /// Classify a single Plan 9 operand into its canonical shape token.
     @deny(wildcard_match)
     pub pure fn describe_shape(self, arch Arch) Text {
         match self.kind {
-            OperandKind.Reg => {
-                if arch.is_mask_reg_name(self.reg) {
-                    "Mask"
-                } else if arch.is_vec_reg_name(self.reg) {
-                    if (arch == Arch.Amd64 || arch == Arch.X86_32) && self.reg.starts_with("Z") {
-                        "Zmm"
-                    } else if (arch == Arch.Amd64 || arch == Arch.X86_32) && self.reg.starts_with("Y") {
-                        "Ymm"
-                    } else if arch == Arch.Amd64 || arch == Arch.X86_32 {
-                        "Xmm"
-                    } else {
-                        "Vec"
-                    }
-                } else if arch.is_fp_reg_name(self.reg) {
-                    "Fp"
-                } else if is_sys_reg_name(self.reg) {
-                    "Sys"
-                } else {
-                    "Reg"
-                }
-            }
+            OperandKind.Reg => describe_reg_shape(arch, self.reg)
             OperandKind.Imm => "Imm"
             OperandKind.FloatImm => "FImm"
-            OperandKind.Mem => {
-                if self.reg2.len() > 0 {
-                    if self.reg.len() == 0 { "MemScaled" } else { "MemIdx" }
-                } else if self.reg.len() == 0 {
-                    "MemAbs"
-                } else {
-                    "Mem"
-                }
-            }
+            OperandKind.Mem => describe_mem_shape(self.reg, self.reg2)
             OperandKind.MemAddr => "MemAddr"
             OperandKind.FpSlot => "FpSlot"
             OperandKind.FpAddr => "FpAddr"
             OperandKind.SpSlot => "SpSlot"
             OperandKind.SpAddr => "SpAddr"
             OperandKind.TlsMem => "Tls"
-            OperandKind.SymRef => {
-                if self.reg2.len() > 0 { "SymIdx" } else { "Sym" }
-            }
+            OperandKind.SymRef => describe_sym_shape(self.reg2)
             OperandKind.SymAddr => "SymAddr"
             OperandKind.LabelRef => "Lbl"
             OperandKind.PcRel => "PcRel"
             OperandKind.RegShift => "RegShift"
             OperandKind.RegPair => "RegPair"
-            OperandKind.VecReg => {
-                if self.lane >= 0 { "VecLane" } else { "VecArr" }
-            }
+            OperandKind.VecReg => describe_vec_shape(self.lane)
             OperandKind.VecList => "VecList"
             OperandKind.RegList => "RegList"
         }
@@ -114,14 +122,77 @@ impl AsmInst {
         tb.push(self.mnemonic)
         tb.push("(")
         var i = 0
-        while i < len(self.operands)
-            invariant 0 <= i && i <= len(self.operands)
+        while i < self.operands.len()
+            invariant 0 <= i && i <= self.operands.len()
         {
             if i > 0 { tb.push(",") }
-            tb.push(self.operands[i].describe_shape(arch))
+            let op = self.operands[i]
+            tb.push(op.describe_shape(arch))
             i += 1
         }
         tb.push(")")
         tb.finish()
     }
+}
+
+// =========================================================================
+// Canonical KIR Symbol Sanitization (`·`, `∕`, `<>` -> valid `@ident`)
+// =========================================================================
+
+pure fn is_kir_sym_char(b Int) Bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 46
+}
+
+pure fn sanitize_kir_sym_impl(raw Text, is_local Bool, pkg_prefix Text) Text {
+    let tb = text.TextBuilder.new()
+    let n = raw.len()
+    var i = 0
+    if n >= 2 && raw.byte_at(0) == 194 && raw.byte_at(1) == 183 {
+        if pkg_prefix.len() > 0 {
+            tb.push(pkg_prefix)
+            tb.push(".")
+        }
+        i += 2
+    }
+
+    while i < n
+        invariant 0 <= i && (i <= n || i == 2)
+    {
+        let b = raw.byte_at(i)
+        // Middle dot `·` (0xC2 0xB7) -> `.`
+        if b == 194 && i + 1 < n && raw.byte_at(i + 1) == 183 {
+            tb.push(".")
+            i += 2
+        } else if b == 226 && i + 2 < n && raw.byte_at(i + 1) == 136 && raw.byte_at(i + 2) == 149 {
+            // Division slash `∕` (0xE2 0x88 0x95) -> `_`
+            tb.push("_")
+            i += 3
+        } else {
+            if is_kir_sym_char(b) {
+                tb.push_byte(b)
+            } else {
+                tb.push("_")
+            }
+            i += 1
+        }
+    }
+
+    if is_local {
+        tb.push("_local")
+    }
+    let res = tb.finish()
+    if res.len() == 0 {
+        return "_anon"
+    }
+    let first = res.byte_at(0)
+    if (first >= 48 && first <= 57) || first == 46 {
+        return "_" ++ res
+    }
+    res
+}
+
+/// Convert a Go Plan 9 symbol (`·IndexByte`, `runtime·write_trampoline`, `cmpbody<>`,
+/// `internal∕cpu·ARM64`) into a valid Kova KIR `@symbol` identifier (`[A-Za-z0-9_.]`).
+pub pure fn sanitize_kir_sym(raw Text, is_local Bool, pkg_prefix Text) Text {
+    sanitize_kir_sym_impl(raw, is_local, pkg_prefix)
 }

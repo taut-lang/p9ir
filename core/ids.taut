@@ -345,7 +345,7 @@ impl CondFlagMask {
     }
 }
 
-/// Hardware CPU feature gate bitmask (`FEAT_BASE`, `FEAT_ATOMICS`, ..., `FEAT_SVE`).
+/// Hardware CPU feature gate bitmask (`OP_FEAT_BASE`, `OP_FEAT_ATOMICS`, ..., `OP_FEAT_SVE`).
 @derive(Eq, Ord, Hash)
 pub type CpuFeatureMask = Int where self >= 0
 

@@ -1232,14 +1232,9 @@ impl Riscv64Lower {
             ri += 1
         }
 
-        var fb = KirFuncBuilder.new(
-            sig.name,
-            td.is_local || td.flags.has(TF_LOCAL),
-            ptys,
-            rtys,
-            sig.cc,
-            ctx.expand_non_tv,
-        )
+        let is_loc = td.is_local || td.flags.has(TF_LOCAL)
+        var fb = KirFuncBuilder.new(sig.name, is_loc, ptys, rtys, sig.cc, ctx.expand_non_tv)
+        fb.set_target_policy(ctx.target_policy)
 
         var gpr_slots List[KirSlotId] = []
         var g = 0

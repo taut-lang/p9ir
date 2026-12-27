@@ -8,6 +8,7 @@
 import std.collections
 import std.core as ops
 import std.text
+import taut_kit.kova_sdk as ksdk
 import core.*
 pub import core.{KirSectionItem}
 import arch.arm64
@@ -19,13 +20,15 @@ import arch.wasm
 pub const P9IR_VERSION Text = "0.4.0"
 
 pub record TranslateConfig {
-    pub arch          Arch
-    pub module_name   Text
-    pub pkg_prefix    Text
-    pub preproc       PreprocConfig
-    pub sigs          collections.Map[Text, FuncSig]
-    pub expand_non_tv Bool // true => expand CLZ/CTZ/POPCNT/BITREV/UMULH to pure BV for `kova verify-equiv`
-    pub darwin_libc   Bool // true => lower `JMP/BL libc_*` directly to Kova `tailcall`/`call` against libSystem
+    pub arch           Arch
+    pub module_name    Text
+    pub pkg_prefix     Text
+    pub preproc        PreprocConfig
+    pub sigs           collections.Map[Text, FuncSig]
+    pub expand_non_tv  Bool                 // true => expand CLZ/CTZ/POPCNT/BITREV/UMULH to pure BV for `kova verify-equiv`
+    pub darwin_libc    Bool                 // true => lower `JMP/BL libc_*` directly to Kova `tailcall`/`call` against libSystem
+    pub target_policy  TargetLoweringPolicy // A-11 v2 TargetCaps + FpContractMode (`OPT-06`, `DEF-295`, `DEF-296`)
+    pub emit_kbc_facts Bool                 // Opt-in `.kbc` v2 `FACT` emission (`OPT-10`; default `false` = `.kbc` v1!)
 }
 
 pub record TranslateResult {
@@ -84,6 +87,8 @@ impl TranslateConfig {
             sigs = collections.Map[Text, FuncSig].new(),
             expand_non_tv = false,
             darwin_libc = true,
+            target_policy = TargetLoweringPolicy.default_for(Arch.Arm64),
+            emit_kbc_facts = false,
         }
     }
 
@@ -96,6 +101,8 @@ impl TranslateConfig {
             sigs = collections.Map[Text, FuncSig].new(),
             expand_non_tv = false,
             darwin_libc = true,
+            target_policy = TargetLoweringPolicy.default_for(Arch.Amd64),
+            emit_kbc_facts = false,
         }
     }
 
@@ -108,6 +115,8 @@ impl TranslateConfig {
             sigs = collections.Map[Text, FuncSig].new(),
             expand_non_tv = false,
             darwin_libc = false,
+            target_policy = TargetLoweringPolicy.default_for(Arch.X86_32),
+            emit_kbc_facts = false,
         }
     }
 
@@ -120,6 +129,8 @@ impl TranslateConfig {
             sigs = collections.Map[Text, FuncSig].new(),
             expand_non_tv = false,
             darwin_libc = false,
+            target_policy = TargetLoweringPolicy.default_for(Arch.Riscv64),
+            emit_kbc_facts = false,
         }
     }
 
@@ -132,6 +143,8 @@ impl TranslateConfig {
             sigs = collections.Map[Text, FuncSig].new(),
             expand_non_tv = false,
             darwin_libc = false,
+            target_policy = TargetLoweringPolicy.default_for(Arch.Arm32),
+            emit_kbc_facts = false,
         }
     }
 
@@ -144,6 +157,8 @@ impl TranslateConfig {
             sigs = collections.Map[Text, FuncSig].new(),
             expand_non_tv = false,
             darwin_libc = false,
+            target_policy = TargetLoweringPolicy.default_for(Arch.Wasm),
+            emit_kbc_facts = false,
         }
     }
 
@@ -173,6 +188,33 @@ impl TranslateConfig {
 
     pub pure fn with_tv_expansion(inout self, enabled Bool) {
         self.expand_non_tv = enabled
+    }
+
+    /// Opt into `A-11 v2` capability-driven lowering with explicit `TargetCaps` (`OPT-06`, `DEF-296`).
+    pub pure fn with_target_caps(inout self, caps ksdk.TargetCaps) {
+        self.target_policy = TargetLoweringPolicy.with_caps(caps).with_fp_mode(self.target_policy.fp_mode)
+    }
+
+    /// Opt into a named `A-11 v2` hardware profile (`"x86-64-v1"`, `"x86-64-v2"`, `"x86-64-v3"`, `"riscv64-zbb"`, ...).
+    pub pure fn with_target_profile(inout self, profile Text) Result[Bool, P9Error] {
+        let caps = self.arch.target_caps_for_profile(profile)?
+        self.with_target_caps(caps)
+        Ok(true)
+    }
+
+    /// Configure strict `DEF-295` IEEE-754 `FpContractMode` (`StrictSingleRoundingFma` default).
+    pub pure fn with_fp_contract_mode(inout self, mode ksdk.FpContractMode) {
+        self.target_policy = self.target_policy.with_fp_mode(mode)
+    }
+
+    /// Opt into `.kbc` v2 proof-carrying `FACT` section emission (`OPT-10`; default `false` = `.kbc` v1).
+    pub pure fn with_emit_kbc_facts(inout self, enabled Bool) {
+        self.emit_kbc_facts = enabled
+    }
+
+    /// Returns the active `A-11 v2` `TargetCaps` profile for this translation config.
+    pub pure fn target_caps(self) ksdk.TargetCaps {
+        self.target_policy.caps
     }
 }
 
@@ -215,6 +257,25 @@ impl Translator {
         var asm = AsmFile.parse_plan9_for_arch(file_name, pp.source, self.cfg.arch)?
         asm.build_tags = pp.build_exprs
         let res = self.translate_ast_to_kbc(asm)?
+        Ok(KbcTranslateResult {
+                kbc = res.kbc,
+                funcs = res.funcs,
+                data_blobs = res.data_blobs,
+                externs = res.externs,
+                inst_count = res.inst_count,
+                darwin_trampolines = res.darwin_trampolines,
+                build_exprs = pp.build_exprs,
+                build_match = pp.build_match,
+        })
+    }
+
+    /// Translate raw Go Plan 9 `.s` source text directly to binary Kova `.kbc` v2 with SHA-256-sealed
+    /// proof-carrying `FACT` records (`OPT-10`; opt-in path leaving default `.kbc` v1 untouched).
+    pub fn translate_to_kbc_v2_facts(self, file_name Text, src Text) Result[KbcTranslateResult, P9Error] {
+        let pp = self.cfg.preproc.preprocess(file_name, src)?
+        var asm = AsmFile.parse_plan9_for_arch(file_name, pp.source, self.cfg.arch)?
+        asm.build_tags = pp.build_exprs
+        let res = self.translate_ast_to_kbc_v2_facts(asm)?
         Ok(KbcTranslateResult {
                 kbc = res.kbc,
                 funcs = res.funcs,
@@ -316,6 +377,7 @@ impl Translator {
             expand_non_tv = self.cfg.expand_non_tv,
             darwin_libc = self.cfg.darwin_libc,
             known_sigs,
+            target_policy = self.cfg.target_policy,
         }
 
         // 3. Lower every `TEXT` declaration through its dedicated architecture backend
@@ -375,10 +437,28 @@ impl Translator {
         })
     }
 
-    /// Translate a parsed `AsmFile` AST directly to binary Kova `.kbc` v1 bytes via `taut_kit.kova_sdk`.
+    /// Translate a parsed `AsmFile` AST directly to binary Kova `.kbc` v1 (default) or `.kbc` v2
+    /// `FACT` bytes (when `cfg.emit_kbc_facts` is enabled) via `taut_kit.kova_sdk`.
     pub fn translate_ast_to_kbc(self, asm AsmFile) Result[KbcTranslateResult, P9Error] {
         let (mb, blob_names) = self.lower_ast_to_module(asm)?
-        let kbc = mb.emit_kbc()?
+        let kbc = if self.cfg.emit_kbc_facts { mb.emit_kbc_v2_facts()? } else { mb.emit_kbc()? }
+        Ok(KbcTranslateResult {
+                kbc,
+                funcs = mb.func_names,
+                data_blobs = blob_names,
+                externs = mb.active_extern_names(),
+                inst_count = mb.total_insts,
+                darwin_trampolines = mb.trampolines,
+                build_exprs = asm.build_tags,
+                build_match = true,
+        })
+    }
+
+    /// Translate a parsed `AsmFile` AST directly to binary Kova `.kbc` v2 with SHA-256-sealed
+    /// proof-carrying `FACT` section (`OPT-10`).
+    pub fn translate_ast_to_kbc_v2_facts(self, asm AsmFile) Result[KbcTranslateResult, P9Error] {
+        let (mb, blob_names) = self.lower_ast_to_module(asm)?
+        let kbc = mb.emit_kbc_v2_facts()?
         Ok(KbcTranslateResult {
                 kbc,
                 funcs = mb.func_names,
@@ -439,6 +519,23 @@ impl Translator {
 
     pub fn translate_wasm_kbc(name Text, src Text) Result[KbcTranslateResult, P9Error] {
         Translator.new(TranslateConfig.wasm(name)).translate_to_kbc(f"{name}.s", src)
+    }
+
+    /// Convenience associated opt-in `.kbc` v2 proof-carrying `FACT` translators (`OPT-10`).
+    pub fn translate_arm64_kbc_v2_facts(name Text, src Text) Result[KbcTranslateResult, P9Error] {
+        Translator.new(TranslateConfig.arm64(name)).translate_to_kbc_v2_facts(f"{name}.s", src)
+    }
+
+    pub fn translate_amd64_kbc_v2_facts(name Text, src Text) Result[KbcTranslateResult, P9Error] {
+        Translator.new(TranslateConfig.amd64(name)).translate_to_kbc_v2_facts(f"{name}.s", src)
+    }
+
+    pub fn translate_riscv64_kbc_v2_facts(name Text, src Text) Result[KbcTranslateResult, P9Error] {
+        Translator.new(TranslateConfig.riscv64(name)).translate_to_kbc_v2_facts(f"{name}.s", src)
+    }
+
+    pub fn translate_wasm_kbc_v2_facts(name Text, src Text) Result[KbcTranslateResult, P9Error] {
+        Translator.new(TranslateConfig.wasm(name)).translate_to_kbc_v2_facts(f"{name}.s", src)
     }
 }
 

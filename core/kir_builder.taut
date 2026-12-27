@@ -17,6 +17,7 @@ pub record KirFuncBuilder {
     ret_tys       List[KirTy]
     cc            Text
     expand_non_tv Bool
+    target_policy TargetLoweringPolicy
     next_val      Int
     hoisted_slots List[KirSlotDecl]
     blocks        List[KirBlock]
@@ -45,13 +46,22 @@ impl KirFuncBuilder {
             ret_tys,
             cc,
             expand_non_tv,
-            next_val = len(param_tys),
+            target_policy = TargetLoweringPolicy.default_for(Arch.Arm64),
+            next_val = param_tys.len(),
             hoisted_slots = [],
             blocks = [b0],
             build_errors = [],
             cur_bb = KirBlockId.entry(),
             inst_count = 0,
         }
+    }
+
+    /// Bind an explicit `A-11 v2` `TargetLoweringPolicy` onto this function builder (`OPT-06`).
+    pub fn set_target_policy(inout self, policy TargetLoweringPolicy)
+        ensures self.inst_count == old(self.inst_count)
+        ensures self.blocks.len() == old(self.blocks.len())
+    {
+        self.target_policy = policy
     }
 
     pub pure fn func_name(self) Text { self.name }
@@ -929,107 +939,99 @@ impl KirFuncBuilder {
         }
     }
 
-    /// Render canonical Kova KIR v0.1 function text from structured SSA IR, pruning unreachable blocks via BFS.
-    pub pure fn finish(self) Text {
-        let nb = len(self.blocks)
-        var reachable = List.filled(nb, false)
-        if nb > 0 {
-            reachable[0] = true
-            var work List[KirBlockId] = [KirBlockId.entry()]
-            var wi = 0
-            while wi < len(work)
-                invariant 0 <= wi
-            {
-                let b = work[wi].raw()
-                wi += 1
-                if b < 0 || b >= nb {
-                    continue
-                }
-                let succs = self.blocks[b].succs
-                var si = 0
-                while si < len(succs)
-                    invariant 0 <= si && si <= len(succs)
-                {
-                    let dst_id = succs[si]
-                    let dst = dst_id.raw()
-                    if dst >= 0 && dst < nb && !reachable[dst] {
-                        reachable[dst] = true
-                        work.push(dst_id)
-                    }
-                    si += 1
-                }
-            }
-        }
+    pure fn render_kir_func_text(self) Text {
+        let reachable = compute_reachable_blocks(self.blocks)
+        let nb = self.blocks.len()
 
         let tb = text.TextBuilder.new()
         if self.is_local {
             tb.push("local ")
         }
-        tb.push(f"fn @{self.name}(")
+        tb.push("fn @")
+        tb.push(self.name)
+        tb.push("(")
         var pi = 0
-        while pi < len(self.param_tys)
-            invariant 0 <= pi && pi <= len(self.param_tys)
+        while pi < self.param_tys.len()
+            invariant 0 <= pi && pi <= self.param_tys.len()
         {
             if pi > 0 { tb.push(", ") }
-            tb.push(self.param_tys[pi].kir_name())
+            let pty = self.param_tys[pi]
+            tb.push(pty.kir_name())
             pi += 1
         }
         tb.push(") -> (")
         var ri = 0
-        while ri < len(self.ret_tys)
-            invariant 0 <= ri && ri <= len(self.ret_tys)
+        while ri < self.ret_tys.len()
+            invariant 0 <= ri && ri <= self.ret_tys.len()
         {
             if ri > 0 { tb.push(", ") }
-            tb.push(self.ret_tys[ri].kir_name())
+            let rty = self.ret_tys[ri]
+            tb.push(rty.kir_name())
             ri += 1
         }
-        tb.push(f") cc({self.cc}) {{\n")
+        tb.push(") cc(")
+        tb.push(self.cc)
+        tb.push(") {\n")
 
-        let has_rets = len(self.ret_tys) > 0
+        let has_rets = self.ret_tys.len() > 0
         var bi = 0
-        while bi < nb
+        while bi < nb && bi < reachable.len()
             invariant 0 <= bi && bi <= nb
         {
-            if !reachable[bi] {
-                bi += 1
-                continue
-            }
-            let blk = self.blocks[bi]
-            tb.push(f"bb{blk.id.raw()}(")
-            if bi == 0 {
-                pi = 0
-                while pi < len(self.param_tys)
-                    invariant 0 <= pi && pi <= len(self.param_tys)
-                {
-                    if pi > 0 { tb.push(", ") }
-                    tb.push(self.param_tys[pi].kir_name())
-                    tb.push(f" %v{pi}")
-                    pi += 1
+            if reachable[bi] {
+                let blk = self.blocks[bi]
+                tb.push("bb")
+                tb.push(text.from_int(blk.id.raw()))
+                tb.push("(")
+                if bi == 0 {
+                    var pj = 0
+                    while pj < self.param_tys.len()
+                        invariant 0 <= pj && pj <= self.param_tys.len()
+                    {
+                        if pj > 0 { tb.push(", ") }
+                        let pty = self.param_tys[pj]
+                        tb.push(pty.kir_name())
+                        tb.push(" %v")
+                        tb.push(text.from_int(pj))
+                        pj += 1
+                    }
                 }
-            }
-            tb.push("):\n")
-            if bi == 0 {
-                var hi = 0
-                while hi < len(self.hoisted_slots)
-                    invariant 0 <= hi && hi <= len(self.hoisted_slots)
-                {
-                    let sl = self.hoisted_slots[hi]
-                    tb.push(f"    %v{sl.vid.raw()} = stack_slot.ptr<as0> {sl.size}, align {sl.align}\n")
-                    hi += 1
+                tb.push("):\n")
+                if bi == 0 {
+                    var hi = 0
+                    while hi < self.hoisted_slots.len()
+                        invariant 0 <= hi && hi <= self.hoisted_slots.len()
+                    {
+                        let sl = self.hoisted_slots[hi]
+                        tb.push("    %v")
+                        tb.push(text.from_int(sl.vid.raw()))
+                        tb.push(" = stack_slot.ptr<as0> ")
+                        tb.push(text.from_int(sl.size))
+                        tb.push(", align ")
+                        tb.push(text.from_int(sl.align))
+                        tb.push("\n")
+                        hi += 1
+                    }
                 }
+                var li = 0
+                while li < blk.insts.len()
+                    invariant 0 <= li && li <= blk.insts.len()
+                {
+                    let inst = blk.insts[li]
+                    inst.render_text(tb)
+                    li += 1
+                }
+                blk.term.render_text(has_rets, tb)
             }
-            var li = 0
-            while li < len(blk.insts)
-                invariant 0 <= li && li <= len(blk.insts)
-            {
-                blk.insts[li].render_text(tb)
-                li += 1
-            }
-            blk.term.render_text(has_rets, tb)
             bi += 1
         }
         tb.push("}\n")
         tb.finish()
+    }
+
+    /// Render canonical Kova KIR v0.1 function text from structured SSA IR, pruning unreachable blocks via BFS.
+    pub pure fn finish(self) Text {
+        self.render_kir_func_text()
     }
 }
 
@@ -1069,7 +1071,9 @@ pub record KirModuleBuilder {
 }
 
 impl KirModuleBuilder {
-    pub pure fn new(name Text) KirModuleBuilder {
+    pub pure fn new(name Text) KirModuleBuilder
+        ensures result.total_insts == 0 && result.trampolines == 0 && result.func_names.len() == 0
+    {
         KirModuleBuilder {
             name,
             data_blobs = [],
@@ -1293,7 +1297,7 @@ impl KirModuleBuilder {
             invariant len(fn_blocks) == fi
         {
             let fb = self.func_builders[fi]
-            fn_blocks.push(KirSectionItem { sym = fb.name, kir = fb.finish() })
+            fn_blocks.push(KirSectionItem { sym = fb.name, kir = fb.render_kir_func_text() })
             fi += 1
         }
         var lfi = 0
@@ -1332,51 +1336,3 @@ impl KirModuleBuilder {
 }
 
 impl Display for KirModuleBuilder {}
-
-pub pure fn kir_tys_match(a List[KirTy], b List[KirTy]) Bool
-    ensures !result || len(a) == len(b)
-{
-    if len(a) != len(b) { return false }
-    var i = 0
-    while i < len(a)
-        invariant 0 <= i && i <= len(a)
-    {
-        if a[i] != b[i] { return false }
-        i += 1
-    }
-    true
-}
-
-pure fn kir_hex_digit(n Int) Text {
-    match n & 15 {
-        0 => "0", 1 => "1", 2 => "2", 3 => "3"
-        4 => "4", 5 => "5", 6 => "6", 7 => "7"
-        8 => "8", 9 => "9", 10 => "a", 11 => "b"
-        12 => "c", 13 => "d", 14 => "e", _ => "f"
-    }
-}
-
-pure fn push_kir_escaped_bytes(tb text.TextBuilder, raw Bytes) {
-    tb.push("\"")
-    var i = 0
-    while i < raw.len() {
-        let b = raw[i].as(Int)
-        match b {
-            10 => tb.push("\\n")
-            13 => tb.push("\\r")
-            9 => tb.push("\\t")
-            34 => tb.push("\\\"")
-            92 => tb.push("\\\\")
-            32..=126 => {
-                tb.push_byte(b)
-            }
-            _ => {
-                tb.push("\\x")
-                tb.push(kir_hex_digit(b >> 4))
-                tb.push(kir_hex_digit(b))
-            }
-        }
-        i += 1
-    }
-    tb.push("\"")
-}

@@ -8,66 +8,8 @@ import std.text
 import std.verify
 
 // =========================================================================
-// 1. Canonical KIR Symbol Sanitization (`·`, `∕`, `<>` -> valid `@ident`)
+// 1. Canonical KIR Symbol Sanitization lives in `core/format.taut`
 // =========================================================================
-
-pure fn is_kir_sym_char(b Int) Bool {
-    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 46
-}
-
-/// Convert a Go Plan 9 symbol (`·IndexByte`, `runtime·write_trampoline`, `cmpbody<>`,
-/// `internal∕cpu·ARM64`) into a valid Kova KIR `@symbol` identifier (`[A-Za-z0-9_.]`).
-pub pure fn sanitize_kir_sym(raw Text, is_local Bool, pkg_prefix Text) Text {
-    let tb = text.TextBuilder.new()
-    let n = raw.len()
-    var i = 0
-
-    // Leading UTF-8 middle dot `·` (0xC2 0xB7)
-    if n >= 2 && raw.byte_at(0) == 194 && raw.byte_at(1) == 183 {
-        if pkg_prefix.len() > 0 {
-            tb.push(pkg_prefix)
-            tb.push(".")
-        }
-        i = 2
-    }
-
-    while i < n
-        invariant 0 <= i && (i <= n || i == 2)
-    {
-        let b = raw.byte_at(i)
-        // Middle dot `·` (0xC2 0xB7) -> `.`
-        if b == 194 && i + 1 < n && raw.byte_at(i + 1) == 183 {
-            tb.push(".")
-            i += 2
-            continue
-        }
-        // Division slash `∕` (0xE2 0x88 0x95) -> `_`
-        if b == 226 && i + 2 < n && raw.byte_at(i + 1) == 136 && raw.byte_at(i + 2) == 149 {
-            tb.push("_")
-            i += 3
-            continue
-        }
-        if is_kir_sym_char(b) {
-            tb.push_byte(b)
-        } else {
-            tb.push("_")
-        }
-        i += 1
-    }
-
-    if is_local {
-        tb.push("_local")
-    }
-    let res = tb.finish()
-    if res.len() == 0 {
-        return "_anon"
-    }
-    let first = res.byte_at(0)
-    if (first >= 48 && first <= 57) || first == 46 {
-        return f"_{res}"
-    }
-    res
-}
 
 // =========================================================================
 // 2. Verified Architectural Register Maps (`@verify.checkfree`)
@@ -587,6 +529,7 @@ pub record LowerContext {
     pub expand_non_tv Bool
     pub darwin_libc   Bool
     pub known_sigs    collections.Map[Text, FuncSig]
+    pub target_policy TargetLoweringPolicy
 }
 
 impl FpOff {
@@ -1123,34 +1066,52 @@ impl Operand {
     }
 }
 
-pure fn sort_slots_by_offset(m collections.Map[FpOff, AbiSlot]) List[AbiSlot] {
+@verify.lean("proofs/lean4/P9IrMetatheory.lean#insertionSort_sorted")
+pure fn sort_slots_by_offset(m collections.Map[FpOff, AbiSlot]) List[AbiSlot]
+    ensures m.len() > 0 || result.len() == 0
+{
+    if m.len() == 0 {
+        return []
+    }
     var keys = m.keys()
     // Simple insertion sort on offset keys (usually <= 16 parameters)
-    if len(keys) > 1 {
+    if keys.len() > 1 {
         var i = 1
-        while i < len(keys)
-            invariant 1 <= i && i <= len(keys)
+        while i < keys.len()
+            invariant 1 <= i && i <= keys.len()
         {
-            let kv = keys[i]
-            var j = i - 1
-            while j >= 0 && j < len(keys) && keys[j] > kv
-                invariant -1 <= j && j < i && i < len(keys)
-            {
-                if j + 1 >= 0 && j + 1 < len(keys) {
-                    keys[j + 1] = keys[j]
+            if i >= 0 && i < keys.len() {
+                let kv = keys[i]
+                var j = i - 1
+                var scanning = true
+                while scanning && j >= 0
+                    invariant -1 <= j && j < i
+                {
+                    if j < keys.len() {
+                        let cur = keys[j]
+                        if cur > kv {
+                            if j + 1 >= 0 && j + 1 < keys.len() {
+                                keys[j + 1] = cur
+                            }
+                            j -= 1
+                        } else {
+                            scanning = false
+                        }
+                    } else {
+                        scanning = false
+                    }
                 }
-                j -= 1
-            }
-            if j + 1 >= 0 && j + 1 < len(keys) {
-                keys[j + 1] = kv
+                if j + 1 >= 0 && j + 1 < keys.len() {
+                    keys[j + 1] = kv
+                }
             }
             i += 1
         }
     }
     var out List[AbiSlot] = []
     var k = 0
-    while k < len(keys)
-        invariant 0 <= k && k <= len(keys)
+    while k < keys.len()
+        invariant 0 <= k && k <= keys.len()
     {
         match m.get(keys[k]) {
             Some(s) => out.push(s)

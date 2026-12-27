@@ -16,7 +16,9 @@
 
 import std.collections
 import std.text
+import std.verify
 import taut_kit.kova_sdk as ksdk
+import core.kernels.*
 
 // =========================================================================
 // 1. Exhaustive Type / Predicate / Opcode Bridges (`p9ir` -> `taut_kit.kova_sdk`)
@@ -235,7 +237,7 @@ pure fn kbc_intrin_id(op KirIntrinOp) Int {
 pure fn kbc_ty_list(tys List[KirTy]) List[Int] {
     var out List[Int] = []
     var i = 0
-    while i < len(tys) {
+    while i < tys.len() {
         out.push(tys[i].to_kbc_tag())
         i += 1
     }
@@ -247,9 +249,9 @@ pure fn kbc_ty_list(tys List[KirTy]) List[Int] {
 // =========================================================================
 
 pure fn compute_reachable_rpo(blocks List[KirBlock]) List[Int]
-    ensures len(blocks) > 0 || len(result) == 0
+    ensures blocks.len() > 0 || result.len() == 0
 {
-    let nb = len(blocks)
+    let nb = blocks.len()
     if nb == 0 {
         return []
     }
@@ -259,10 +261,10 @@ pure fn compute_reachable_rpo(blocks List[KirBlock]) List[Int]
     visited[0] = true
     var post List[Int] = []
 
-    while len(stack_bb) > 0 && len(stack_ci) == len(stack_bb)
-        invariant len(stack_bb) == len(stack_ci)
+    while stack_bb.len() > 0 && stack_ci.len() == stack_bb.len()
+        invariant stack_bb.len() == stack_ci.len()
     {
-        let top = len(stack_bb) - 1
+        let top = stack_bb.len() - 1
         let b = stack_bb[top]
         let ci = stack_ci[top]
         if b < 0 || b >= nb || ci < 0 {
@@ -271,7 +273,7 @@ pure fn compute_reachable_rpo(blocks List[KirBlock]) List[Int]
             continue
         }
         let succs = blocks[b].succs
-        if ci < len(succs) {
+        if ci < succs.len() {
             stack_ci[top] = ci + 1
             let dst = succs[ci].raw()
             if dst >= 0 && dst < nb && !visited[dst] {
@@ -287,9 +289,9 @@ pure fn compute_reachable_rpo(blocks List[KirBlock]) List[Int]
     }
 
     var rpo List[Int] = []
-    var ri = len(post) - 1
+    var ri = post.len() - 1
     while ri >= 0
-        invariant -1 <= ri && ri < len(post)
+        invariant -1 <= ri && ri < post.len()
     {
         rpo.push(post[ri])
         ri -= 1
@@ -299,7 +301,7 @@ pure fn compute_reachable_rpo(blocks List[KirBlock]) List[Int]
 
 pure fn map_kbc_vreg(val_map List[Int], v KirValId, mod_name Text, fn_name Text) Result[Int, P9Error] {
     let raw = v.raw()
-    if raw < 0 || raw >= len(val_map) || val_map[raw] < 0 {
+    if raw < 0 || raw >= val_map.len() || val_map[raw] < 0 {
         return Err(
             P9Error.lower(
                 mod_name,
@@ -320,7 +322,7 @@ pure fn map_kbc_vreg_list(
 ) Result[List[Int], P9Error] {
     var out List[Int] = []
     var i = 0
-    while i < len(vals) {
+    while i < vals.len() {
         out.push(map_kbc_vreg(val_map, vals[i], mod_name, fn_name)?)
         i += 1
     }
@@ -329,7 +331,7 @@ pure fn map_kbc_vreg_list(
 
 pure fn map_kbc_bb(bb_map List[Int], target KirBlockId, mod_name Text, fn_name Text) Result[Int, P9Error] {
     let raw = target.raw()
-    if raw < 0 || raw >= len(bb_map) || bb_map[raw] < 0 {
+    if raw < 0 || raw >= bb_map.len() || bb_map[raw] < 0 {
         return Err(
             P9Error.lower(
                 mod_name,
@@ -345,7 +347,7 @@ pure fn map_kbc_bb(bb_map List[Int], target KirBlockId, mod_name Text, fn_name T
 pure fn check_kb_errors(kb ksdk.KbcBuilder, mod_name Text, fn_name Text) Result[Bool, P9Error] {
     if kb.has_errors() {
         let errs = kb.builder_errors()
-        let first = if len(errs) > 0 { errs[0] } else { "unknown KbcBuilder error" }
+        let first = if errs.len() > 0 { errs[0] } else { "unknown KbcBuilder error" }
         return Err(P9Error.lower(mod_name, LineNo.first(), fn_name, f"KBC v1 emit error in `@{fn_name}`: {first}"))
     }
     Ok(true)
@@ -396,18 +398,19 @@ pure fn emit_kbc_const_int(
 // =========================================================================
 
 @deny(wildcard_match)
-pure fn lower_func_to_kbc(
+pure fn lower_func_to_kbc_opts(
     fb KirFuncBuilder,
     mod_name Text,
     fn_idx_map collections.Map[Text, Int],
-    data_idx_map collections.Map[Text, Int]
+    data_idx_map collections.Map[Text, Int],
+    emit_facts Bool,
 ) Result[ksdk.KbcBuilder, P9Error]
     ensures match result {
-    Ok(_) => len(fb.build_errors) == 0
+    Ok(_) => fb.build_errors.len() == 0
     Err(_) => true
 }
 {
-    if len(fb.build_errors) > 0 {
+    if fb.build_errors.len() > 0 {
         return Err(P9Error.lower(mod_name, LineNo.first(), fb.name, fb.build_errors[0]))
     }
 
@@ -419,17 +422,17 @@ pure fn lower_func_to_kbc(
         kb = kb.with_sym_flags(ksdk.K_SYM_LINK_LOCAL)
     }
 
-    let nb = len(fb.blocks)
+    let nb = fb.blocks.len()
     let rpo = compute_reachable_rpo(fb.blocks)
     var bb_map = List.filled(nb, -1)
-    if len(rpo) > 0 {
+    if rpo.len() > 0 {
         let entry_idx = rpo[0]
         if entry_idx >= 0 && entry_idx < nb {
             bb_map[entry_idx] = 0
         }
         var ri = 1
-        while ri < len(rpo)
-            invariant 1 <= ri && ri <= len(rpo)
+        while ri < rpo.len()
+            invariant 1 <= ri && ri <= rpo.len()
         {
             let bi = rpo[ri]
             if bi >= 0 && bi < nb {
@@ -442,10 +445,10 @@ pure fn lower_func_to_kbc(
     let val_cap = if fb.next_val > 0 { fb.next_val } else { 1 }
     var val_map = List.filled(val_cap, -1)
     var pi = 0
-    while pi < len(fb.param_tys)
-        invariant 0 <= pi && pi <= len(fb.param_tys)
+    while pi < fb.param_tys.len()
+        invariant 0 <= pi && pi <= fb.param_tys.len()
     {
-        if pi < len(val_map) {
+        if pi < val_map.len() {
             val_map[pi] = kb.param_vid(pi)
         }
         pi += 1
@@ -454,8 +457,8 @@ pure fn lower_func_to_kbc(
     // Hoist all `stack_slot` declarations to the top of `bb0` (matching exact K_FLAG_NONE KIR semantics)
     kb.switch_to(0)
     var hi = 0
-    while hi < len(fb.hoisted_slots)
-        invariant 0 <= hi && hi <= len(fb.hoisted_slots)
+    while hi < fb.hoisted_slots.len()
+        invariant 0 <= hi && hi <= fb.hoisted_slots.len()
     {
         let sl = fb.hoisted_slots[hi]
         let kvid = match kb.try_emit(
@@ -471,17 +474,17 @@ pure fn lower_func_to_kbc(
             Err(e) => return Err(P9Error.lower(mod_name, LineNo.first(), fb.name, e))
         }
         let raw_dst = sl.vid.raw()
-        if raw_dst < 0 || raw_dst >= len(val_map) {
+        if raw_dst < 0 || raw_dst >= val_map.len() {
             return Err(P9Error.lower(mod_name, LineNo.first(), fb.name, f"KBC v1 emit: slot vreg %v{raw_dst} out of range"))
         }
         val_map[raw_dst] = kvid
         hi += 1
     }
 
-    let has_rets = len(fb.ret_tys) > 0
+    let has_rets = fb.ret_tys.len() > 0
     var ri = 0
-    while ri < len(rpo)
-        invariant 0 <= ri && ri <= len(rpo)
+    while ri < rpo.len()
+        invariant 0 <= ri && ri <= rpo.len()
     {
         let bi = rpo[ri]
         if bi < 0 || bi >= nb {
@@ -492,8 +495,8 @@ pure fn lower_func_to_kbc(
         kb.switch_to(bb_map[bi])
 
         var ii = 0
-        while ii < len(blk.insts)
-            invariant 0 <= ii && ii <= len(blk.insts)
+        while ii < blk.insts.len()
+            invariant 0 <= ii && ii <= blk.insts.len()
         {
             let ins = blk.insts[ii]
             let kty = ins.ty.to_kbc_tag()
@@ -690,7 +693,7 @@ pure fn lower_func_to_kbc(
             discard check_kb_errors(kb, mod_name, fb.name)?
             if ins.dst.is_valid() {
                 let raw_dst = ins.dst.raw()
-                if raw_dst < 0 || raw_dst >= len(val_map) || kdst < 0 {
+                if raw_dst < 0 || raw_dst >= val_map.len() || kdst < 0 {
                     return Err(
                         P9Error.lower(
                             mod_name,
@@ -726,7 +729,7 @@ pure fn lower_func_to_kbc(
                 kb.emit_br(cond, tbb, fbb)
             }
             KirTermKind.Ret => {
-                if len(term.args) == 0 {
+                if term.args.len() == 0 {
                     kb.emit_ret_void()
                 } else {
                     let rvals = map_kbc_vreg_list(val_map, term.args, mod_name, fb.name)?
@@ -761,19 +764,73 @@ pure fn lower_func_to_kbc(
         ri += 1
     }
 
+    if emit_facts {
+        discard attach_p9ir_sealed_facts(fb, rpo, bb_map, val_map, kb)
+        discard check_kb_errors(kb, mod_name, fb.name)?
+    }
+
     Ok(kb)
 }
 
 impl KirModuleBuilder {
     /// Emit canonical binary Kova `.kbc` v1 directly from structured SSA IR via `taut_kit.kova_sdk`
     /// with ZERO KIR text generation or re-parsing, failing closed on any unsupported construct.
+    /// Default path strictly preserves `.kbc` v1 (`version == 1`, zero `FACT` trailer) for `kova v1.4.0` CI parity.
     pub pure fn emit_kbc(self) Result[Bytes, P9Error]
         ensures match result {
-        Ok(_) => len(self.legacy_func_blocks) == 0
+        Ok(_) => self.legacy_func_blocks.len() == 0
         Err(_) => true
     }
     {
-        if len(self.legacy_func_blocks) > 0 {
+        if self.legacy_func_blocks.len() > 0 {
+            return Err(
+                P9Error.lower(
+                    self.name,
+                    LineNo.first(),
+                    "",
+                    "KBC v1 emit: module contains legacy text-only function(s) without structured SSA IR",
+                )
+            )
+        }
+        match self.emit_kbc_with_options(false) {
+            Ok(b) => Ok(b)
+            Err(e) => Err(e)
+        }
+    }
+
+    /// Opt-in `.kbc` v2 proof-carrying `FACT` emission (`OPT-10`): attaches SHA-256-sealed `KbcFact`
+    /// records (disjoint hoisted stack slots, zext/sext register ranges, FP offsets, shift/div bounds,
+    /// narrow no-signed-overflow, and finite-float metadata), encodes `.kbc` v2, and round-trip verifies fail-closed.
+    pub pure fn emit_kbc_v2_facts(self) Result[Bytes, P9Error]
+        ensures match result {
+        Ok(_) => self.legacy_func_blocks.len() == 0
+        Err(_) => true
+    }
+    {
+        if self.legacy_func_blocks.len() > 0 {
+            return Err(
+                P9Error.lower(
+                    self.name,
+                    LineNo.first(),
+                    "",
+                    "KBC v2 emit: module contains legacy text-only function(s) without structured SSA IR",
+                )
+            )
+        }
+        match self.emit_kbc_with_options(true) {
+            Ok(b) => Ok(b)
+            Err(e) => Err(e)
+        }
+    }
+
+    /// Unified `.kbc` v1 (default, `emit_facts = false`) / opt-in `.kbc` v2 `FACT` (`emit_facts = true`) emitter.
+    pub pure fn emit_kbc_with_options(self, emit_facts Bool) Result[Bytes, P9Error]
+        ensures match result {
+        Ok(_) => self.legacy_func_blocks.len() == 0
+        Err(_) => true
+    }
+    {
+        if self.legacy_func_blocks.len() > 0 {
             return Err(
                 P9Error.lower(
                     self.name,
@@ -790,7 +847,7 @@ impl KirModuleBuilder {
 
         // 1. Register static `.rodata` / `.data` / `.bss` blobs and their Abs64 relocations
         var di = 0
-        while di < len(self.data_blobs) {
+        while di < self.data_blobs.len() {
             let db = self.data_blobs[di]
             if db.align < 1 || db.align > 65535 {
                 return Err(
@@ -822,7 +879,7 @@ impl KirModuleBuilder {
             data_idx_map.set(db.name, blob_id.index())
 
             var ri = 0
-            while ri < len(db.relocs) {
+            while ri < db.relocs.len() {
                 let dr = db.relocs[ri]
                 let off = dr.offset.raw()
                 if off < 0 {
@@ -846,7 +903,7 @@ impl KirModuleBuilder {
 
         // 1b. Register unresolved external data refs as 64B BSS stubs (parity with `finish_sections`)
         var xdi = 0
-        while xdi < len(self.ext_data_refs) {
+        while xdi < self.ext_data_refs.len() {
             let xsym = self.ext_data_refs[xdi]
             if !self.blob_seen.contains(xsym) && !self.defined_seen.contains(xsym) && !self.extern_seen.contains(xsym) {
                 let xid = modb.add_bss(xsym, 64, 8)
@@ -858,7 +915,7 @@ impl KirModuleBuilder {
         // 2. Pre-assign deterministic KBC function indices (externs first, then defined functions)
         var active_externs List[KirExternDecl] = []
         var ei = 0
-        while ei < len(self.externs) {
+        while ei < self.externs.len() {
             let ex = self.externs[ei]
             if !self.defined_seen.contains(ex.name) {
                 if ex.is_variadic {
@@ -871,22 +928,27 @@ impl KirModuleBuilder {
                         )
                     )
                 }
-                fn_idx_map.set(ex.name, len(active_externs))
+                fn_idx_map.set(ex.name, active_externs.len())
                 active_externs.push(ex)
             }
             ei += 1
         }
 
-        let base_def_idx = len(active_externs)
+        let base_def_idx = active_externs.len()
+        if base_def_idx > 65535 || self.func_builders.len() > 65535 {
+            return Err(P9Error.lower(self.name, LineNo.first(), "", "KBC emit: function count exceeds 65535 limit"))
+        }
         var fi = 0
-        while fi < len(self.func_builders) {
+        while fi < self.func_builders.len()
+            invariant 0 <= fi && fi <= self.func_builders.len()
+        {
             fn_idx_map.set(self.func_builders[fi].name, base_def_idx + fi)
             fi += 1
         }
 
         // 3. Emit extern function declarations
         ei = 0
-        while ei < len(active_externs) {
+        while ei < active_externs.len() {
             let ex = active_externs[ei]
             let cc = kbc_calling_conv(ex.cc, self.name, ex.name)?
             let ext_fb = ksdk.KbcBuilder.new_extern(
@@ -900,20 +962,53 @@ impl KirModuleBuilder {
 
         // 4. Lower every structured `KirFuncBuilder` directly to `taut_kit.kova_sdk.KbcBuilder`
         fi = 0
-        while fi < len(self.func_builders) {
-            let kb = lower_func_to_kbc(self.func_builders[fi], self.name, fn_idx_map, data_idx_map)?
+        while fi < self.func_builders.len() {
+            let kb = lower_func_to_kbc_opts(self.func_builders[fi], self.name, fn_idx_map, data_idx_map, emit_facts)?
             discard modb.add_func(kb)
             fi += 1
         }
 
-        // 5. Encode binary `.kbc` v1 wire bytes & verify header fail-closed
-        let kbc_bytes = match modb.encode() {
-            Ok(b) => b
-            Err(e) => return Err(P9Error.lower(self.name, LineNo.first(), "", f"KBC v1 encode failed: {e}"))
+        // 5. Encode binary `.kbc` v1 (default) or `.kbc` v2 `FACT` (opt-in) & verify header/facts fail-closed
+        let kbc_bytes = if emit_facts {
+            match modb.encode_v2() {
+                Ok(b) => b
+                Err(e) => return Err(P9Error.lower(self.name, LineNo.first(), "", f"KBC v2 FACT encode failed: {e}"))
+            }
+        } else {
+            match modb.encode() {
+                Ok(b) => b
+                Err(e) => return Err(P9Error.lower(self.name, LineNo.first(), "", f"KBC v1 encode failed: {e}"))
+            }
         }
-        match ksdk.KbcHeaderInfo.validate(kbc_bytes) {
-            Ok(_) => Ok(kbc_bytes)
-            Err(e) => Err(P9Error.lower(self.name, LineNo.first(), "", f"KBC v1 header validation failed: {e}"))
+        let hdr = match ksdk.KbcHeaderInfo.validate(kbc_bytes) {
+            Ok(h) => h
+            Err(e) => return Err(P9Error.lower(self.name, LineNo.first(), "", f"KBC header validation failed: {e}"))
         }
+        if !p9_kbc_emit_version_valid(emit_facts, hdr.version, hdr.flags) {
+            return Err(
+                P9Error.lower(
+                    self.name,
+                    LineNo.first(),
+                    "",
+                    f"KBC emit version/flag mismatch: emit_facts={emit_facts} ver={hdr.version} flags={hdr.flags}",
+                )
+            )
+        }
+        if emit_facts {
+            match ksdk.KbcDecodedModule.decode(kbc_bytes) {
+                Ok(_) => {}
+                Err(e) => {
+                    return Err(
+                        P9Error.lower(
+                            self.name,
+                            LineNo.first(),
+                            "",
+                            f"KBC v2 FACT self-decode verification failed: {e}",
+                        )
+                    )
+                }
+            }
+        }
+        Ok(kbc_bytes)
     }
 }

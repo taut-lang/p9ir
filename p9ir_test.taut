@@ -400,16 +400,16 @@ fn test_opspec_single_source_5arch() {
     let sp_a64 = OpSpec.lookup(Arch.Arm64, "ADDS")
     assert sp_a64.supported && sp_a64.family == OpFamily.Alu && sp_a64.flags_written == FL_ALL
     let sp_sha = OpSpec.lookup(Arch.Arm64, "SHA256H")
-    assert sp_sha.supported && sp_sha.family == OpFamily.Crypto && sp_sha.feature == FEAT_CRYPTO
+    assert sp_sha.supported && sp_sha.family == OpFamily.Crypto && sp_sha.feature == OP_FEAT_CRYPTO
     let sp_sm4 = OpSpec.lookup(Arch.Arm64, "SM4E")
-    assert !sp_sm4.supported && sp_sm4.family == OpFamily.Crypto && sp_sm4.feature == FEAT_CRYPTO
+    assert !sp_sm4.supported && sp_sm4.family == OpFamily.Crypto && sp_sm4.feature == OP_FEAT_CRYPTO
     let sp_tern = OpSpec.lookup(Arch.Amd64, "VPTERNLOGQ")
-    assert sp_tern.supported && sp_tern.feature == FEAT_AVX512
+    assert sp_tern.supported && sp_tern.feature == OP_FEAT_AVX512
     let sp_amx = OpSpec.lookup(Arch.Amd64, "TDPBF16PS")
-    assert !sp_amx.supported && sp_amx.feature == FEAT_AVX512
+    assert !sp_amx.supported && sp_amx.feature == OP_FEAT_AVX512
 
     let sp_rv = OpSpec.lookup(Arch.Riscv64, "VSETVLI")
-    assert sp_rv.supported && sp_rv.feature == FEAT_RVV
+    assert sp_rv.supported && sp_rv.feature == OP_FEAT_RVV
     let sp_rv_br = OpSpec.lookup(Arch.Riscv64, "BLT")
     assert sp_rv_br.supported && sp_rv_br.is_terminator
 
@@ -417,7 +417,7 @@ fn test_opspec_single_source_5arch() {
     assert sp_arm.supported && sp_arm.family == OpFamily.Move && sp_arm.flags_read == FL_ALL
 
     let sp_wasm = OpSpec.lookup(Arch.Wasm, "I8x16Bitmask")
-    assert sp_wasm.supported && sp_wasm.feature == FEAT_SIMD128
+    assert sp_wasm.supported && sp_wasm.feature == OP_FEAT_SIMD128
 
     let packed = pack_op_spec_bits(3, 8, FL_C, FL_ALL, 0, 1)
     assert (packed.as(Int) & 31) == 3
@@ -1109,8 +1109,8 @@ fn test_distinct_nominal_types_and_bitmasks() {
     let fl = FL_Z.with(FL_C)
     assert fl.has(FL_Z) && fl.has(FL_C) && !fl.has(FL_V)
 
-    let feat = FEAT_ATOMICS.with(FEAT_SVE)
-    assert feat.has(FEAT_ATOMICS) && feat.has(FEAT_SVE) && !feat.has(FEAT_RVV)
+    let feat = OP_FEAT_ATOMICS.with(OP_FEAT_SVE)
+    assert feat.has(OP_FEAT_ATOMICS) && feat.has(OP_FEAT_SVE) && !feat.has(OP_FEAT_RVV)
 
     // 4. D-76 trait conformances (`Display`, `Default`, `TryFrom[Text]`)
     assert Arch.Arm64.display() == "arm64"
@@ -2861,4 +2861,478 @@ fn test_core_verified_contracts_and_boundary_invariants() {
     assert KirSlotId.none().raw() == -1
     assert KirBlockId.entry().raw() == 0
     assert KirBlockId.none().raw() == -1
+}
+
+pure fn find_bytes_pattern(buf Bytes, pat Text) Int {
+    if pat.len() == 0 || buf.len() < pat.len() {
+        return -1
+    }
+    var i = 0
+    while i + pat.len() <= buf.len() {
+        var ok = true
+        var j = 0
+        while j < pat.len() {
+            if buf[i + j].as(Int) != pat.byte_at(j) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+// =========================================================================
+// A-11 v2 `TargetCaps` (`OPT-06`), `DEF-296` Independent Bitmanip & `DEF-295` FMA
+// =========================================================================
+
+@test
+fn test_a11_v2_target_caps_def296_and_def295_multiarch_lowering() {
+    // 1. Exact bitmask parity between `core/kernels/opt_kernels.taut` and `taut_kit.kova_sdk`
+    assert P9_FEAT_FMA == ksdk.FEAT_FMA
+    assert P9_FEAT_BMI1 == ksdk.FEAT_BMI1
+    assert P9_FEAT_BMI2 == ksdk.FEAT_BMI2
+    assert P9_FEAT_POPCNT == ksdk.FEAT_POPCNT
+    assert P9_FEAT_LZCNT == ksdk.FEAT_LZCNT
+    assert (P9_FEAT_POPCNT & P9_FEAT_BMI1) == 0
+    assert (P9_FEAT_POPCNT & P9_FEAT_LZCNT) == 0
+    assert (P9_FEAT_BMI1 & P9_FEAT_LZCNT) == 0
+
+    // 2. Direct kernel decision predicate checks (`OPT-06`, `DEF-296`, `DEF-295`)
+    assert p9_x64_bitmanip_req_feat_code(0) == ksdk.FEAT_POPCNT
+    assert p9_x64_bitmanip_req_feat_code(1) == ksdk.FEAT_BMI1
+    assert p9_x64_bitmanip_req_feat_code(2) == ksdk.FEAT_LZCNT
+    assert p9_x64_bitmanip_req_feat_code(3) == ksdk.FEAT_BMI2
+    assert p9_x64_bitmanip_req_feat_code(4) == ksdk.FEAT_FMA
+    assert p9_x64_bitmanip_req_feat_code(99) == 0
+    assert x64_mnemonic_req_feat_lo("POPCNTQ") == ksdk.FEAT_POPCNT
+    assert x64_mnemonic_req_feat_lo("TZCNTQ") == ksdk.FEAT_BMI1
+    assert x64_mnemonic_req_feat_lo("LZCNTQ") == ksdk.FEAT_LZCNT
+    assert x64_mnemonic_req_feat_lo("VFMADD213SD") == ksdk.FEAT_FMA
+    assert x64_mnemonic_req_feat_lo("ADDQ") == 0
+
+    assert p9_caps_x64_bitmanip_native(true, false, false, 0)
+    assert !p9_caps_x64_bitmanip_native(true, false, false, 1)
+    assert !p9_caps_x64_bitmanip_native(true, false, false, 2)
+    assert p9_caps_x64_bitmanip_native(false, true, false, 1)
+    assert !p9_caps_x64_bitmanip_native(false, true, false, 0)
+    assert p9_caps_x64_bitmanip_native(false, false, true, 2)
+    assert !p9_caps_x64_bitmanip_native(true, true, true, 9)
+
+    assert p9_caps_select_lowering_path(true, true, true) == 0
+    assert p9_caps_select_lowering_path(false, true, true) == 1
+    assert p9_caps_select_lowering_path(false, false, false) == 2
+
+    // 3. Exhaustive 6-Arch bridge + profile lookup + fail-closed unknown profile rejection
+    assert Arch.Arm64.to_cap_arch() == ksdk.TargetCapArch.AArch64
+    assert Arch.Amd64.to_cap_arch() == ksdk.TargetCapArch.X86_64
+    assert Arch.X86_32.to_cap_arch() == ksdk.TargetCapArch.X86_32
+    assert Arch.Riscv64.to_cap_arch() == ksdk.TargetCapArch.Riscv64
+    assert Arch.Arm32.to_cap_arch() == ksdk.TargetCapArch.Arm32
+    assert Arch.Wasm.to_cap_arch() == ksdk.TargetCapArch.Wasm32
+    assert Arch.Arm64.default_target_caps().has_hw_fma
+    assert Arch.Amd64.target_caps_for_profile("x86-64-v1").is_ok()
+    assert Arch.Amd64.target_caps_for_profile("x86-64-v2").is_ok()
+    assert Arch.Amd64.target_caps_for_profile("x86-64-v3").is_ok()
+    assert Arch.Riscv64.target_caps_for_profile("riscv64-zbb").is_ok()
+    assert Arch.Amd64.target_caps_for_profile("unknown-bogus-cpu").is_err()
+
+    // 4. `DEF-296` Live x86-64 Plan 9 assembly lowering of POPCNTQ / TZCNTQ / LZCNTQ
+    let x64_bitmanip_src = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·Popcnt64(SB), NOSPLIT, $0-16",
+            "    MOVQ x+0(FP), AX",
+            "    POPCNTQ AX, BX",
+            "    MOVQ BX, ret+8(FP)",
+            "    RET",
+            "TEXT ·Ctz64(SB), NOSPLIT, $0-16",
+            "    MOVQ x+0(FP), AX",
+            "    TZCNTQ AX, BX",
+            "    MOVQ BX, ret+8(FP)",
+            "    RET",
+            "TEXT ·Clz64(SB), NOSPLIT, $0-16",
+            "    MOVQ x+0(FP), AX",
+            "    LZCNTQ AX, BX",
+            "    MOVQ BX, ret+8(FP)",
+            "    RET",
+    ])
+
+    // 4a. `x86-64-v1`: ALL THREE bitmanip ops legalize to pure BV KIR (ZERO native bitmanip intrinsics!)
+    var cfg_v1 = TranslateConfig.for_arch(Arch.Amd64, "bitmanip_v1")
+    assert cfg_v1.with_target_profile("x86-64-v1").is_ok()
+    let tr_v1 = Translator.new(cfg_v1)
+    match tr_v1.translate_source("bitmanip_v1.s", x64_bitmanip_src) {
+        Ok(res) => {
+            assert !res.kir.contains("intrin.popcnt.i64")
+            assert !res.kir.contains("intrin.ctz.i64")
+            assert !res.kir.contains("intrin.clz.i64")
+        }
+        Err(_) => { assert false }
+    }
+
+    // 4b. `x86-64-v2`: ONLY `POPCNTQ` emits native `intrin.popcnt.i64`; `TZCNTQ` & `LZCNTQ` STILL expand!
+    var cfg_v2 = TranslateConfig.for_arch(Arch.Amd64, "bitmanip_v2")
+    assert cfg_v2.with_target_profile("x86-64-v2").is_ok()
+    let tr_v2 = Translator.new(cfg_v2)
+    match tr_v2.translate_source("bitmanip_v2.s", x64_bitmanip_src) {
+        Ok(res) => {
+            assert res.kir.contains("intrin.popcnt.i64")
+            assert !res.kir.contains("intrin.ctz.i64")
+            assert !res.kir.contains("intrin.clz.i64")
+        }
+        Err(_) => { assert false }
+    }
+
+    // 4c. `x86-64-v1 + BMI1` only: ONLY `TZCNTQ` emits native `intrin.ctz.i64`!
+    var cfg_bmi1 = TranslateConfig.for_arch(Arch.Amd64, "bitmanip_bmi1")
+    cfg_bmi1.with_target_caps(ksdk.TargetCaps.x86_64_v1().with_feature(ksdk.FEAT_BMI1))
+    match Translator.new(cfg_bmi1).translate_source("bitmanip_bmi1.s", x64_bitmanip_src) {
+        Ok(res) => {
+            assert !res.kir.contains("intrin.popcnt.i64")
+            assert res.kir.contains("intrin.ctz.i64")
+            assert !res.kir.contains("intrin.clz.i64")
+        }
+        Err(_) => { assert false }
+    }
+
+    // 4d. `x86-64-v1 + LZCNT` only: ONLY `LZCNTQ` emits native `intrin.clz.i64`!
+    var cfg_lzcnt = TranslateConfig.for_arch(Arch.Amd64, "bitmanip_lzcnt")
+    cfg_lzcnt.with_target_caps(ksdk.TargetCaps.x86_64_v1().with_feature(ksdk.FEAT_LZCNT))
+    match Translator.new(cfg_lzcnt).translate_source("bitmanip_lzcnt.s", x64_bitmanip_src) {
+        Ok(res) => {
+            assert !res.kir.contains("intrin.popcnt.i64")
+            assert !res.kir.contains("intrin.ctz.i64")
+            assert res.kir.contains("intrin.clz.i64")
+        }
+        Err(_) => { assert false }
+    }
+
+    // 4e. `x86-64-v3`: ALL THREE emit native KIR intrinsics!
+    var cfg_v3 = TranslateConfig.for_arch(Arch.Amd64, "bitmanip_v3")
+    assert cfg_v3.with_target_profile("x86-64-v3").is_ok()
+    match Translator.new(cfg_v3).translate_source("bitmanip_v3.s", x64_bitmanip_src) {
+        Ok(res) => {
+            assert res.kir.contains("intrin.popcnt.i64")
+            assert res.kir.contains("intrin.ctz.i64")
+            assert res.kir.contains("intrin.clz.i64")
+        }
+        Err(_) => { assert false }
+    }
+
+    // 5. RISC-V 64 `-zbb` vs `+zbb` bitmanip legalization toggle
+    let rv_bitmanip_src = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·PopcntRv(SB), NOSPLIT, $0-16",
+            "    MOV x+0(FP), X10",
+            "    CPOP X10, X11",
+            "    MOV X11, ret+8(FP)",
+            "    RET",
+    ])
+    var cfg_rv_base = TranslateConfig.for_arch(Arch.Riscv64, "rv_base")
+    assert cfg_rv_base.with_target_profile("riscv64-base").is_ok()
+    match Translator.new(cfg_rv_base).translate_source("rv_base.s", rv_bitmanip_src) {
+        Ok(res) => { assert !res.kir.contains("intrin.popcnt.i64") }
+        Err(_) => { assert false }
+    }
+    var cfg_rv_zbb = TranslateConfig.for_arch(Arch.Riscv64, "rv_zbb")
+    assert cfg_rv_zbb.with_target_profile("riscv64-zbb").is_ok()
+    match Translator.new(cfg_rv_zbb).translate_source("rv_zbb.s", rv_bitmanip_src) {
+        Ok(res) => { assert res.kir.contains("intrin.popcnt.i64") }
+        Err(_) => { assert false }
+    }
+
+    // 6. `DEF-295` 4-way IEEE-754 `FpContractMode` separation & single-rounding explicit FMA
+    let pol_v3 = TargetLoweringPolicy.with_caps(ksdk.TargetCaps.x86_64_v3())
+    assert !pol_v3.can_contract_fma(false)
+    assert !pol_v3.with_fp_mode(ksdk.FpContractMode.FiniteOnly).can_contract_fma(false)
+    assert !pol_v3.with_fp_mode(ksdk.FpContractMode.ErrorBound).can_contract_fma(false)
+    assert pol_v3.with_fp_mode(ksdk.FpContractMode.ContractAllowed).can_contract_fma(false)
+    let pol_v1 = TargetLoweringPolicy.with_caps(ksdk.TargetCaps.x86_64_v1())
+    assert !pol_v1.with_fp_mode(ksdk.FpContractMode.ContractAllowed).can_contract_fma(false)
+    assert !p9_caps_fma_contraction_allowed(0, true)
+    assert p9_caps_fma_contraction_allowed(1, true)
+    assert !p9_caps_fma_contraction_allowed(1, false)
+    assert !p9_caps_fma_contraction_allowed(2, true)
+    assert !p9_caps_fma_contraction_allowed(3, true)
+    assert p9_caps_fma_requires_single_rounding(0)
+    assert !p9_caps_fma_requires_single_rounding(1)
+
+    let x64_fma_src = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·Fma64(SB), NOSPLIT, $0-32",
+            "    MOVSD a+0(FP), X0",
+            "    MOVSD b+8(FP), X1",
+            "    MOVSD c+16(FP), X2",
+            "    VFMADD213SD X2, X1, X0",
+            "    MOVSD X0, ret+24(FP)",
+            "    RET",
+    ])
+    match Translator.new(cfg_v1).translate_source("fma_v1.s", x64_fma_src) {
+        Ok(res) => {
+            assert res.kir.contains("intrin.fma.f64")
+            assert !res.kir.contains("fmul.f64")
+        }
+        Err(_) => { assert false }
+    }
+}
+
+// =========================================================================
+// Opt-In `.kbc` v2 Proof-Carrying `FACT` Emission (`OPT-10`) + Multi-Arch Round-Trip
+// =========================================================================
+
+@test
+fn test_kbc_v2_fact_optin_emission_multiarch_roundtrip() {
+    // 1. Verify OPT-10 kernel predicates directly
+    assert p9_zext_range_hi(1) == 1 && p9_zext_range_hi(2) == 255
+        && p9_zext_range_hi(3) == 65535 && p9_zext_range_hi(4) == 4294967295 && p9_zext_range_hi(9) == -1
+    assert p9_sext_range_lo(2) == -128 && p9_sext_range_hi(2) == 127
+    assert p9_sext_range_lo(3) == -32768 && p9_sext_range_hi(3) == 32767
+    assert p9_sext_range_lo(4) == -2147483648 && p9_sext_range_hi(4) == 2147483647
+    assert p9_and_mask_range_valid(63) && p9_and_mask_range_valid(4294967295) && !p9_and_mask_range_valid(-1)
+    assert p9_fp_offset_fact_valid(0) && p9_fp_offset_fact_valid(65536) && !p9_fp_offset_fact_valid(65537)
+    assert p9_nonzero_range_valid(1, 10) && p9_nonzero_range_valid(-5, -1) && !p9_nonzero_range_valid(-1, 1)
+    assert p9_disjoint_slot_pair_valid(0, 1) && !p9_disjoint_slot_pair_valid(2, 2)
+    assert p9_f64_bits_are_finite(0) && p9_f64_bits_are_finite((1.5).to_bits())
+    assert !p9_f64_bits_are_finite(9218868437227405312) // +Inf
+    assert !p9_f64_bits_are_finite(9221120237041090560) // qNaN
+    assert p9_narrow_i32_add_sub_no_signed_overflow(-100, 100)
+    assert p9_kbc_emit_version_valid(false, 1, 1) && !p9_kbc_emit_version_valid(false, 1, 128)
+    assert p9_kbc_emit_version_valid(true, 2, 129) && !p9_kbc_emit_version_valid(true, 1, 129)
+
+    // 2. ARM64 function exercising multi-slot ABI0 FP frame, 32->64 zext, masked shift, narrow add, and finite f64
+    let arm64_fact_src = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·FactShowcase(SB), NOSPLIT, $16-32",
+            "    MOVWU a+0(FP), R0",
+            "    MOVWU b+4(FP), R1",
+            "    AND $63, R0, R2",
+            "    ADD R1, R0, R3",
+            "    LSL R2, R3, R4",
+            "    SCVTFD R0, F0",
+            "    FMOVD F0, f+16(FP)",
+            "    MOVD R4, ret+24(FP)",
+            "    RET",
+    ])
+
+    // 2a. Default `translate_arm64_kbc` MUST stay 100% `.kbc` v1 (zero `FACT` trailer!)
+    match Translator.translate_arm64_kbc("fact_v1_compat", arm64_fact_src) {
+        Ok(res_v1) => {
+            match ksdk.KbcHeaderInfo.validate(res_v1.kbc) {
+                Ok(hdr) => {
+                    assert hdr.version == 1
+                    assert (hdr.flags & ksdk.KBC_FLAG_HAS_FACTS) == 0
+                }
+                Err(_) => { assert false }
+            }
+            match ksdk.KbcDecodedModule.decode(res_v1.kbc) {
+                Ok(dm) => {
+                    assert dm.version == 1
+                    assert dm.funcs.len() == 1
+                    assert dm.funcs[0].facts.len() == 0
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 2b. Opt-in `translate_arm64_kbc_v2_facts` emits `.kbc` v2 with verified SHA-256-sealed `KbcFact`s!
+    match Translator.translate_arm64_kbc_v2_facts("fact_v2_arm64", arm64_fact_src) {
+        Ok(res_v2) => {
+            match ksdk.KbcHeaderInfo.validate(res_v2.kbc) {
+                Ok(hdr) => {
+                    assert hdr.version == 2
+                    assert (hdr.flags & ksdk.KBC_FLAG_HAS_FACTS) != 0
+                }
+                Err(_) => { assert false }
+            }
+            match ksdk.KbcDecodedModule.decode(res_v2.kbc) {
+                Ok(dm) => {
+                    assert dm.version == 2
+                    assert dm.funcs.len() == 1
+                    let facts = dm.funcs[0].facts
+                    assert facts.len() >= 4
+                    var has_int_range = false
+                    var has_disjoint = false
+                    var has_finite_fp = false
+                    var fi = 0
+                    while fi < facts.len() {
+                        let f = facts[fi]
+                        assert f.verify_evidence_digest(dm.funcs[0].name).is_ok()
+                        assert f.evidence_tag.starts_with("kbc-cert-sha256:")
+                        assert !f.authorizes_fma_contraction()
+                        if f.kind == ksdk.ProofFactKind.IntRange { has_int_range = true }
+                        if f.kind == ksdk.ProofFactKind.DisjointRegion { has_disjoint = true }
+                        if f.kind == ksdk.ProofFactKind.FiniteFloat { has_finite_fp = true }
+                        fi += 1
+                    }
+                    assert has_int_range
+                    assert has_disjoint
+                    assert has_finite_fp
+                }
+                Err(_) => { assert false }
+            }
+            // Disassembler prints `; fact[...]` records cleanly
+            match ksdk.KbcDisasm.disassemble_module(res_v2.kbc) {
+                Ok(txt) => { assert txt.contains("; fact[") }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 3. AMD64 opt-in `.kbc` v2 `FACT` (32->64 zext MOVL + bitmask + POPCNTQ)
+    let amd64_fact_src = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·Amd64Facts(SB), NOSPLIT, $0-24",
+            "    MOVL x+0(FP), AX",
+            "    MOVL y+4(FP), BX",
+            "    ADDQ BX, AX",
+            "    POPCNTQ AX, CX",
+            "    MOVQ CX, ret+16(FP)",
+            "    RET",
+    ])
+    match Translator.translate_amd64_kbc_v2_facts("fact_v2_amd64", amd64_fact_src) {
+        Ok(res) => {
+            match ksdk.KbcDecodedModule.decode(res.kbc) {
+                Ok(dm) => {
+                    assert dm.version == 2 && dm.funcs.len() == 1
+                    assert dm.funcs[0].facts.len() >= 3
+                    var fi = 0
+                    while fi < dm.funcs[0].facts.len() {
+                        assert dm.funcs[0].facts[fi].verify_evidence_digest(dm.funcs[0].name).is_ok()
+                        fi += 1
+                    }
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 4. RISC-V 64 opt-in `.kbc` v2 `FACT`
+    let rv64_fact_src = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·Rv64Facts(SB), NOSPLIT, $0-24",
+            "    MOVWU x+0(FP), X10",
+            "    AND $31, X10, X11",
+            "    MOV X11, ret+16(FP)",
+            "    RET",
+    ])
+    match Translator.translate_riscv64_kbc_v2_facts("fact_v2_rv64", rv64_fact_src) {
+        Ok(res) => {
+            match ksdk.KbcDecodedModule.decode(res.kbc) {
+                Ok(dm) => {
+                    assert dm.version == 2 && dm.funcs.len() == 1 && dm.funcs[0].facts.len() >= 2
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 5. Wasm opt-in `.kbc` v2 `FACT`
+    let wasm_fact_src = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·WasmFacts(SB), NOSPLIT, $0-24",
+            "    I64Load x+0(FP)",
+            "    I64Const $63",
+            "    I64And",
+            "    I64Store ret+16(FP)",
+            "    RET",
+    ])
+    match Translator.translate_wasm_kbc_v2_facts("fact_v2_wasm", wasm_fact_src) {
+        Ok(res) => {
+            match ksdk.KbcDecodedModule.decode(res.kbc) {
+                Ok(dm) => {
+                    assert dm.version == 2 && dm.funcs.len() == 1 && dm.funcs[0].facts.len() >= 1
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+}
+
+// =========================================================================
+// Adversarial `.kbc` v2 `FACT` Tamper & Forgery Negative Controls (`OPT-10`)
+// =========================================================================
+
+@test
+fn test_kbc_v2_fact_adversarial_tamper_and_forgery_negative_controls() {
+    let src = join_lines([
+            "#include \"textflag.h\"",
+            "TEXT ·TamperTarget(SB), NOSPLIT, $16-24",
+            "    MOVWU a+0(FP), R0",
+            "    AND $63, R0, R1",
+            "    FMOVD $2.0, F0",
+            "    MOVD R1, ret+16(FP)",
+            "    RET",
+    ])
+    let kbc_v2 = match Translator.translate_arm64_kbc_v2_facts("tamper_test", src) {
+        Ok(r) => r.kbc
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    let foff = find_bytes_pattern(kbc_v2, "FACT")
+    assert foff > 0
+
+    // 1. Tamper 1 hex nibble in a SHA-256 certificate digest (`kbc-cert-sha256:<64-hex>`) -> MUST fail closed!
+    let cert_pfx = "kbc-cert-sha256:"
+    let p_pos = find_bytes_pattern(kbc_v2, cert_pfx)
+    assert p_pos > foff
+    var tampered_digest = kbc_v2
+    let orig_hex = tampered_digest[p_pos + cert_pfx.len()]
+    tampered_digest[p_pos + cert_pfx.len()] = if orig_hex == 48u8 { 49u8 } else { 48u8 }
+    match ksdk.KbcDecodedModule.decode(tampered_digest) {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("tampered") }
+    }
+
+    // 2. Tamper payload bytes (`val0`/`val1`) inside the first `FACT` record without re-sealing -> MUST fail closed!
+    // Layout after `FACT` (4B) + fn_count (4B) + fn0_fact_count (4B) = foff + 12;
+    // fact record header: target_kind(1) + fact_kind(1) + evidence_kind(1) + pad(1) + ssa_val(4) + mem_reg(4) + mem_ver(4) + valid_bb(4) + val0(8) + val1(8)
+    let val0_off = foff + 12 + 20
+    assert val0_off < kbc_v2.len()
+    var tampered_payload = kbc_v2
+    tampered_payload[val0_off] = tampered_payload[val0_off] ^ 0x01u8
+    assert ksdk.KbcDecodedModule.decode(tampered_payload).is_err()
+
+    // 3. Corrupt `FACT` magic tag -> MUST fail closed!
+    var bad_magic = kbc_v2
+    bad_magic[foff] = 0x58u8
+    match ksdk.KbcDecodedModule.decode(bad_magic) {
+        Ok(_) => { assert false }
+        Err(msg) => { assert msg.contains("FACT") }
+    }
+
+    // 4. Forge v1 header (`version = 1`) with `KBC_FLAG_HAS_FACTS` set -> MUST fail closed!
+    var forged_v1 = kbc_v2
+    forged_v1[4] = 1u8
+    assert ksdk.KbcHeaderInfo.validate(forged_v1).is_err()
+    assert ksdk.KbcDecodedModule.decode(forged_v1).is_err()
+
+    // 5. Forge unknown v3 header -> MUST fail closed!
+    var forged_v3 = kbc_v2
+    forged_v3[4] = 3u8
+    assert ksdk.KbcHeaderInfo.validate(forged_v3).is_err()
+    assert ksdk.KbcDecodedModule.decode(forged_v3).is_err()
+
+    // 6. Truncated `FACT` section at multiple offsets -> MUST fail closed (zero panics!)
+    assert ksdk.KbcDecodedModule.decode(kbc_v2[0..foff]).is_err()
+    assert ksdk.KbcDecodedModule.decode(kbc_v2[0..(foff + 6)]).is_err()
+    assert ksdk.KbcDecodedModule.decode(kbc_v2[0..(kbc_v2.len() - 4)]).is_err()
+
+    // 7. Forged inverted `IntRange [10, 5]` & self-disjoint `DisjointRegion(r0, r0)` rejected!
+    assert !ksdk.kbc_fact_bounds_valid(0, 64, 10, 5, -1)
+    assert !ksdk.kbc_fact_bounds_valid(3, 64, 2, 0, 2)
+    assert ksdk.kbc_mem_fact_invalidated_by_write(true, 1, true, -1, true)
+    assert ksdk.kbc_mem_fact_invalidated_by_write(true, 1, true, 2, false)
+    assert !ksdk.kbc_mem_fact_invalidated_by_write(true, 1, true, 2, true)
 }
