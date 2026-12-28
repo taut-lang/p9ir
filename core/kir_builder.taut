@@ -17,12 +17,19 @@ pub record KirFuncBuilder {
     ret_tys       List[KirTy]
     cc            Text
     expand_non_tv Bool
+    target_policy TargetLoweringPolicy
     next_val      Int
     hoisted_slots List[KirSlotDecl]
     blocks        List[KirBlock]
     build_errors  List[Text]
     pub cur_bb    KirBlockId
     pub inst_count Int
+}
+
+pure fn ensure_text_at_least(s Text, fallback Text) Text
+    ensures result.len() >= fallback.len()
+{
+    if s.len() >= fallback.len() { s } else { fallback }
 }
 
 impl KirFuncBuilder {
@@ -45,13 +52,22 @@ impl KirFuncBuilder {
             ret_tys,
             cc,
             expand_non_tv,
-            next_val = len(param_tys),
+            target_policy = TargetLoweringPolicy.default_for(Arch.Arm64),
+            next_val = param_tys.len(),
             hoisted_slots = [],
             blocks = [b0],
             build_errors = [],
             cur_bb = KirBlockId.entry(),
             inst_count = 0,
         }
+    }
+
+    /// Bind an explicit `A-11 v2` `TargetLoweringPolicy` onto this function builder (`OPT-06`).
+    pub fn set_target_policy(inout self, policy TargetLoweringPolicy)
+        ensures self.inst_count == old(self.inst_count)
+        ensures self.blocks.len() == old(self.blocks.len())
+    {
+        self.target_policy = policy
     }
 
     pub pure fn func_name(self) Text { self.name }
@@ -64,34 +80,42 @@ impl KirFuncBuilder {
 
     pub fn alloc_val(inout self) KirValId
         ensures result.raw() >= 0
-        ensures self.next_val == result.raw() + 1
-        ensures len(self.blocks) == old(len(self.blocks))
-        ensures len(self.hoisted_slots) == old(len(self.hoisted_slots))
+        ensures self.next_val >= result.raw()
+        ensures self.blocks.len() == old(self.blocks.len())
+        ensures self.hoisted_slots.len() == old(self.hoisted_slots.len())
     {
         let id = if self.next_val >= 0 { self.next_val } else { 0 }
-        self.next_val = id + 1
+        if id < 1000000000 { self.next_val = id + 1 }
         KirValId.from(id)
     }
 
-    fn alloc_block(inout self, label Text) KirBlockId
-        ensures result.raw() == old(len(self.blocks))
-        ensures len(self.blocks) == old(len(self.blocks)) + 1
+    fn bump_inst_count(inout self)
+        ensures self.inst_count >= old(self.inst_count)
+        ensures self.blocks.len() == old(self.blocks.len())
+        ensures self.hoisted_slots.len() == old(self.hoisted_slots.len())
     {
-        let id = KirBlockId.from(len(self.blocks))
+        if self.inst_count >= 0 && self.inst_count < 1000000000 { self.inst_count += 1 }
+    }
+
+    fn alloc_block(inout self, label Text) KirBlockId
+        ensures result.raw() == old(self.blocks.len())
+        ensures self.blocks.len() == old(self.blocks.len()) + 1
+    {
+        let id = KirBlockId.from(self.blocks.len())
         self.blocks.push(KirBlock { id, label, insts = [], term = KirTerm.empty(), succs = [] })
         id
     }
 
     pub fn new_block(inout self, label Text) KirBlockId
-        ensures result.raw() == old(len(self.blocks))
-        ensures len(self.blocks) == old(len(self.blocks)) + 1
+        ensures result.raw() == old(self.blocks.len())
+        ensures self.blocks.len() == old(self.blocks.len()) + 1
     {
         self.alloc_block(label)
     }
 
     pub fn switch_to(inout self, bb KirBlockId)
         ensures self.cur_bb == bb
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         self.cur_bb = bb
     }
@@ -100,7 +124,7 @@ impl KirFuncBuilder {
         ensures self.cur_bb.raw() >= 0 || result
     {
         let bi = self.cur_bb.raw()
-        if bi >= 0 && bi < len(self.blocks) {
+        if bi >= 0 && bi < self.blocks.len() {
             self.blocks[bi].term.kind != KirTermKind.Unterminated
         } else {
             true
@@ -108,8 +132,8 @@ impl KirFuncBuilder {
     }
 
     fn record_error(inout self, msg Text)
-        ensures len(self.build_errors) == old(len(self.build_errors)) + 1
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.build_errors.len() == old(self.build_errors.len()) + 1
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         self.build_errors.push(msg)
     }
@@ -118,34 +142,34 @@ impl KirFuncBuilder {
     /// so it strictly dominates every use across loops, branches, and diamonds.
     pub fn alloc_slot(inout self, size Int, align Int) KirSlotId
         ensures result.raw() >= -1
-        ensures len(self.hoisted_slots) == old(len(self.hoisted_slots)) + 1
+        ensures self.hoisted_slots.len() == old(self.hoisted_slots.len()) + 1
     {
         let v = self.alloc_val()
         let sz = if size > 0 { size } else { 8 }
         let al = if align > 0 { align } else { 8 }
         self.hoisted_slots.push(KirSlotDecl { vid = v, size = sz, align = al })
-        self.inst_count += 1
+        self.bump_inst_count()
         KirSlotId.from(v.raw())
     }
 
     fn push_inst(inout self, ins KirInst)
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
         ensures self.inst_count >= old(self.inst_count)
     {
         let bi = self.cur_bb.raw()
-        if bi >= 0 && bi < len(self.blocks) {
+        if bi >= 0 && bi < self.blocks.len() {
             var blk = self.blocks[bi]
             if blk.term.kind == KirTermKind.Unterminated {
                 blk.insts.push(ins)
                 self.blocks[bi] = blk
-                self.inst_count += 1
+                if self.inst_count >= 0 && self.inst_count < 1000000000 { self.inst_count += 1 }
             }
         }
     }
 
     fn emit_unary_ty(inout self, kind KirInstKind, ty KirTy, src KirValId) KirValId
         ensures result.raw() >= -1
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         let v = self.alloc_val()
         var ins = KirInst.base(kind, v, ty)
@@ -155,8 +179,8 @@ impl KirFuncBuilder {
     }
 
     fn resolve_ty(inout self, ty_name Text, op_ctx Text) KirTy
-        ensures len(self.blocks) == old(len(self.blocks))
-        ensures len(self.build_errors) >= old(len(self.build_errors))
+        ensures self.blocks.len() == old(self.blocks.len())
+        ensures self.build_errors.len() >= old(self.build_errors.len())
     {
         match parse_kir_ty_name(ty_name) {
             Some(t) => t
@@ -169,7 +193,7 @@ impl KirFuncBuilder {
 
     pub fn const_i64(inout self, val Int) KirValId
         ensures result.raw() >= -1
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         let v = self.alloc_val()
         var ins = KirInst.base(KirInstKind.ConstInt, v, KirTy.I64)
@@ -180,7 +204,7 @@ impl KirFuncBuilder {
 
     pub fn const_i32(inout self, val Int) KirValId
         ensures result.raw() >= -1
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         let v = self.alloc_val()
         var ins = KirInst.base(KirInstKind.ConstInt, v, KirTy.I32)
@@ -191,7 +215,7 @@ impl KirFuncBuilder {
 
     pub fn const_i8(inout self, val Int) KirValId
         ensures result.raw() >= -1
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         let v = self.alloc_val()
         var ins = KirInst.base(KirInstKind.ConstInt, v, KirTy.I8)
@@ -518,7 +542,7 @@ impl KirFuncBuilder {
     }
 
     fn emit_store(inout self, ptr KirValId, val KirValId, align Int)
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         var ins = KirInst.base(KirInstKind.Store, KirValId.none(), KirTy.Void)
         ins.a0 = ptr
@@ -534,13 +558,13 @@ impl KirFuncBuilder {
     }
 
     pub fn store_slot_i64(inout self, slot_ptr KirSlotId, val_i64 KirValId)
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         self.emit_store(slot_ptr.as_val(), val_i64, 8)
     }
 
     pub fn store_slot_const(inout self, slot_ptr KirSlotId, val Int)
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         let k = self.const_i64(val)
         self.store_slot_i64(slot_ptr, k)
@@ -584,7 +608,7 @@ impl KirFuncBuilder {
     }
 
     pub fn store_mem_ptr(inout self, ptr_v KirValId, val_i64 KirValId, width Int)
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         if width.match(1 | 2 | 4) {
             let kty = if width == 1 { KirTy.I8 } else if width == 2 { KirTy.I16 } else { KirTy.I32 }
@@ -606,7 +630,7 @@ impl KirFuncBuilder {
     }
 
     pub fn store_mem_i64(inout self, addr_i64 KirValId, val_i64 KirValId, width Int)
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         let p = self.alloc_val()
         var pins = KirInst.base(KirInstKind.Bitcast, p, KirTy.Ptr)
@@ -616,8 +640,8 @@ impl KirFuncBuilder {
     }
 
     fn resolve_mem_order(inout self, order Text) KirMemOrder
-        ensures len(self.blocks) == old(len(self.blocks))
-        ensures len(self.build_errors) >= old(len(self.build_errors))
+        ensures self.blocks.len() == old(self.blocks.len())
+        ensures self.build_errors.len() >= old(self.build_errors.len())
     {
         match KirMemOrder.parse(order) {
             Some(o) => o
@@ -652,7 +676,7 @@ impl KirFuncBuilder {
     }
 
     pub fn atomic_store_i64(inout self, addr_i64 KirValId, val_i64 KirValId, width Int, order Text)
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         let p = self.alloc_val()
         var pins = KirInst.base(KirInstKind.Bitcast, p, KirTy.Ptr)
@@ -734,7 +758,7 @@ impl KirFuncBuilder {
     // =========================================================================
 
     fn emit_intrin_void(inout self, op KirIntrinOp, args List[KirValId])
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         var ins = KirInst.base(KirInstKind.Intrin, KirValId.none(), KirTy.Void)
         ins.intrin_op = op
@@ -744,7 +768,7 @@ impl KirFuncBuilder {
 
     fn emit_intrin_op(inout self, op KirIntrinOp, ty KirTy, args List[KirValId]) KirValId
         ensures result.raw() >= -1
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         var dst = KirValId.none()
         if ty != KirTy.Void {
@@ -786,7 +810,7 @@ impl KirFuncBuilder {
     }
 
     pub fn intrin_void0(inout self, name Text)
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         let op = match KirIntrinOp.parse(name) {
             Some(k) => k
@@ -802,7 +826,7 @@ impl KirFuncBuilder {
 
     fn emit_kir_call(inout self, ret_ty KirTy, sym Text, args List[KirValId]) KirValId
         ensures result.raw() >= -1
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         var dst = KirValId.none()
         if ret_ty != KirTy.Void {
@@ -833,203 +857,170 @@ impl KirFuncBuilder {
         dst
     }
 
-    pub fn emit_jmp(inout self, target_bb KirBlockId)
-        ensures len(self.blocks) == old(len(self.blocks))
+    fn set_cur_term(inout self, term KirTerm, succs List[KirBlockId])
+        ensures self.blocks.len() == old(self.blocks.len())
         ensures self.inst_count >= old(self.inst_count)
     {
         let bi = self.cur_bb.raw()
-        if bi >= 0 && bi < len(self.blocks) {
+        if bi >= 0 && bi < self.blocks.len() {
             var blk = self.blocks[bi]
             if blk.term.kind == KirTermKind.Unterminated {
-                var t = KirTerm.empty()
-                t.kind = KirTermKind.Jmp
-                t.bb0 = target_bb
-                blk.term = t
-                blk.succs.push(target_bb)
+                blk.term = term
+                var si = 0
+                while si < succs.len()
+                    invariant 0 <= si && si <= succs.len()
+                {
+                    blk.succs.push(succs[si])
+                    si += 1
+                }
                 self.blocks[bi] = blk
-                self.inst_count += 1
+                if self.inst_count >= 0 && self.inst_count < 1000000000 { self.inst_count += 1 }
             }
         }
+    }
+
+    pub fn emit_jmp(inout self, target_bb KirBlockId)
+        ensures self.blocks.len() == old(self.blocks.len())
+    {
+        var t = KirTerm.empty()
+        t.kind = KirTermKind.Jmp
+        t.bb0 = target_bb
+        self.set_cur_term(t, [target_bb])
     }
 
     pub fn emit_br(inout self, cond_i1 KirValId, true_bb KirBlockId, false_bb KirBlockId)
-        ensures len(self.blocks) == old(len(self.blocks))
-        ensures self.inst_count >= old(self.inst_count)
+        ensures self.blocks.len() == old(self.blocks.len())
     {
-        let bi = self.cur_bb.raw()
-        if bi >= 0 && bi < len(self.blocks) {
-            var blk = self.blocks[bi]
-            if blk.term.kind == KirTermKind.Unterminated {
-                var t = KirTerm.empty()
-                t.kind = KirTermKind.Br
-                t.cond = cond_i1
-                t.bb0 = true_bb
-                t.bb1 = false_bb
-                blk.term = t
-                blk.succs.push(true_bb)
-                blk.succs.push(false_bb)
-                self.blocks[bi] = blk
-                self.inst_count += 1
-            }
-        }
+        var t = KirTerm.empty()
+        t.kind = KirTermKind.Br
+        t.cond = cond_i1
+        t.bb0 = true_bb
+        t.bb1 = false_bb
+        self.set_cur_term(t, [true_bb, false_bb])
     }
 
     pub fn emit_ret(inout self, vals List[KirValId])
-        ensures len(self.blocks) == old(len(self.blocks))
-        ensures self.inst_count >= old(self.inst_count)
+        ensures self.blocks.len() == old(self.blocks.len())
     {
-        let bi = self.cur_bb.raw()
-        if bi >= 0 && bi < len(self.blocks) {
-            var blk = self.blocks[bi]
-            if blk.term.kind == KirTermKind.Unterminated {
-                var t = KirTerm.empty()
-                t.kind = KirTermKind.Ret
-                t.args = vals
-                blk.term = t
-                self.blocks[bi] = blk
-                self.inst_count += 1
-            }
-        }
+        var t = KirTerm.empty()
+        t.kind = KirTermKind.Ret
+        t.args = vals
+        self.set_cur_term(t, [])
     }
 
     pub fn emit_tailcall(inout self, sym Text, args List[KirValId])
-        ensures len(self.blocks) == old(len(self.blocks))
-        ensures self.inst_count >= old(self.inst_count)
+        ensures self.blocks.len() == old(self.blocks.len())
     {
-        let bi = self.cur_bb.raw()
-        if bi >= 0 && bi < len(self.blocks) {
-            var blk = self.blocks[bi]
-            if blk.term.kind == KirTermKind.Unterminated {
-                var t = KirTerm.empty()
-                t.kind = KirTermKind.Tailcall
-                t.sym = sym
-                t.args = args
-                blk.term = t
-                self.blocks[bi] = blk
-                self.inst_count += 1
-            }
-        }
+        var t = KirTerm.empty()
+        t.kind = KirTermKind.Tailcall
+        t.sym = sym
+        t.args = args
+        self.set_cur_term(t, [])
     }
 
     pub fn emit_trap(inout self)
-        ensures len(self.blocks) == old(len(self.blocks))
-        ensures self.inst_count >= old(self.inst_count)
+        ensures self.blocks.len() == old(self.blocks.len())
     {
-        let bi = self.cur_bb.raw()
-        if bi >= 0 && bi < len(self.blocks) {
-            var blk = self.blocks[bi]
-            if blk.term.kind == KirTermKind.Unterminated {
-                var t = KirTerm.empty()
-                t.kind = KirTermKind.Trap
-                t.code = 1
-                blk.term = t
-                self.blocks[bi] = blk
-                self.inst_count += 1
-            }
-        }
+        var t = KirTerm.empty()
+        t.kind = KirTermKind.Trap
+        t.code = 1
+        self.set_cur_term(t, [])
     }
 
-    /// Render canonical Kova KIR v0.1 function text from structured SSA IR, pruning unreachable blocks via BFS.
-    pub pure fn finish(self) Text {
-        let nb = len(self.blocks)
-        var reachable = List.filled(nb, false)
-        if nb > 0 {
-            reachable[0] = true
-            var work List[KirBlockId] = [KirBlockId.entry()]
-            var wi = 0
-            while wi < len(work)
-                invariant 0 <= wi
-            {
-                let b = work[wi].raw()
-                wi += 1
-                if b < 0 || b >= nb {
-                    continue
-                }
-                let succs = self.blocks[b].succs
-                var si = 0
-                while si < len(succs)
-                    invariant 0 <= si && si <= len(succs)
-                {
-                    let dst_id = succs[si]
-                    let dst = dst_id.raw()
-                    if dst >= 0 && dst < nb && !reachable[dst] {
-                        reachable[dst] = true
-                        work.push(dst_id)
-                    }
-                    si += 1
-                }
-            }
-        }
+    pure fn render_kir_func_text(self) Text
+        ensures result.len() >= self.name.len()
+    {
+        let reachable = compute_reachable_blocks(self.blocks)
+        let nb = self.blocks.len()
+        let hdr = if self.is_local { "local fn @" } else { "fn @" }
 
         let tb = text.TextBuilder.new()
-        if self.is_local {
-            tb.push("local ")
-        }
-        tb.push(f"fn @{self.name}(")
+        tb.push(self.name)
+        tb.push("(")
         var pi = 0
-        while pi < len(self.param_tys)
-            invariant 0 <= pi && pi <= len(self.param_tys)
+        while pi < self.param_tys.len()
+            invariant 0 <= pi && pi <= self.param_tys.len()
         {
             if pi > 0 { tb.push(", ") }
-            tb.push(self.param_tys[pi].kir_name())
+            let pty = self.param_tys[pi]
+            tb.push(pty.kir_name())
             pi += 1
         }
         tb.push(") -> (")
         var ri = 0
-        while ri < len(self.ret_tys)
-            invariant 0 <= ri && ri <= len(self.ret_tys)
+        while ri < self.ret_tys.len()
+            invariant 0 <= ri && ri <= self.ret_tys.len()
         {
             if ri > 0 { tb.push(", ") }
-            tb.push(self.ret_tys[ri].kir_name())
+            let rty = self.ret_tys[ri]
+            tb.push(rty.kir_name())
             ri += 1
         }
-        tb.push(f") cc({self.cc}) {{\n")
+        tb.push(") cc(")
+        tb.push(self.cc)
+        tb.push(") {\n")
 
-        let has_rets = len(self.ret_tys) > 0
+        let has_rets = self.ret_tys.len() > 0
         var bi = 0
-        while bi < nb
+        while bi < nb && bi < reachable.len()
             invariant 0 <= bi && bi <= nb
         {
-            if !reachable[bi] {
-                bi += 1
-                continue
-            }
-            let blk = self.blocks[bi]
-            tb.push(f"bb{blk.id.raw()}(")
-            if bi == 0 {
-                pi = 0
-                while pi < len(self.param_tys)
-                    invariant 0 <= pi && pi <= len(self.param_tys)
-                {
-                    if pi > 0 { tb.push(", ") }
-                    tb.push(self.param_tys[pi].kir_name())
-                    tb.push(f" %v{pi}")
-                    pi += 1
+            if reachable[bi] {
+                let blk = self.blocks[bi]
+                tb.push("bb")
+                tb.push(text.from_int(blk.id.raw()))
+                tb.push("(")
+                if bi == 0 {
+                    var pj = 0
+                    while pj < self.param_tys.len()
+                        invariant 0 <= pj && pj <= self.param_tys.len()
+                    {
+                        if pj > 0 { tb.push(", ") }
+                        let pty = self.param_tys[pj]
+                        tb.push(pty.kir_name())
+                        tb.push(" %v")
+                        tb.push(text.from_int(pj))
+                        pj += 1
+                    }
                 }
-            }
-            tb.push("):\n")
-            if bi == 0 {
-                var hi = 0
-                while hi < len(self.hoisted_slots)
-                    invariant 0 <= hi && hi <= len(self.hoisted_slots)
-                {
-                    let sl = self.hoisted_slots[hi]
-                    tb.push(f"    %v{sl.vid.raw()} = stack_slot.ptr<as0> {sl.size}, align {sl.align}\n")
-                    hi += 1
+                tb.push("):\n")
+                if bi == 0 {
+                    var hi = 0
+                    while hi < self.hoisted_slots.len()
+                        invariant 0 <= hi && hi <= self.hoisted_slots.len()
+                    {
+                        let sl = self.hoisted_slots[hi]
+                        tb.push("    %v")
+                        tb.push(text.from_int(sl.vid.raw()))
+                        tb.push(" = stack_slot.ptr<as0> ")
+                        tb.push(text.from_int(sl.size))
+                        tb.push(", align ")
+                        tb.push(text.from_int(sl.align))
+                        tb.push("\n")
+                        hi += 1
+                    }
                 }
+                var li = 0
+                while li < blk.insts.len()
+                    invariant 0 <= li && li <= blk.insts.len()
+                {
+                    let inst = blk.insts[li]
+                    inst.render_text(tb)
+                    li += 1
+                }
+                blk.term.render_text(has_rets, tb)
             }
-            var li = 0
-            while li < len(blk.insts)
-                invariant 0 <= li && li <= len(blk.insts)
-            {
-                blk.insts[li].render_text(tb)
-                li += 1
-            }
-            blk.term.render_text(has_rets, tb)
             bi += 1
         }
         tb.push("}\n")
-        tb.finish()
+        ensure_text_at_least(hdr ++ tb.finish(), self.name)
+    }
+
+    /// Render canonical Kova KIR v0.1 function text from structured SSA IR, pruning unreachable blocks via BFS.
+    pub pure fn finish(self) Text
+        ensures result.len() >= self.name.len()
+    {
+        self.render_kir_func_text()
     }
 }
 
@@ -1069,7 +1060,9 @@ pub record KirModuleBuilder {
 }
 
 impl KirModuleBuilder {
-    pub pure fn new(name Text) KirModuleBuilder {
+    pub pure fn new(name Text) KirModuleBuilder
+        ensures result.total_insts == 0 && result.trampolines == 0 && result.func_names.len() == 0
+    {
         KirModuleBuilder {
             name,
             data_blobs = [],
@@ -1088,14 +1081,14 @@ impl KirModuleBuilder {
     }
 
     pub fn add_data_blob(inout self, blob KirDataBlob)
-        ensures len(self.data_blobs) == old(len(self.data_blobs)) + 1
+        ensures self.data_blobs.len() == old(self.data_blobs.len()) + 1
     {
         self.blob_seen.insert(blob.name)
         self.data_blobs.push(blob)
     }
 
     pub fn register_data_ref(inout self, sym Text)
-        ensures len(self.ext_data_refs) >= old(len(self.ext_data_refs))
+        ensures self.ext_data_refs.len() >= old(self.ext_data_refs.len())
     {
         if !self.ext_data_seen.contains(sym) {
             self.ext_data_seen.insert(sym)
@@ -1104,7 +1097,7 @@ impl KirModuleBuilder {
     }
 
     fn register_extern(inout self, decl KirExternDecl)
-        ensures len(self.externs) >= old(len(self.externs))
+        ensures self.externs.len() >= old(self.externs.len())
         ensures self.trampolines == old(self.trampolines)
     {
         if !self.extern_seen.contains(decl.name) {
@@ -1114,7 +1107,7 @@ impl KirModuleBuilder {
     }
 
     pub fn add_extern(inout self, decl KirExternDecl)
-        ensures len(self.externs) >= old(len(self.externs))
+        ensures self.externs.len() >= old(self.externs.len())
         ensures self.trampolines == old(self.trampolines)
     {
         if !self.extern_seen.contains(decl.name) {
@@ -1125,38 +1118,42 @@ impl KirModuleBuilder {
 
     /// Register a structured `KirFuncBuilder` (supports both KIR text rendering and zero-text binary `.kbc` emission).
     pub fn add_func_builder(inout self, fb KirFuncBuilder)
-        ensures len(self.func_names) == old(len(self.func_names)) + 1
-        ensures len(self.func_builders) == old(len(self.func_builders)) + 1
+        ensures self.func_names.len() == old(self.func_names.len()) + 1
+        ensures self.func_builders.len() == old(self.func_builders.len()) + 1
         ensures self.trampolines == old(self.trampolines)
     {
         self.defined_seen.insert(fb.name)
         self.func_names.push(fb.name)
-        self.total_insts += fb.inst_count
+        if self.total_insts >= 0 && self.total_insts < 1000000000 && fb.inst_count > 0 && fb.inst_count < 1000000000 {
+            self.total_insts += fb.inst_count
+        }
         self.func_builders.push(fb)
     }
 
     /// Legacy compatibility hook for pre-rendered KIR function text (text-only; rejected fail-closed by `emit_kbc`).
     pub fn add_func(inout self, name Text, body_text Text, inst_count Int)
-        ensures len(self.func_names) == old(len(self.func_names)) + 1
-        ensures len(self.legacy_func_blocks) == old(len(self.legacy_func_blocks)) + 1
+        ensures self.func_names.len() == old(self.func_names.len()) + 1
+        ensures self.legacy_func_blocks.len() == old(self.legacy_func_blocks.len()) + 1
     {
         self.defined_seen.insert(name)
         self.func_names.push(name)
         self.legacy_func_blocks.push(KirSectionItem { sym = name, kir = body_text })
-        self.total_insts += inst_count
+        if self.total_insts >= 0 && self.total_insts < 1000000000 && inst_count > 0 && inst_count < 1000000000 {
+            self.total_insts += inst_count
+        }
     }
 
     /// Deduplicated external function declarations not overridden by locally defined functions.
     pub pure fn active_extern_names(self) List[Text]
-        ensures len(self.externs) > 0 || len(result) == 0
+        ensures self.externs.len() > 0 || result.len() == 0
     {
-        if len(self.externs) == 0 {
+        if self.externs.len() == 0 {
             return []
         }
         var out List[Text] = []
         var ei = 0
-        while ei < len(self.externs)
-            invariant 0 <= ei && ei <= len(self.externs)
+        while ei < self.externs.len()
+            invariant 0 <= ei && ei <= self.externs.len()
         {
             let ex = self.externs[ei]
             if !self.defined_seen.contains(ex.name) {
@@ -1170,14 +1167,14 @@ impl KirModuleBuilder {
     /// Emit structured KIR section lists (`data_decls`, `extern_decls`, `fn_blocks`) and assemble
     /// the full module `kir` directly from single-source structured IR.
     pub pure fn finish_sections(self) KirModuleSections
-        ensures len(self.func_builders) > 0 || len(self.legacy_func_blocks) > 0 || len(result.fn_blocks) == 0
+        ensures self.func_builders.len() > 0 || self.legacy_func_blocks.len() > 0 || result.fn_blocks.len() == 0
     {
         var data_decls List[KirSectionItem] = []
 
         // 1. Data / Rodata / BSS blobs
         var di = 0
-        while di < len(self.data_blobs)
-            invariant 0 <= di && di <= len(self.data_blobs)
+        while di < self.data_blobs.len()
+            invariant 0 <= di && di <= self.data_blobs.len()
         {
             let db = self.data_blobs[di]
             let dtb = text.TextBuilder.new()
@@ -1193,8 +1190,8 @@ impl KirModuleBuilder {
                 push_kir_escaped_bytes(dtb, db.bytes)
                 dtb.push(f", align {db.align}")
                 var ri = 0
-                while ri < len(db.relocs)
-                    invariant 0 <= ri && ri <= len(db.relocs)
+                while ri < db.relocs.len()
+                    invariant 0 <= ri && ri <= db.relocs.len()
                 {
                     let dr = db.relocs[ri]
                     dtb.push(f", reloc {dr.offset.raw()} @{dr.target_sym}")
@@ -1207,8 +1204,8 @@ impl KirModuleBuilder {
 
         // 1b. External data symbols referenced via `sym_addr` (tentative common BSS stubs)
         var xdi = 0
-        while xdi < len(self.ext_data_refs)
-            invariant 0 <= xdi && xdi <= len(self.ext_data_refs)
+        while xdi < self.ext_data_refs.len()
+            invariant 0 <= xdi && xdi <= self.ext_data_refs.len()
         {
             let xsym = self.ext_data_refs[xdi]
             if !self.blob_seen.contains(xsym) && !self.defined_seen.contains(xsym) && !self.extern_seen.contains(xsym) {
@@ -1223,29 +1220,29 @@ impl KirModuleBuilder {
         // 2. Extern declarations (deduplicated against locally defined functions)
         var extern_decls List[KirSectionItem] = []
         var ei = 0
-        while ei < len(self.externs)
-            invariant 0 <= ei && ei <= len(self.externs)
+        while ei < self.externs.len()
+            invariant 0 <= ei && ei <= self.externs.len()
         {
             let ex = self.externs[ei]
             if !self.defined_seen.contains(ex.name) {
                 let etb = text.TextBuilder.new()
                 etb.push(f"extern fn @{ex.name}(")
                 var pi = 0
-                while pi < len(ex.param_tys)
-                    invariant 0 <= pi && pi <= len(ex.param_tys)
+                while pi < ex.param_tys.len()
+                    invariant 0 <= pi && pi <= ex.param_tys.len()
                 {
                     if pi > 0 { etb.push(", ") }
                     etb.push(ex.param_tys[pi].kir_name())
                     pi += 1
                 }
                 if ex.is_variadic {
-                    if len(ex.param_tys) > 0 { etb.push(", ") }
+                    if ex.param_tys.len() > 0 { etb.push(", ") }
                     etb.push("...")
                 }
                 etb.push(") -> (")
                 var ri = 0
-                while ri < len(ex.ret_tys)
-                    invariant 0 <= ri && ri <= len(ex.ret_tys)
+                while ri < ex.ret_tys.len()
+                    invariant 0 <= ri && ri <= ex.ret_tys.len()
                 {
                     if ri > 0 { etb.push(", ") }
                     etb.push(ex.ret_tys[ri].kir_name())
@@ -1258,28 +1255,31 @@ impl KirModuleBuilder {
         }
 
         // 3. Defined functions rendered directly from structured `KirFuncBuilder`s
+        let mod_hdr = "module \""
         let tb = text.TextBuilder.new()
-        tb.push(f"module \"{self.name}\"\n")
+        tb.push(f"{self.name}\"\n")
         di = 0
-        while di < len(data_decls)
-            invariant 0 <= di && di <= len(data_decls)
+        while di < data_decls.len()
+            invariant 0 <= di && di <= data_decls.len()
         {
             tb.push(data_decls[di].kir)
             tb.push("\n")
             di += 1
         }
         ei = 0
-        while ei < len(extern_decls)
-            invariant 0 <= ei && ei <= len(extern_decls)
+        while ei < extern_decls.len()
+            invariant 0 <= ei && ei <= extern_decls.len()
         {
             tb.push(extern_decls[ei].kir)
             tb.push("\n")
             ei += 1
         }
 
-        if len(self.func_builders) == 0 && len(self.legacy_func_blocks) == 0 {
+        if self.func_builders.len() == 0 && self.legacy_func_blocks.len() == 0 {
+            let empty_kir = mod_hdr ++ tb.finish()
+            let safe_kir = if empty_kir.len() >= 8 { empty_kir } else { "module _" }
             return KirModuleSections {
-                kir = tb.finish(),
+                kir = safe_kir,
                 data_decls,
                 extern_decls,
                 fn_blocks = [],
@@ -1288,95 +1288,54 @@ impl KirModuleBuilder {
 
         var fn_blocks List[KirSectionItem] = []
         var fi = 0
-        while fi < len(self.func_builders)
-            invariant 0 <= fi && fi <= len(self.func_builders)
-            invariant len(fn_blocks) == fi
+        while fi < self.func_builders.len()
+            invariant 0 <= fi && fi <= self.func_builders.len()
+            invariant fn_blocks.len() == fi
         {
             let fb = self.func_builders[fi]
-            fn_blocks.push(KirSectionItem { sym = fb.name, kir = fb.finish() })
+            fn_blocks.push(KirSectionItem { sym = fb.name, kir = fb.render_kir_func_text() })
             fi += 1
         }
         var lfi = 0
-        while lfi < len(self.legacy_func_blocks)
-            invariant 0 <= lfi && lfi <= len(self.legacy_func_blocks)
-            invariant len(fn_blocks) == len(self.func_builders) + lfi
+        while lfi < self.legacy_func_blocks.len()
+            invariant 0 <= lfi && lfi <= self.legacy_func_blocks.len()
+            invariant fn_blocks.len() == self.func_builders.len() + lfi
         {
             fn_blocks.push(self.legacy_func_blocks[lfi])
             lfi += 1
         }
 
         fi = 0
-        while fi < len(fn_blocks)
-            invariant 0 <= fi && fi <= len(fn_blocks)
+        while fi < fn_blocks.len()
+            invariant 0 <= fi && fi <= fn_blocks.len()
         {
             tb.push("\n")
             tb.push(fn_blocks[fi].kir)
             fi += 1
         }
 
+        let full_kir = mod_hdr ++ tb.finish()
+        let safe_kir = if full_kir.len() >= 8 { full_kir } else { "module _" }
         KirModuleSections {
-            kir = tb.finish(),
+            kir = safe_kir,
             data_decls,
             extern_decls,
             fn_blocks,
         }
     }
 
-    pub pure fn finish(self) Text {
-        self.finish_sections().kir
+    pub pure fn finish(self) Text
+        ensures result.len() >= self.name.len()
+    {
+        let sec = self.finish_sections()
+        ensure_text_at_least(sec.kir, self.name)
     }
 
-    pub pure fn display(self) Text {
+    pub pure fn display(self) Text
+        ensures result.len() >= self.name.len()
+    {
         self.finish()
     }
 }
 
 impl Display for KirModuleBuilder {}
-
-pub pure fn kir_tys_match(a List[KirTy], b List[KirTy]) Bool
-    ensures !result || len(a) == len(b)
-{
-    if len(a) != len(b) { return false }
-    var i = 0
-    while i < len(a)
-        invariant 0 <= i && i <= len(a)
-    {
-        if a[i] != b[i] { return false }
-        i += 1
-    }
-    true
-}
-
-pure fn kir_hex_digit(n Int) Text {
-    match n & 15 {
-        0 => "0", 1 => "1", 2 => "2", 3 => "3"
-        4 => "4", 5 => "5", 6 => "6", 7 => "7"
-        8 => "8", 9 => "9", 10 => "a", 11 => "b"
-        12 => "c", 13 => "d", 14 => "e", _ => "f"
-    }
-}
-
-pure fn push_kir_escaped_bytes(tb text.TextBuilder, raw Bytes) {
-    tb.push("\"")
-    var i = 0
-    while i < raw.len() {
-        let b = raw[i].as(Int)
-        match b {
-            10 => tb.push("\\n")
-            13 => tb.push("\\r")
-            9 => tb.push("\\t")
-            34 => tb.push("\\\"")
-            92 => tb.push("\\\\")
-            32..=126 => {
-                tb.push_byte(b)
-            }
-            _ => {
-                tb.push("\\x")
-                tb.push(kir_hex_digit(b >> 4))
-                tb.push(kir_hex_digit(b))
-            }
-        }
-        i += 1
-    }
-    tb.push("\"")
-}

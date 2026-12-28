@@ -74,11 +74,14 @@ pub type InstrIdx = Int
 impl InstrIdx {
     pub pure fn zero() InstrIdx { InstrIdx.from(0) }
     pub pure fn next(self) InstrIdx
+        requires self.raw() >= -1000000000000 && self.raw() <= 1000000000000
         ensures result.raw() == self.raw() + 1
     {
         InstrIdx.from(self.raw() + 1)
     }
     pub pure fn offset(self, delta Int) InstrIdx
+        requires self.raw() >= -1000000000000 && self.raw() <= 1000000000000
+        requires delta >= -1000000000000 && delta <= 1000000000000
         ensures result.raw() == self.raw() + delta
     {
         InstrIdx.from(self.raw() + delta)
@@ -265,6 +268,8 @@ pub type FpOff = Int
 impl FpOff {
     pub pure fn zero() FpOff { FpOff.from(0) }
     pub pure fn offset(self, delta Int) FpOff
+        requires self.raw() >= -1000000000000 && self.raw() <= 1000000000000
+        requires delta >= -1000000000000 && delta <= 1000000000000
         ensures result.raw() == self.raw() + delta
     {
         FpOff.from(self.raw() + delta)
@@ -278,6 +283,8 @@ pub type DataOff = Int
 impl DataOff {
     pub pure fn zero() DataOff { DataOff.from(0) }
     pub pure fn offset(self, delta Int) DataOff
+        requires self.raw() >= -1000000000000 && self.raw() <= 1000000000000
+        requires delta >= -1000000000000 && delta <= 1000000000000
         ensures result.raw() == self.raw() + delta
     {
         DataOff.from(self.raw() + delta)
@@ -291,6 +298,7 @@ pub type LineNo = Int
 impl LineNo {
     pub pure fn first() LineNo { LineNo.from(1) }
     pub pure fn next(self) LineNo
+        requires self.raw() >= -1000000000000 && self.raw() <= 1000000000000
         ensures result.raw() == self.raw() + 1
     {
         LineNo.from(self.raw() + 1)
@@ -304,6 +312,7 @@ pub type ColNo = Int
 impl ColNo {
     pub pure fn first() ColNo { ColNo.from(1) }
     pub pure fn next(self) ColNo
+        requires self.raw() >= -1000000000000 && self.raw() <= 1000000000000
         ensures result.raw() == self.raw() + 1
     {
         ColNo.from(self.raw() + 1)
@@ -345,7 +354,7 @@ impl CondFlagMask {
     }
 }
 
-/// Hardware CPU feature gate bitmask (`FEAT_BASE`, `FEAT_ATOMICS`, ..., `FEAT_SVE`).
+/// Hardware CPU feature gate bitmask (`OP_FEAT_BASE`, `OP_FEAT_ATOMICS`, ..., `OP_FEAT_SVE`).
 @derive(Eq, Ord, Hash)
 pub type CpuFeatureMask = Int where self >= 0
 

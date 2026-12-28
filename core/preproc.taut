@@ -127,19 +127,6 @@ pure fn pp_is_space(b Int) Bool {
 @embed("include/")
 const BUILTIN_HEADERS EmbedDir
 
-pure fn span_to_text(sp mem.Span[UInt8]) Text {
-    let n = sp.len()
-    let tb = text.TextBuilder.new()
-    var i = 0
-    while i < n
-        invariant 0 <= i && i <= n
-    {
-        tb.push_byte(sp[i].as(Int))
-        i += 1
-    }
-    tb.finish()
-}
-
 pub pure fn std_header_content(name Text) Option[Text]
     ensures match result {
     Some(_) => name.len() > 0
@@ -155,7 +142,17 @@ pub pure fn std_header_content(name Text) Option[Text]
         name
     }
     match BUILTIN_HEADERS.get(key) {
-        Some(sp) => Some(span_to_text(sp))
+        Some(sp) => {
+            let tb = text.TextBuilder.new()
+            var i = 0
+            while i < sp.len()
+                invariant 0 <= i && i <= sp.len()
+            {
+                tb.push_byte(sp[i].as(Int))
+                i += 1
+            }
+            Some(tb.finish())
+        }
         None => None
     }
 }
@@ -166,15 +163,15 @@ pure fn strip_comments_and_collect_build(
     src Text,
     inout build_exprs List[Text]
 ) Result[Text, P9Error]
-    ensures len(build_exprs) >= old(len(build_exprs))
+    ensures build_exprs.len() >= old(build_exprs.len())
 {
     let tb = text.TextBuilder.new()
     let n = src.len()
     var i = 0
     var line = 1
     while i < n
-        invariant 0 <= i && i <= n && line >= 1
-        invariant len(build_exprs) >= old(len(build_exprs))
+        invariant 0 <= i && i <= n && 1 <= line && line <= 1000000000
+        invariant build_exprs.len() >= old(build_exprs.len())
     {
         let b = src.byte_at(i)
         if b == 34 {
@@ -182,7 +179,7 @@ pure fn strip_comments_and_collect_build(
             let st = i
             i += 1
             while i < n
-                invariant st < i && i <= n && line >= 1
+                invariant st < i && i <= n && 1 <= line && line <= 1000000000
             {
                 let c = src.byte_at(i)
                 if c == 92 && i + 1 < n {
@@ -191,7 +188,7 @@ pure fn strip_comments_and_collect_build(
                     i += 1
                     break
                 } else {
-                    if c == 10 { line += 1 }
+                    if c == 10 && line < 1000000000 { line += 1 }
                     i += 1
                 }
             }
@@ -201,7 +198,7 @@ pure fn strip_comments_and_collect_build(
             let st = i
             i += 1
             while i < n
-                invariant st < i && i <= n && line >= 1
+                invariant st < i && i <= n && 1 <= line && line <= 1000000000
             {
                 let c = src.byte_at(i)
                 if c == 92 && i + 1 < n {
@@ -210,7 +207,7 @@ pure fn strip_comments_and_collect_build(
                     i += 1
                     break
                 } else {
-                    if c == 10 { line += 1 }
+                    if c == 10 && line < 1000000000 { line += 1 }
                     i += 1
                 }
             }
@@ -235,21 +232,23 @@ pure fn strip_comments_and_collect_build(
             let start_line = line
             i += 2
             var closed = false
-            while i + 1 < n
-                invariant 0 <= i && i <= n && line >= 1
+            while i < n
+                invariant 0 <= i && i <= n && 1 <= line && line <= 1000000000
             {
+                let i1 = i + 1
+                if i1 >= n { break }
                 let c0 = src.byte_at(i)
-                let c1 = src.byte_at(i + 1)
+                let c1 = src.byte_at(i1)
                 if c0 == 42 && c1 == 47 {
-                    i += 2
+                    i = i1 + 1
                     closed = true
                     break
                 }
                 if c0 == 10 {
                     tb.push("\n")
-                    line += 1
+                    if line < 1000000000 { line += 1 }
                 }
-                i += 1
+                i = i1
             }
             if !closed {
                 return Err(P9Error.preproc(file, LineNo.from(start_line), "unterminated block comment `/*`"))
@@ -257,7 +256,7 @@ pure fn strip_comments_and_collect_build(
             tb.push(" ")
         } else {
             if b == 10 {
-                line += 1
+                if line < 1000000000 { line += 1 }
                 tb.push("\n")
             } else if b != 13 {
                 tb.push_byte(b)
@@ -276,7 +275,7 @@ record LogicalLine {
 }
 
 pure fn split_logical_lines(src Text) List[LogicalLine]
-    ensures src.len() > 0 || len(result) == 0
+    ensures src.len() > 0 || result.len() == 0
 {
     let n = src.len()
     if n == 0 {
@@ -286,14 +285,14 @@ pure fn split_logical_lines(src Text) List[LogicalLine]
     var i = 0
     var cur_line = 1
     while i <= n
-        invariant 0 <= i && i <= n && cur_line >= 1
+        invariant 0 <= i && i <= n && 1 <= cur_line && cur_line <= 1000000000
     {
         let start_line = cur_line
         let tb = text.TextBuilder.new()
         var extra = 0
         var any_char = false
         while i < n
-            invariant 0 <= i && i <= n && cur_line >= 1 && extra >= 0
+            invariant 0 <= i && i <= n && 1 <= cur_line && cur_line <= 1000000000 && 0 <= extra && extra <= 1000000000
         {
             let st = i
             while i < n && src.byte_at(i) != 10
@@ -308,7 +307,7 @@ pure fn split_logical_lines(src Text) List[LogicalLine]
             if i < n && src.byte_at(i) == 10 {
                 has_nl = true
                 i += 1
-                cur_line += 1
+                if cur_line < 1000000000 { cur_line += 1 }
             }
             if seg.len() > 0 && seg.byte_at(seg.len() - 1) == 92 {
                 // Trailing backslash continuation!
@@ -316,7 +315,7 @@ pure fn split_logical_lines(src Text) List[LogicalLine]
                 // Insert separator semicolon/newline marker only inside macro bodies via space/newline:
                 // Plan 9 `#define HASHUPDATE \n INST1 \n INST2` needs `;` between instructions!
                 tb.push(" ; ")
-                extra += 1
+                if extra < 1000000000 { extra += 1 }
                 if !has_nl { break }
             } else {
                 tb.push(raw_seg)
@@ -379,13 +378,16 @@ pure fn eval_build_or(s Text, tags collections.Set[Text], pos ParsePos) BuildEva
         invariant cur >= 0
     {
         cur = skip_expr_ws(s, ParsePos.from(cur)).raw()
-        if cur + 1 < n && s.byte_at(cur) == 124 && s.byte_at(cur + 1) == 124 {
-            let r2 = eval_build_and(s, tags, ParsePos.from(cur + 2))
-            cur = if r2.pos >= 0 { r2.pos } else { 0 }
-            v = v || r2.val
-        } else {
-            break
+        if cur < n {
+            let c1 = cur + 1
+            if c1 < n && s.byte_at(cur) == 124 && s.byte_at(c1) == 124 {
+                let r2 = eval_build_and(s, tags, ParsePos.from(c1 + 1))
+                cur = if r2.pos >= 0 { r2.pos } else { 0 }
+                v = v || r2.val
+                continue
+            }
         }
+        break
     }
     BuildEvalRes { val = v, pos = cur }
 }
@@ -401,13 +403,16 @@ pure fn eval_build_and(s Text, tags collections.Set[Text], pos ParsePos) BuildEv
         invariant cur >= 0
     {
         cur = skip_expr_ws(s, ParsePos.from(cur)).raw()
-        if cur + 1 < n && s.byte_at(cur) == 38 && s.byte_at(cur + 1) == 38 {
-            let r2 = eval_build_unary(s, tags, ParsePos.from(cur + 2))
-            cur = if r2.pos >= 0 { r2.pos } else { 0 }
-            v = v && r2.val
-        } else {
-            break
+        if cur < n {
+            let c1 = cur + 1
+            if c1 < n && s.byte_at(cur) == 38 && s.byte_at(c1) == 38 {
+                let r2 = eval_build_unary(s, tags, ParsePos.from(c1 + 1))
+                cur = if r2.pos >= 0 { r2.pos } else { 0 }
+                v = v && r2.val
+                continue
+            }
         }
+        break
     }
     BuildEvalRes { val = v, pos = cur }
 }
@@ -468,13 +473,16 @@ pure fn eval_pp_or(s Text, defs collections.Map[Text, MacroDef], pos ParsePos) P
         invariant cur >= 0
     {
         cur = skip_expr_ws(s, ParsePos.from(cur)).raw()
-        if cur + 1 < n && s.byte_at(cur) == 124 && s.byte_at(cur + 1) == 124 {
-            let r2 = eval_pp_and(s, defs, ParsePos.from(cur + 2))
-            cur = if r2.pos >= 0 { r2.pos } else { 0 }
-            v = if v != 0 || r2.val != 0 { 1 } else { 0 }
-        } else {
-            break
+        if cur < n {
+            let c1 = cur + 1
+            if c1 < n && s.byte_at(cur) == 124 && s.byte_at(c1) == 124 {
+                let r2 = eval_pp_and(s, defs, ParsePos.from(c1 + 1))
+                cur = if r2.pos >= 0 { r2.pos } else { 0 }
+                v = if v != 0 || r2.val != 0 { 1 } else { 0 }
+                continue
+            }
         }
+        break
     }
     PpEvalRes { val = v, pos = cur }
 }
@@ -490,13 +498,16 @@ pure fn eval_pp_and(s Text, defs collections.Map[Text, MacroDef], pos ParsePos) 
         invariant cur >= 0
     {
         cur = skip_expr_ws(s, ParsePos.from(cur)).raw()
-        if cur + 1 < n && s.byte_at(cur) == 38 && s.byte_at(cur + 1) == 38 {
-            let r2 = eval_pp_eq(s, defs, ParsePos.from(cur + 2))
-            cur = if r2.pos >= 0 { r2.pos } else { 0 }
-            v = if v != 0 && r2.val != 0 { 1 } else { 0 }
-        } else {
-            break
+        if cur < n {
+            let c1 = cur + 1
+            if c1 < n && s.byte_at(cur) == 38 && s.byte_at(c1) == 38 {
+                let r2 = eval_pp_eq(s, defs, ParsePos.from(c1 + 1))
+                cur = if r2.pos >= 0 { r2.pos } else { 0 }
+                v = if v != 0 && r2.val != 0 { 1 } else { 0 }
+                continue
+            }
         }
+        break
     }
     PpEvalRes { val = v, pos = cur }
 }
@@ -512,17 +523,25 @@ pure fn eval_pp_eq(s Text, defs collections.Map[Text, MacroDef], pos ParsePos) P
         invariant cur >= 0
     {
         cur = skip_expr_ws(s, ParsePos.from(cur)).raw()
-        if cur + 1 < n && s.byte_at(cur) == 61 && s.byte_at(cur + 1) == 61 {
-            let r2 = eval_pp_unary(s, defs, ParsePos.from(cur + 2))
-            cur = if r2.pos >= 0 { r2.pos } else { 0 }
-            v = if v == r2.val { 1 } else { 0 }
-        } else if cur + 1 < n && s.byte_at(cur) == 33 && s.byte_at(cur + 1) == 61 {
-            let r2 = eval_pp_unary(s, defs, ParsePos.from(cur + 2))
-            cur = if r2.pos >= 0 { r2.pos } else { 0 }
-            v = if v != r2.val { 1 } else { 0 }
-        } else {
-            break
+        if cur < n {
+            let c1 = cur + 1
+            if c1 < n {
+                let b0 = s.byte_at(cur)
+                let b1 = s.byte_at(c1)
+                if b0 == 61 && b1 == 61 {
+                    let r2 = eval_pp_unary(s, defs, ParsePos.from(c1 + 1))
+                    cur = if r2.pos >= 0 { r2.pos } else { 0 }
+                    v = if v == r2.val { 1 } else { 0 }
+                    continue
+                } else if b0 == 33 && b1 == 61 {
+                    let r2 = eval_pp_unary(s, defs, ParsePos.from(c1 + 1))
+                    cur = if r2.pos >= 0 { r2.pos } else { 0 }
+                    v = if v != r2.val { 1 } else { 0 }
+                    continue
+                }
+            }
         }
+        break
     }
     PpEvalRes { val = v, pos = cur }
 }
@@ -745,10 +764,10 @@ pure fn substitute_macro_params(body Text, params List[Text], args List[Text]) T
             let id = body[st..i]
             var matched = false
             var pi = 0
-            while pi < len(params)
-                invariant 0 <= pi && pi <= len(params)
+            while pi < params.len()
+                invariant 0 <= pi && pi <= params.len()
             {
-                if params[pi] == id && pi < len(args) {
+                if params[pi] == id && pi < args.len() {
                     tb.push(args[pi])
                     matched = true
                     break
@@ -844,16 +863,16 @@ pure fn expand_macros_line(
                             var pdepth = 0
                             var closed = false
                             while j < n && !closed
-                                invariant depth <= MAX_MACRO_EXPANSION_DEPTH
+                                invariant depth <= MAX_MACRO_EXPANSION_DEPTH && 0 <= pdepth && pdepth <= 1000000
                             {
                                 let c = line_text.byte_at(j)
                                 if c == 40 {
-                                    pdepth += 1
+                                    if pdepth < 1000000 { pdepth += 1 }
                                     j += 1
                                 } else if c == 41 {
                                     if pdepth == 0 {
                                         let seg = line_text[arg_st..j].trim()
-                                        if seg.len() > 0 || len(args) > 0 {
+                                        if seg.len() > 0 || args.len() > 0 {
                                             args.push(seg)
                                         }
                                         j += 1
@@ -912,7 +931,12 @@ pure fn expand_macros_line(
 
 // Evaluate embedded `#ifdef`/`#ifndef`/`#if`/`#else`/`#endif` clauses inside a `\`-continued `#define` body
 // (e.g. Go `runtime/asm_arm64.s` `#define BREAK \ #ifdef GOOS_windows ... #endif`).
-pure fn eval_macro_body_conditionals(body Text, defs collections.Map[Text, MacroDef]) Text {
+pure fn eval_macro_body_conditionals(body Text, defs collections.Map[Text, MacroDef]) Text
+    ensures body.len() > 0 || result.len() == 0
+{
+    if body.len() == 0 {
+        return body
+    }
     if !body.contains("#") {
         return body
     }
@@ -931,10 +955,11 @@ pure fn eval_macro_body_conditionals(body Text, defs collections.Map[Text, Macro
             end += 1
         }
         let seg = body[pos..end].trim()
-        let active = if len(stack) == 0 {
+        let sn = stack.len()
+        let active = if sn == 0 {
             true
         } else {
-            let top = stack[len(stack) - 1]
+            let top = stack[sn - 1]
             ((top & 1) != 0) && ((top & 2) != 0)
         }
         if seg.starts_with("#") {
@@ -952,15 +977,15 @@ pure fn eval_macro_body_conditionals(body Text, defs collections.Map[Text, Macro
                 let cond = if active { eval_pp_if(expr, defs) } else { false }
                 stack.push(pack_if_frame(active, cond, cond))
             } else if ah == "else" || ah.starts_with("else ") || ah.starts_with("else\t") {
-                if len(stack) > 0 {
-                    let idx = len(stack) - 1
+                if stack.len() > 0 {
+                    let idx = stack.len() - 1
                     let fr = stack[idx]
                     let p_act = (fr & 1) != 0
                     let taken = (fr & 4) != 0
                     stack[idx] = pack_if_frame(p_act, p_act && !taken, true)
                 }
             } else if ah == "endif" || ah.starts_with("endif ") || ah.starts_with("endif\t") {
-                if len(stack) > 0 {
+                if stack.len() > 0 {
                     discard stack.pop()
                 }
             }
@@ -996,7 +1021,8 @@ pure fn preprocess_internal(
     Err(_) => true
 }
 {
-    if include_depth > cfg.max_include_depth {
+    let max_d = if cfg.max_include_depth < 1000 { cfg.max_include_depth } else { 1000 }
+    if include_depth < 0 || include_depth > max_d {
         return Err(P9Error.preproc(file, LineNo.first(), "nested #include exceeded max depth"))
     }
     let stripped = strip_comments_and_collect_build(file, src, build_exprs)?
@@ -1005,15 +1031,16 @@ pure fn preprocess_internal(
     var if_stack List[Int] = []
 
     var li = 0
-    while li < len(lines)
-        invariant 0 <= li && li <= len(lines)
+    while li < lines.len()
+        invariant 0 <= li && li <= lines.len()
     {
         let ln = lines[li]
         let trimmed = ln.text.trim()
-        let active = if len(if_stack) == 0 {
+        let isn = if_stack.len()
+        let active = if isn == 0 {
             true
         } else {
-            let top = if_stack[len(if_stack) - 1]
+            let top = if_stack[isn - 1]
             ((top & 1) != 0) && ((top & 2) != 0)
         }
 
@@ -1033,10 +1060,10 @@ pure fn preprocess_internal(
                 if_stack.push(pack_if_frame(active, cond, cond))
             } else if after_hash.starts_with("elif ") || after_hash.starts_with("elif\t")
                 || after_hash.starts_with("elif(") {
-                if len(if_stack) == 0 {
+                if if_stack.len() == 0 {
                     return Err(P9Error.preproc(file, ln.line_num, "#elif without matching #if"))
                 }
-                let idx = len(if_stack) - 1
+                let idx = if_stack.len() - 1
                 let fr = if_stack[idx]
                 let p_act = (fr & 1) != 0
                 let taken = (fr & 4) != 0
@@ -1048,16 +1075,16 @@ pure fn preprocess_internal(
                     if_stack[idx] = pack_if_frame(p_act, false, taken)
                 }
             } else if after_hash == "else" || after_hash.starts_with("else ") || after_hash.starts_with("else\t") {
-                if len(if_stack) == 0 {
+                if if_stack.len() == 0 {
                     return Err(P9Error.preproc(file, ln.line_num, "#else without matching #if"))
                 }
-                let idx = len(if_stack) - 1
+                let idx = if_stack.len() - 1
                 let fr = if_stack[idx]
                 let p_act = (fr & 1) != 0
                 let taken = (fr & 4) != 0
                 if_stack[idx] = pack_if_frame(p_act, p_act && !taken, true)
             } else if after_hash == "endif" || after_hash.starts_with("endif ") || after_hash.starts_with("endif\t") {
-                if len(if_stack) == 0 {
+                if if_stack.len() == 0 {
                     return Err(P9Error.preproc(file, ln.line_num, "#endif without matching #if"))
                 }
                 discard if_stack.pop()
@@ -1139,8 +1166,8 @@ pure fn preprocess_internal(
         li += 1
     }
 
-    if len(if_stack) != 0 {
-        return Err(P9Error.preproc(file, LineNo.from(len(lines)), "unterminated #if/#ifdef/#ifndef block"))
+    if if_stack.len() != 0 {
+        return Err(P9Error.preproc(file, LineNo.from(lines.len()), "unterminated #if/#ifdef/#ifndef block"))
     }
     Ok(tb.finish())
 }
@@ -1177,8 +1204,8 @@ impl PreprocConfig {
         var defs = collections.Map[Text, MacroDef].new()
         let keys = self.defines.keys()
         var ki = 0
-        while ki < len(keys)
-            invariant 0 <= ki && ki <= len(keys)
+        while ki < keys.len()
+            invariant 0 <= ki && ki <= keys.len()
         {
             let k = keys[ki]
             match self.defines.get(k) {
@@ -1191,10 +1218,10 @@ impl PreprocConfig {
         let out_src = preprocess_internal(file, raw_src, self, defs, build_exprs, 0)?
 
         var matches = true
-        if self.build_tags.len() > 0 && len(build_exprs) > 0 {
+        if self.build_tags.len() > 0 && build_exprs.len() > 0 {
             var bi = 0
-            while bi < len(build_exprs)
-                invariant 0 <= bi && bi <= len(build_exprs)
+            while bi < build_exprs.len()
+                invariant 0 <= bi && bi <= build_exprs.len()
             {
                 let br = eval_build_expr_at(build_exprs[bi], self.build_tags, ParsePos.from(0))
                 if !br.val {

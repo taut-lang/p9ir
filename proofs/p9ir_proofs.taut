@@ -57,12 +57,11 @@ pub pure fn pack_p9_reg_meta(
     ensures ((result.as(Int) >> 10) & 31) == width_bytes
     ensures ((result.as(Int) >> 15) & 1) == is_high8
 {
-    let rn = reg_num.raw()
     pack_bits[UInt32](
         31..16: 0,
         15: is_high8,
         14..10: width_bytes,
-        9..5: rn,
+        9..5: reg_num.raw(),
         4..3: reg_class,
         2..0: arch_id,
     )
@@ -219,6 +218,7 @@ pub pure fn wasm_stack_slot_safe(vsp Int) WasmStackSlot
 
 /// Proves `DATA` entry byte write at `offset + byte_i` stays strictly inside `[0, blob_len)`.
 @verify.checkfree
+@verify.lean("proofs/lean4/P9IrMetatheory.lean#data_byte_index_safe")
 pub pure fn data_byte_index_safe(
     offset DataOff,
     width ByteWidth,

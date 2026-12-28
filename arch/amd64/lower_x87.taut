@@ -13,36 +13,64 @@
 import core.*
 
 impl Amd64Lower {
-    fn ensure_x87_slots(inout self) {
-        if len(self.x87_slots) == 0 {
+    fn ensure_x87_slots(inout self)
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
+        if !self.x87_slots[0].is_valid() {
             var i = 0
-            while i < 8 {
+            while i < 8
+                invariant 0 <= i && i <= 8
+                invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+            {
                 let sl = self.fb.alloc_slot(8, 8)
                 self.fb.store_slot_const(sl, 0)
-                self.x87_slots.push(sl)
+                self.x87_slots[i] = sl
                 i += 1
             }
-            self.x87_cw_slot = self.fb.alloc_slot(8, 8)
-            self.x87_sw_slot = self.fb.alloc_slot(8, 8)
-            self.fb.store_slot_const(self.x87_cw_slot, 895) // 0x037F
-            self.fb.store_slot_const(self.x87_sw_slot, 0)
+            self.sys.x87_cw_slot = self.fb.alloc_slot(8, 8)
+            self.sys.x87_sw_slot = self.fb.alloc_slot(8, 8)
+            self.fb.store_slot_const(self.sys.x87_cw_slot, 895) // 0x037F
+            self.fb.store_slot_const(self.sys.x87_sw_slot, 0)
         }
     }
 
-    fn x87_read_st(inout self, idx Int) KirValId {
+    fn x87_read_st(inout self, idx Int) KirValId
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
         self.ensure_x87_slots()
         self.fb.load_slot_i64(self.x87_slots[idx & 7])
     }
 
-    fn x87_write_st(inout self, idx Int, bits KirValId) {
+    fn x87_write_st(inout self, idx Int, bits KirValId)
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
         self.ensure_x87_slots()
         self.fb.store_slot_i64(self.x87_slots[idx & 7], bits)
     }
 
-    fn x87_push(inout self, bits KirValId) {
+    fn x87_push(inout self, bits KirValId)
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
         self.ensure_x87_slots()
         var i = 7
-        while i > 0 {
+        while i > 0
+            invariant 0 <= i && i <= 7
+            invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+            && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        {
             let v = self.fb.load_slot_i64(self.x87_slots[i - 1])
             self.fb.store_slot_i64(self.x87_slots[i], v)
             i -= 1
@@ -50,11 +78,20 @@ impl Amd64Lower {
         self.fb.store_slot_i64(self.x87_slots[0], bits)
     }
 
-    fn x87_pop(inout self) KirValId {
+    fn x87_pop(inout self) KirValId
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
         self.ensure_x87_slots()
         let top = self.fb.load_slot_i64(self.x87_slots[0])
         var i = 0
-        while i < 7 {
+        while i < 7
+            invariant 0 <= i && i <= 7
+            invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+            && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        {
             let v = self.fb.load_slot_i64(self.x87_slots[i + 1])
             self.fb.store_slot_i64(self.x87_slots[i], v)
             i += 1
@@ -63,7 +100,12 @@ impl Amd64Lower {
         top
     }
 
-    fn x87_load_mem_as_f64(inout self, op Operand, kind Text, line LineNo, mn Text) Result[KirValId, P9Error] {
+    fn x87_load_mem_as_f64(inout self, op Operand, kind Text, line LineNo, mn Text) Result[KirValId, P9Error]
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
         let addr = self.eval_mem_addr(op, line, mn)?
         match kind {
             "f32" => {
@@ -118,7 +160,12 @@ impl Amd64Lower {
         kind Text,
         line LineNo,
         mn Text
-    ) Result[Bool, P9Error] {
+    ) Result[Bool, P9Error]
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
         let addr = self.eval_mem_addr(op, line, mn)?
         match kind {
             "f32" => {
@@ -180,10 +227,15 @@ impl Amd64Lower {
         Ok(true)
     }
 
-    fn lower_x87(inout self, ins AsmInst, inout mb KirModuleBuilder) Result[Bool, P9Error] {
+    fn lower_x87(inout self, ins AsmInst, inout mb KirModuleBuilder) Result[Bool, P9Error]
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
         let mn = ins.mnemonic
         let ops = ins.operands
-        let nops = len(ops)
+        let nops = ops.len()
         let line = ins.line
         let z0 = self.fb.const_i64(0)
 
@@ -191,19 +243,23 @@ impl Amd64Lower {
         if mn == "FINIT" {
             self.ensure_x87_slots()
             var i = 0
-            while i < 8 {
+            while i < 8
+                invariant 0 <= i && i <= 8
+                invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+            {
                 self.fb.store_slot_i64(self.x87_slots[i], z0)
                 i += 1
             }
-            self.fb.store_slot_const(self.x87_cw_slot, 895)
-            self.fb.store_slot_i64(self.x87_sw_slot, z0)
+            self.fb.store_slot_const(self.sys.x87_cw_slot, 895)
+            self.fb.store_slot_i64(self.sys.x87_sw_slot, z0)
             return Ok(true)
         }
         if mn.match("FCLEX" | "FNOP" | "FFREE") {
-            if mn == "FCLEX" && self.x87_sw_slot.is_valid() {
-                let sw = self.fb.load_slot_i64(self.x87_sw_slot)
+            if mn == "FCLEX" && self.sys.x87_sw_slot.is_valid() {
+                let sw = self.fb.load_slot_i64(self.sys.x87_sw_slot)
                 let v_e30 = self.fb.and_i64_imm(sw, 32512)
-                self.fb.store_slot_i64(self.x87_sw_slot, v_e30)
+                self.fb.store_slot_i64(self.sys.x87_sw_slot, v_e30)
             }
             return Ok(true)
         }
@@ -221,7 +277,7 @@ impl Amd64Lower {
             if nops == 1 {
                 let addr = self.eval_mem_addr(ops[0], line, mn)?
                 let v_e31 = self.fb.load_mem_i64(addr, 2, false)
-                self.fb.store_slot_i64(self.x87_cw_slot, v_e31)
+                self.fb.store_slot_i64(self.sys.x87_cw_slot, v_e31)
             }
             return Ok(true)
         }
@@ -229,14 +285,14 @@ impl Amd64Lower {
             self.ensure_x87_slots()
             if nops == 1 {
                 let addr = self.eval_mem_addr(ops[0], line, mn)?
-                let v_e32 = self.fb.load_slot_i64(self.x87_cw_slot)
+                let v_e32 = self.fb.load_slot_i64(self.sys.x87_cw_slot)
                 self.fb.store_mem_i64(addr, v_e32, 2)
             }
             return Ok(true)
         }
         if mn == "FSTSW" {
             self.ensure_x87_slots()
-            let sw = self.fb.load_slot_i64(self.x87_sw_slot)
+            let sw = self.fb.load_slot_i64(self.sys.x87_sw_slot)
             if nops == 1 { discard self.write_op(ops[0], 2, sw, line, mn)? } else { self.write_gpr_idx(0, 2, false, sw) }
             return Ok(true)
         }
@@ -345,7 +401,7 @@ impl Amd64Lower {
             } else if mn == "FSQRT" {
                 self.fb.fp_sqrt_f64(v)
             } else {
-                let cw = self.fb.load_slot_i64(self.x87_cw_slot)
+                let cw = self.fb.load_slot_i64(self.sys.x87_cw_slot)
                 let v_e35 = self.fb.lshr_i64_imm(cw, 10)
                 let rm = self.fb.and_i64_imm(v_e35, 3)
                 let r_near = self.fb.fp_unary_f64("frint", v)
@@ -433,7 +489,7 @@ impl Amd64Lower {
             let v_e44 = self.fb.const_i64(256)
             let c0 = self.fb.select_i64(lt, v_e44, z0)
             let v_e45 = self.fb.or_i64(c3, c0)
-            self.fb.store_slot_i64(self.x87_sw_slot, v_e45)
+            self.fb.store_slot_i64(self.sys.x87_sw_slot, v_e45)
             return Ok(true)
         }
         if mn.starts_with("FCOM") || mn.starts_with("FUCOM") {
@@ -466,15 +522,15 @@ impl Amd64Lower {
                 let v_e50 = self.fb.const_i64(1)
                 let v_e51 = self.fb.i1_to_i64(eq)
                 let v_e52 = self.fb.select_i64(unord, v_e50, v_e51)
-                self.fb.store_slot_i64(self.flag_zf, v_e52)
+                self.fb.store_slot_i64(self.sys.flag_zf, v_e52)
                 let v_e53 = self.fb.const_i64(1)
                 let v_e54 = self.fb.i1_to_i64(lt)
                 let v_e55 = self.fb.select_i64(unord, v_e53, v_e54)
-                self.fb.store_slot_i64(self.flag_cf, v_e55)
+                self.fb.store_slot_i64(self.sys.flag_cf, v_e55)
                 let v_e56 = self.fb.i1_to_i64(unord)
-                self.fb.store_slot_i64(self.flag_pf, v_e56)
-                self.fb.store_slot_i64(self.flag_sf, z0)
-                self.fb.store_slot_i64(self.flag_of, z0)
+                self.fb.store_slot_i64(self.sys.flag_pf, v_e56)
+                self.fb.store_slot_i64(self.sys.flag_sf, z0)
+                self.fb.store_slot_i64(self.sys.flag_of, z0)
             } else {
                 let v_e57 = self.fb.const_i64(16384)
                 let v_e58 = self.fb.const_i64(16384)
@@ -496,7 +552,7 @@ impl Amd64Lower {
                 )
                 let v_e64 = self.fb.or_i64(c3, c2)
                 let v_e65 = self.fb.or_i64(v_e64, c0)
-                self.fb.store_slot_i64(self.x87_sw_slot, v_e65)
+                self.fb.store_slot_i64(self.sys.x87_sw_slot, v_e65)
             }
             if pops >= 1 { discard self.x87_pop() }
             if pops >= 2 { discard self.x87_pop() }

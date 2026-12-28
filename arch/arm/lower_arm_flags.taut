@@ -1,0 +1,339 @@
+// arch/arm/lower_arm_flags.taut — ARMv7 (32-bit ARM) Mnemonic Modifiers, Barrel Shifter & NZCV Flag Semantics
+//
+// Domain-isolated sibling of `arch/arm64/lower_arm64_flags.taut`:
+//   - Multi-dot suffix parser (`Arm32Mods`: `.EQ`..`.AL`, `.S`, `.P`, `.W`, `MOVM.{IA,IB,DA,DB}`)
+//   - Checked ABI register index resolvers (`resolve_arm32_arg_reg`, `resolve_arm32_fp_arg`)
+//   - Exact ARMv7 barrel shifter with saturating shift counts and `.S` carry-out (`arm32_shift_sat_c`)
+//   - 32-bit NZCV flag updates (`set_flags_logic32`, `set_flags_add32`, `set_flags_sub32`) and condition evaluator (`eval_cond`)
+
+import core.*
+
+record Arm32Mods {
+    base       Text
+    cond       Text // "" or "EQ"/"NE"/"LT"/...
+    sets_flags Bool // `.S`
+    post_inc   Bool // `.P`
+    pre_inc    Bool // `.W`
+    movm_mode  Text // "IA"/"IB"/"DA"/"DB"
+}
+
+pure fn is_arm32_cond(s Text) Bool {
+    match s {
+        "EQ" | "NE" | "CS" | "HS" | "CC" | "LO" | "MI" | "PL"
+            | "VS" | "VC" | "HI" | "LS" | "GE" | "LT" | "GT" | "LE" | "AL" => true
+        _ => false
+    }
+}
+
+pure fn resolve_arm32_arg_reg(reg_idx AbiRegId, slot_idx Int) Int
+    ensures 0 <= result && result < 16
+{
+    let raw = reg_idx.raw()
+    if raw >= 0 && raw < 16 {
+        raw
+    } else if slot_idx >= 0 && slot_idx < 16 {
+        slot_idx
+    } else {
+        0
+    }
+}
+
+pure fn resolve_arm32_fp_arg(slot_idx Int) Int
+    ensures 0 <= result && result < 16
+{
+    if slot_idx >= 0 && slot_idx < 16 { slot_idx } else { 0 }
+}
+
+impl Arm32Mods {
+    pure fn parse(mn Text) Arm32Mods {
+        let n = mn.len()
+        var dot = -1
+        var i = 0
+        while i < n
+            invariant 0 <= i && i <= n
+            invariant -1 <= dot && dot < n
+        {
+            if mn.byte_at(i) == 46 {
+                dot = i
+                break
+            }
+            i += 1
+        }
+        if dot < 0 {
+            return Arm32Mods { base = mn, cond = "", sets_flags = false, post_inc = false, pre_inc = false, movm_mode = "IA" }
+        }
+        let base = mn[0..dot]
+        var cond = ""
+        var sets_flags = false
+        var post_inc = false
+        var pre_inc = false
+        var movm_mode = "IA"
+
+        var pos = dot + 1
+        while pos < n
+            invariant 0 <= pos && pos <= n
+        {
+            var end = pos
+            while end < n && mn.byte_at(end) != 46
+                invariant pos <= end && end <= n
+            {
+                end += 1
+            }
+            let seg = mn[pos..end]
+            if seg == "S" { sets_flags = true }
+            else if seg == "P" { post_inc = true }
+            else if seg == "W" { pre_inc = true }
+            else if seg.match("IA" | "IB" | "DA" | "DB") { movm_mode = seg }
+            else if is_arm32_cond(seg) { cond = seg }
+            if end < n { pos = end + 1 } else { pos = n }
+        }
+        Arm32Mods { base, cond, sets_flags, post_inc, pre_inc, movm_mode }
+    }
+}
+
+impl Arm32Lower {
+    // ARMv7 barrel shifter: inspects amt[7:0]; counts >= 32 saturate
+    // (0 for LSL/LSR, sign-bit fill for ASR; ROR rotates mod 32).
+    // When `update_c` is true (`.S` move/logical/shift/TST/TEQ), updates `flag_c`
+    // with the exact ARMv7 shifter carry-out (preserving `flag_c` when `amt8 == 0`).
+    @deny(wildcard_match)
+    fn arm32_shift_sat_c(inout self, base KirValId, amt KirValId, kind ShiftKind, update_c Bool) KirValId
+        requires self.gpr_slots.len() == 16 && self.fp_slots.len() == 16
+        ensures self.gpr_slots.len() == 16 && self.fp_slots.len() == 16
+    {
+        let z0 = self.fb.const_i64(0)
+        let c1 = self.fb.const_i64(1)
+        let c32 = self.fb.const_i64(32)
+        let c31 = self.fb.const_i64(31)
+        let amt8 = self.fb.and_i64_imm(amt, 255)
+        let is_zero = self.fb.icmp("eq", amt8, z0)
+        if kind == ShiftKind.Ror {
+            let out = self.fb.rotr32_in_i64(base, amt8)
+            if update_c {
+                let old_c = self.fb.load_slot_i64(self.flag_c)
+                let v_e14 = self.fb.lshr_i64_imm(out, 31)
+                let bit31 = self.fb.and_i64(v_e14, c1)
+                let new_c = self.fb.select_i64(is_zero, old_c, bit31)
+                self.fb.store_slot_i64(self.flag_c, new_c)
+            }
+            return out
+        }
+        let ovf = self.fb.icmp("uge", amt8, c32)
+        let safe_amt = self.fb.select_i64(ovf, c31, amt8)
+        let out = match kind {
+            ShiftKind.Lsl => {
+                let v_e15 = self.fb.shl32_in_i64(base, safe_amt)
+                self.fb.select_i64(ovf, z0, v_e15)
+            }
+            ShiftKind.Lsr => {
+                let v_e16 = self.fb.lshr32_in_i64(base, safe_amt)
+                self.fb.select_i64(ovf, z0, v_e16)
+            }
+            ShiftKind.Asr => self.fb.ashr32_in_i64(base, safe_amt)
+            ShiftKind.NoShift | ShiftKind.Ror | ShiftKind.Uxtb | ShiftKind.Uxth | ShiftKind.Uxtw
+                | ShiftKind.Uxtx | ShiftKind.Sxtb | ShiftKind.Sxth | ShiftKind.Sxtw | ShiftKind.Sxtx => base
+        }
+        if update_c {
+            let old_c = self.fb.load_slot_i64(self.flag_c)
+            let v_e17 = self.fb.i1_to_i64(is_zero)
+            let v_e18 = self.fb.i1_to_i64(ovf)
+            let oob_i64 = self.fb.or_i64(v_e17, v_e18)
+            let oob = self.fb.icmp("ne", oob_i64, z0)
+            let raw_pos = if kind == ShiftKind.Lsl {
+                self.fb.sub_i64(c32, amt8)
+            } else {
+                self.fb.sub_i64(amt8, c1)
+            }
+            let safe_pos = self.fb.select_i64(oob, z0, raw_pos)
+            let v_e19 = self.fb.lshr32_in_i64(base, safe_pos)
+            let c_in_range = self.fb.and_i64(v_e19, c1)
+            let is_eq32 = self.fb.icmp("eq", amt8, c32)
+            let b0 = self.fb.and_i64(base, c1)
+            let v_e20 = self.fb.lshr_i64_imm(base, 31)
+            let b31 = self.fb.and_i64(v_e20, c1)
+            let c_big = match kind {
+                ShiftKind.Lsl => self.fb.select_i64(is_eq32, b0, z0)
+                ShiftKind.Lsr => self.fb.select_i64(is_eq32, b31, z0)
+                ShiftKind.Asr => b31
+                ShiftKind.NoShift | ShiftKind.Ror | ShiftKind.Uxtb | ShiftKind.Uxth | ShiftKind.Uxtw
+                    | ShiftKind.Uxtx | ShiftKind.Sxtb | ShiftKind.Sxth | ShiftKind.Sxtw | ShiftKind.Sxtx => old_c
+            }
+            let c_nz = self.fb.select_i64(ovf, c_big, c_in_range)
+            let new_c = self.fb.select_i64(is_zero, old_c, c_nz)
+            self.fb.store_slot_i64(self.flag_c, new_c)
+        }
+        out
+    }
+
+    // =========================================================================
+    // ARMv7 32-Bit NZCV Flag Helpers
+    // =========================================================================
+
+    fn set_flags_logic32(inout self, res32 KirValId)
+        requires self.gpr_slots.len() == 16 && self.fp_slots.len() == 16
+        ensures self.gpr_slots.len() == 16 && self.fp_slots.len() == 16
+    {
+        let s = self.fb.sext32_i64(res32)
+        let z0 = self.fb.const_i64(0)
+        let v_e25 = self.fb.icmp_i64("eq", s, z0)
+        self.fb.store_slot_i64(self.flag_z, v_e25)
+        let v_e26 = self.fb.icmp_i64("slt", s, z0)
+        self.fb.store_slot_i64(self.flag_n, v_e26)
+    }
+
+    fn set_flags_add32(inout self, lhs_in KirValId, rhs_in KirValId, use_c Bool, update_flags Bool) KirValId
+        requires self.gpr_slots.len() == 16 && self.fp_slots.len() == 16
+        ensures self.gpr_slots.len() == 16 && self.fp_slots.len() == 16
+    {
+        let a = self.fb.zext32_i64(lhs_in)
+        let b = self.fb.zext32_i64(rhs_in)
+        let z0 = self.fb.const_i64(0)
+        let cin = if use_c { self.fb.load_slot_i64(self.flag_c) } else { z0 }
+        let v_e27 = self.fb.add_i64(a, b)
+        let raw = self.fb.add_i64(v_e27, cin)
+        let res = self.fb.zext32_i64(raw)
+        if update_flags {
+            let res_s = self.fb.sext32_i64(res)
+            let a_s = self.fb.sext32_i64(a)
+            let b_s = self.fb.sext32_i64(b)
+            let v_e28 = self.fb.lshr_i64_imm(raw, 32)
+            let carry = self.fb.icmp("ne", v_e28, z0)
+            let v_e29 = self.fb.xor_i64(res_s, a_s)
+            let v_e30 = self.fb.xor_i64(res_s, b_s)
+            let v_e31 = self.fb.and_i64(v_e29, v_e30)
+            let ov = self.fb.icmp("slt", v_e31, z0)
+            let v_e32 = self.fb.icmp_i64("eq", res_s, z0)
+            self.fb.store_slot_i64(self.flag_z, v_e32)
+            let v_e33 = self.fb.icmp_i64("slt", res_s, z0)
+            self.fb.store_slot_i64(self.flag_n, v_e33)
+            let v_e34 = self.fb.i1_to_i64(carry)
+            self.fb.store_slot_i64(self.flag_c, v_e34)
+            let v_e35 = self.fb.i1_to_i64(ov)
+            self.fb.store_slot_i64(self.flag_v, v_e35)
+        }
+        res
+    }
+
+    fn set_flags_sub32(inout self, lhs_in KirValId, rhs_in KirValId, use_c Bool, update_flags Bool) KirValId
+        requires self.gpr_slots.len() == 16 && self.fp_slots.len() == 16
+        ensures self.gpr_slots.len() == 16 && self.fp_slots.len() == 16
+    {
+        // ARM32 `C = 1` means NO borrow; borrow = 1 - C
+        let a = self.fb.zext32_i64(lhs_in)
+        let b = self.fb.zext32_i64(rhs_in)
+        let z0 = self.fb.const_i64(0)
+        let c1 = self.fb.const_i64(1)
+        let borrow = if use_c {
+            let v_e36 = self.fb.load_slot_i64(self.flag_c)
+            self.fb.xor_i64(v_e36, c1)
+        } else { z0 }
+        let sub_amt = self.fb.add_i64(b, borrow)
+        let v_e37 = self.fb.sub_i64(a, sub_amt)
+        let res = self.fb.zext32_i64(v_e37)
+        if update_flags {
+            let res_s = self.fb.sext32_i64(res)
+            let a_s = self.fb.sext32_i64(a)
+            let b_s = self.fb.sext32_i64(b)
+            // No borrow iff `a >=u (b + borrow)` (computed in 64-bit without wrap!)
+            let no_borrow = self.fb.icmp("uge", a, sub_amt)
+            let v_e38 = self.fb.xor_i64(a_s, b_s)
+            let v_e39 = self.fb.xor_i64(a_s, res_s)
+            let v_e40 = self.fb.and_i64(v_e38, v_e39)
+            let ov = self.fb.icmp("slt", v_e40, z0)
+            let v_e41 = self.fb.icmp_i64("eq", res_s, z0)
+            self.fb.store_slot_i64(self.flag_z, v_e41)
+            let v_e42 = self.fb.icmp_i64("slt", res_s, z0)
+            self.fb.store_slot_i64(self.flag_n, v_e42)
+            let v_e43 = self.fb.i1_to_i64(no_borrow)
+            self.fb.store_slot_i64(self.flag_c, v_e43)
+            let v_e44 = self.fb.i1_to_i64(ov)
+            self.fb.store_slot_i64(self.flag_v, v_e44)
+        }
+        res
+    }
+
+    fn eval_cond(inout self, cond Text, line LineNo, mn Text) Result[KirValId, P9Error]
+        requires self.gpr_slots.len() == 16 && self.fp_slots.len() == 16
+        ensures self.gpr_slots.len() == 16 && self.fp_slots.len() == 16
+    {
+        let z0 = self.fb.const_i64(0)
+        let c1 = self.fb.const_i64(1)
+        match cond {
+            "EQ" => {
+                let v_e45 = self.fb.load_slot_i64(self.flag_z)
+                Ok(self.fb.icmp("ne", v_e45, z0))
+            }
+            "NE" => {
+                let v_e46 = self.fb.load_slot_i64(self.flag_z)
+                Ok(self.fb.icmp("eq", v_e46, z0))
+            }
+            "HS" | "CS" => {
+                let v_e47 = self.fb.load_slot_i64(self.flag_c)
+                Ok(self.fb.icmp("ne", v_e47, z0))
+            }
+            "LO" | "CC" => {
+                let v_e48 = self.fb.load_slot_i64(self.flag_c)
+                Ok(self.fb.icmp("eq", v_e48, z0))
+            }
+            "MI" => {
+                let v_e49 = self.fb.load_slot_i64(self.flag_n)
+                Ok(self.fb.icmp("ne", v_e49, z0))
+            }
+            "PL" => {
+                let v_e50 = self.fb.load_slot_i64(self.flag_n)
+                Ok(self.fb.icmp("eq", v_e50, z0))
+            }
+            "VS" => {
+                let v_e51 = self.fb.load_slot_i64(self.flag_v)
+                Ok(self.fb.icmp("ne", v_e51, z0))
+            }
+            "VC" => {
+                let v_e52 = self.fb.load_slot_i64(self.flag_v)
+                Ok(self.fb.icmp("eq", v_e52, z0))
+            }
+            "HI" => {
+                let c = self.fb.load_slot_i64(self.flag_c)
+                let v_e53 = self.fb.load_slot_i64(self.flag_z)
+                let nz = self.fb.xor_i64(v_e53, c1)
+                let v_e54 = self.fb.and_i64(c, nz)
+                Ok(self.fb.icmp("ne", v_e54, z0))
+            }
+            "LS" => {
+                let v_e55 = self.fb.load_slot_i64(self.flag_c)
+                let nc = self.fb.xor_i64(v_e55, c1)
+                let z = self.fb.load_slot_i64(self.flag_z)
+                let v_e56 = self.fb.or_i64(nc, z)
+                Ok(self.fb.icmp("ne", v_e56, z0))
+            }
+            "GE" => {
+                let v_e57 = self.fb.load_slot_i64(self.flag_n)
+                let v_e58 = self.fb.load_slot_i64(self.flag_v)
+                Ok(self.fb.icmp("eq", v_e57, v_e58))
+            }
+            "LT" => {
+                let v_e59 = self.fb.load_slot_i64(self.flag_n)
+                let v_e60 = self.fb.load_slot_i64(self.flag_v)
+                Ok(self.fb.icmp("ne", v_e59, v_e60))
+            }
+            "GT" => {
+                let v_e61 = self.fb.load_slot_i64(self.flag_n)
+                let v_e62 = self.fb.load_slot_i64(self.flag_v)
+                let nv = self.fb.icmp_i64("eq", v_e61, v_e62)
+                let v_e63 = self.fb.load_slot_i64(self.flag_z)
+                let nz = self.fb.xor_i64(v_e63, c1)
+                let v_e64 = self.fb.and_i64(nz, nv)
+                Ok(self.fb.icmp("ne", v_e64, z0))
+            }
+            "LE" => {
+                let v_e65 = self.fb.load_slot_i64(self.flag_n)
+                let v_e66 = self.fb.load_slot_i64(self.flag_v)
+                let nv = self.fb.icmp_i64("ne", v_e65, v_e66)
+                let z = self.fb.load_slot_i64(self.flag_z)
+                let v_e67 = self.fb.or_i64(z, nv)
+                Ok(self.fb.icmp("ne", v_e67, z0))
+            }
+            "AL" => Ok(self.fb.icmp("eq", z0, z0))
+            _ => Err(P9Error.lower(self.ctx.file_name, line, mn, f"unknown ARM32 condition `{cond}`"))
+        }
+    }
+}

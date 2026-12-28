@@ -8,66 +8,8 @@ import std.text
 import std.verify
 
 // =========================================================================
-// 1. Canonical KIR Symbol Sanitization (`·`, `∕`, `<>` -> valid `@ident`)
+// 1. Canonical KIR Symbol Sanitization lives in `core/format.taut`
 // =========================================================================
-
-pure fn is_kir_sym_char(b Int) Bool {
-    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 46
-}
-
-/// Convert a Go Plan 9 symbol (`·IndexByte`, `runtime·write_trampoline`, `cmpbody<>`,
-/// `internal∕cpu·ARM64`) into a valid Kova KIR `@symbol` identifier (`[A-Za-z0-9_.]`).
-pub pure fn sanitize_kir_sym(raw Text, is_local Bool, pkg_prefix Text) Text {
-    let tb = text.TextBuilder.new()
-    let n = raw.len()
-    var i = 0
-
-    // Leading UTF-8 middle dot `·` (0xC2 0xB7)
-    if n >= 2 && raw.byte_at(0) == 194 && raw.byte_at(1) == 183 {
-        if pkg_prefix.len() > 0 {
-            tb.push(pkg_prefix)
-            tb.push(".")
-        }
-        i = 2
-    }
-
-    while i < n
-        invariant 0 <= i && (i <= n || i == 2)
-    {
-        let b = raw.byte_at(i)
-        // Middle dot `·` (0xC2 0xB7) -> `.`
-        if b == 194 && i + 1 < n && raw.byte_at(i + 1) == 183 {
-            tb.push(".")
-            i += 2
-            continue
-        }
-        // Division slash `∕` (0xE2 0x88 0x95) -> `_`
-        if b == 226 && i + 2 < n && raw.byte_at(i + 1) == 136 && raw.byte_at(i + 2) == 149 {
-            tb.push("_")
-            i += 3
-            continue
-        }
-        if is_kir_sym_char(b) {
-            tb.push_byte(b)
-        } else {
-            tb.push("_")
-        }
-        i += 1
-    }
-
-    if is_local {
-        tb.push("_local")
-    }
-    let res = tb.finish()
-    if res.len() == 0 {
-        return "_anon"
-    }
-    let first = res.byte_at(0)
-    if (first >= 48 && first <= 57) || first == 46 {
-        return f"_{res}"
-    }
-    res
-}
 
 // =========================================================================
 // 2. Verified Architectural Register Maps (`@verify.checkfree`)
@@ -567,12 +509,12 @@ impl WasmLocalId {
 
 /// Check whether two `AbiSlot` lists have identical KIR types (used for tailcall eligibility).
 pub pure fn abi_slot_tys_match(a List[AbiSlot], b List[AbiSlot]) Bool
-    ensures !result || len(a) == len(b)
+    ensures !result || a.len() == b.len()
 {
-    if len(a) != len(b) { return false }
+    if a.len() != b.len() { return false }
     var i = 0
-    while i < len(a)
-        invariant 0 <= i && i <= len(a)
+    while i < a.len()
+        invariant 0 <= i && i <= a.len()
     {
         if a[i].ty != b[i].ty { return false }
         i += 1
@@ -587,6 +529,7 @@ pub record LowerContext {
     pub expand_non_tv Bool
     pub darwin_libc   Bool
     pub known_sigs    collections.Map[Text, FuncSig]
+    pub target_policy TargetLoweringPolicy
 }
 
 impl FpOff {
@@ -664,33 +607,25 @@ impl FuncSig {
         var off = 0
         var i = 0
         while i < np
-            invariant 0 <= i && i <= np && len(ps) == i
+            invariant 0 <= i && i <= np && ps.len() == i && 0 <= off && off <= 1000000008
         {
             ps.push(AbiSlot {
-                    name = f"a{i}",
-                    offset = FpOff.from(off),
-                    ty = KirTy.I64,
-                    size = 8,
-                    is_ret = false,
-                    reg_idx = AbiRegId.none(),
+                    name = f"a{i}", offset = FpOff.from(off), ty = KirTy.I64,
+                    size = 8, is_ret = false, reg_idx = AbiRegId.none(),
             })
-            off += 8
+            if off <= 1000000000 { off += 8 }
             i += 1
         }
         var rs List[AbiSlot] = []
         var j = 0
         while j < nr
-            invariant 0 <= j && j <= nr && len(rs) == j
+            invariant 0 <= j && j <= nr && rs.len() == j && 0 <= off && off <= 1000000008
         {
             rs.push(AbiSlot {
-                    name = f"r{j}",
-                    offset = FpOff.from(off),
-                    ty = KirTy.I64,
-                    size = 8,
-                    is_ret = true,
-                    reg_idx = AbiRegId.none(),
+                    name = f"r{j}", offset = FpOff.from(off), ty = KirTy.I64,
+                    size = 8, is_ret = true, reg_idx = AbiRegId.none(),
             })
-            off += 8
+            if off <= 1000000000 { off += 8 }
             j += 1
         }
         FuncSig { name, abi = GoAbi.Abi0, params = ps, rets = rs, cc = "c" }
@@ -703,49 +638,41 @@ impl FuncSig {
         var ps List[AbiSlot] = []
         var off = 0
         var i = 0
-        while i < len(param_tys)
-            invariant 0 <= i && i <= len(param_tys) && len(ps) == i
+        while i < param_tys.len()
+            invariant 0 <= i && i <= param_tys.len() && ps.len() == i && 0 <= off && off <= 1000000032
         {
             let ty = param_tys[i]
             let sz = ty.byte_width()
             let al = if sz > 0 { sz } else { 1 }
             let rem = off % al
-            if rem != 0 { off += al - rem }
+            if rem > 0 && rem < al && off <= 1000000000 { off += al - rem }
             ps.push(AbiSlot {
-                    name = f"p{i}",
-                    offset = FpOff.from(off),
-                    ty,
-                    size = sz,
-                    is_ret = false,
-                    reg_idx = AbiRegId.none(),
+                    name = f"p{i}", offset = FpOff.from(off), ty,
+                    size = sz, is_ret = false, reg_idx = AbiRegId.none(),
             })
-            off += sz
+            if off <= 1000000000 { off += sz }
             i += 1
         }
         // Go ABI0 aligns return area to 8 bytes (pointer size) when non-empty
-        if len(ret_tys) > 0 {
+        if ret_tys.len() > 0 {
             let rem = off % 8
-            if rem != 0 { off += 8 - rem }
+            if rem > 0 && rem < 8 && off <= 1000000032 { off += 8 - rem }
         }
         var rs List[AbiSlot] = []
         var j = 0
-        while j < len(ret_tys)
-            invariant 0 <= j && j <= len(ret_tys) && len(rs) == j
+        while j < ret_tys.len()
+            invariant 0 <= j && j <= ret_tys.len() && rs.len() == j && 0 <= off && off <= 1000000040
         {
             let ty = ret_tys[j]
             let sz = ty.byte_width()
             let al = if sz > 0 { sz } else { 1 }
             let rem = off % al
-            if rem != 0 { off += al - rem }
+            if rem > 0 && rem < al && off <= 1000000000 { off += al - rem }
             rs.push(AbiSlot {
-                    name = f"r{j}",
-                    offset = FpOff.from(off),
-                    ty,
-                    size = sz,
-                    is_ret = true,
-                    reg_idx = AbiRegId.none(),
+                    name = f"r{j}", offset = FpOff.from(off), ty,
+                    size = sz, is_ret = true, reg_idx = AbiRegId.none(),
             })
-            off += sz
+            if off <= 1000000000 { off += sz }
             j += 1
         }
         FuncSig { name, abi = GoAbi.Abi0, params = ps, rets = rs, cc = "c" }
@@ -757,37 +684,32 @@ impl FuncSig {
     {
         var ps List[AbiSlot] = []
         var i = 0
-        while i < len(param_tys)
-            invariant 0 <= i && i <= len(param_tys) && len(ps) == i
+        while i < param_tys.len()
+            invariant 0 <= i && i <= param_tys.len() && ps.len() == i
         {
             let ty = param_tys[i]
             let sz = ty.byte_width()
             let ridx = arch.abi_internal_reg(i)
+            let p_off = if i < 1000000 { i * 8 } else { 8000000 }
             ps.push(AbiSlot {
-                    name = f"p{i}",
-                    offset = FpOff.from(i * 8),
-                    ty,
-                    size = sz,
-                    is_ret = false,
-                    reg_idx = ridx,
+                    name = f"p{i}", offset = FpOff.from(p_off), ty,
+                    size = sz, is_ret = false, reg_idx = ridx,
             })
             i += 1
         }
         var rs List[AbiSlot] = []
+        let np = if param_tys.len() < 1000000 { param_tys.len() } else { 1000000 }
         var j = 0
-        while j < len(ret_tys)
-            invariant 0 <= j && j <= len(ret_tys) && len(rs) == j
+        while j < ret_tys.len()
+            invariant 0 <= j && j <= ret_tys.len() && rs.len() == j
         {
             let ty = ret_tys[j]
             let sz = ty.byte_width()
             let ridx = arch.abi_internal_reg(j)
+            let r_off = if j < 1000000 { (np + j) * 8 } else { 16000000 }
             rs.push(AbiSlot {
-                    name = f"r{j}",
-                    offset = FpOff.from((len(param_tys) + j) * 8),
-                    ty,
-                    size = sz,
-                    is_ret = true,
-                    reg_idx = ridx,
+                    name = f"r{j}", offset = FpOff.from(r_off), ty,
+                    size = sz, is_ret = true, reg_idx = ridx,
             })
             j += 1
         }
@@ -800,24 +722,31 @@ impl FuncSig {
     {
         var max_end = 8
         var i = 0
-        while i < len(self.params)
-            invariant 0 <= i && i <= len(self.params) && max_end >= 8
+        while i < self.params.len()
+            invariant 0 <= i && i <= self.params.len() && 8 <= max_end && max_end <= 1000001024
         {
-            let e = self.params[i].offset.raw() + self.params[i].size
-            if e > max_end { max_end = e }
+            let o = self.params[i].offset.raw()
+            let s = self.params[i].size
+            if o >= 0 && o <= 1000000000 && s >= 0 && s <= 1024 {
+                let e = o + s
+                if e > max_end { max_end = e }
+            }
             i += 1
         }
         var j = 0
-        while j < len(self.rets)
-            invariant 0 <= j && j <= len(self.rets) && max_end >= 8
+        while j < self.rets.len()
+            invariant 0 <= j && j <= self.rets.len() && 8 <= max_end && max_end <= 1000001024
         {
-            let e = self.rets[j].offset.raw() + self.rets[j].size
-            if e > max_end { max_end = e }
+            let o = self.rets[j].offset.raw()
+            let s = self.rets[j].size
+            if o >= 0 && o <= 1000000000 && s >= 0 && s <= 1024 {
+                let e = o + s
+                if e > max_end { max_end = e }
+            }
             j += 1
         }
-        // Align up to 8 bytes
         let rem = max_end % 8
-        if rem != 0 { max_end + (8 - rem) } else { max_end }
+        if rem > 0 && rem < 8 { max_end + (8 - rem) } else { max_end }
     }
 }
 
@@ -856,13 +785,13 @@ impl TextDecl {
         var has_fp = false
 
         var ii = 0
-        while ii < len(self.items)
-            invariant 0 <= ii && ii <= len(self.items)
+        while ii < self.items.len()
+            invariant 0 <= ii && ii <= self.items.len()
         {
             let it = self.items[ii]
             if it.kind == AsmItemKind.Inst {
                 let ins = it.inst
-                let nops = len(ins.operands)
+                let nops = ins.operands.len()
                 let (ty, sz) = infer_access_width(ins.mnemonic, arch)
                 var oi = 0
                 while oi < nops
@@ -926,13 +855,13 @@ impl TextDecl {
         let ret_reg_idx = arch.ret_reg_id()
 
         ii = 0
-        while ii < len(self.items)
-            invariant 0 <= ii && ii <= len(self.items)
+        while ii < self.items.len()
+            invariant 0 <= ii && ii <= self.items.len()
         {
             let it = self.items[ii]
             if it.kind == AsmItemKind.Inst {
                 let ins = it.inst
-                let nops = len(ins.operands)
+                let nops = ins.operands.len()
                 let is_cmp_or_br = ins.mnemonic.starts_with("CMP") || ins.mnemonic.starts_with("TST")
                     || ins.mnemonic.starts_with("TEQ") || ins.mnemonic.starts_with("TEST")
                     || ins.mnemonic.starts_with("CB") || ins.mnemonic.starts_with("TB")
@@ -951,8 +880,8 @@ impl TextDecl {
                     if !is_dst {
                         let rnames = op.collect_regs()
                         var ri = 0
-                        while ri < len(rnames)
-                            invariant 0 <= ri && ri <= len(rnames)
+                        while ri < rnames.len()
+                            invariant 0 <= ri && ri <= rnames.len()
                         {
                             let ridx = AbiRegId.for_arch(rnames[ri], arch)
                             if ridx.is_valid() && !written_regs.contains(ridx) {
@@ -988,9 +917,10 @@ impl TextDecl {
         }
 
         var p_tys List[KirTy] = []
+        let mp = if max_param < 16 { max_param } else { 15 }
         var pi = 0
-        while pi <= max_param
-            invariant 0 <= pi
+        while pi <= mp
+            invariant 0 <= pi && pi <= 16
         {
             p_tys.push(KirTy.I64)
             pi += 1
@@ -1081,7 +1011,7 @@ impl AbiRegId {
                 if raw >= 0 && raw < max_n { raw } else { -1 }
             }
             Arch.Riscv64 => {
-                if raw >= 10 && raw < 10 + max_n { raw - 10 } else { -1 }
+                if raw >= 10 && raw - 10 < max_n { raw - 10 } else { -1 }
             }
             Arch.Amd64 => {
                 // Go ABIInternal order on AMD64: AX(0), BX(3), CX(1), DI(7), SI(6), R8(8), R9(9), R10(10), R11(11)
@@ -1123,34 +1053,52 @@ impl Operand {
     }
 }
 
-pure fn sort_slots_by_offset(m collections.Map[FpOff, AbiSlot]) List[AbiSlot] {
+@verify.lean("proofs/lean4/P9IrMetatheory.lean#insertionSort_sorted")
+pure fn sort_slots_by_offset(m collections.Map[FpOff, AbiSlot]) List[AbiSlot]
+    ensures m.len() > 0 || result.len() == 0
+{
+    if m.len() == 0 {
+        return []
+    }
     var keys = m.keys()
     // Simple insertion sort on offset keys (usually <= 16 parameters)
-    if len(keys) > 1 {
+    if keys.len() > 1 {
         var i = 1
-        while i < len(keys)
-            invariant 1 <= i && i <= len(keys)
+        while i < keys.len()
+            invariant 1 <= i && i <= keys.len()
         {
-            let kv = keys[i]
-            var j = i - 1
-            while j >= 0 && j < len(keys) && keys[j] > kv
-                invariant -1 <= j && j < i && i < len(keys)
-            {
-                if j + 1 >= 0 && j + 1 < len(keys) {
-                    keys[j + 1] = keys[j]
+            if i >= 0 && i < keys.len() {
+                let kv = keys[i]
+                var j = i - 1
+                var scanning = true
+                while scanning && j >= 0
+                    invariant -1 <= j && j < i
+                {
+                    if j < keys.len() {
+                        let cur = keys[j]
+                        if cur > kv {
+                            if j + 1 >= 0 && j + 1 < keys.len() {
+                                keys[j + 1] = cur
+                            }
+                            j -= 1
+                        } else {
+                            scanning = false
+                        }
+                    } else {
+                        scanning = false
+                    }
                 }
-                j -= 1
-            }
-            if j + 1 >= 0 && j + 1 < len(keys) {
-                keys[j + 1] = kv
+                if j + 1 >= 0 && j + 1 < keys.len() {
+                    keys[j + 1] = kv
+                }
             }
             i += 1
         }
     }
     var out List[AbiSlot] = []
     var k = 0
-    while k < len(keys)
-        invariant 0 <= k && k <= len(keys)
+    while k < keys.len()
+        invariant 0 <= k && k <= keys.len()
     {
         match m.get(keys[k]) {
             Some(s) => out.push(s)
@@ -1186,10 +1134,10 @@ impl AsmFile {
     pub pure fn assemble_data_blobs(self, pkg_prefix Text) Result[List[KirDataBlob], P9Error]
         ensures match result {
         Ok(_) => true
-        Err(_) => len(self.globls) > 0 || len(self.datas) > 0
+        Err(_) => self.globls.len() > 0 || self.datas.len() > 0
     }
     {
-        if len(self.globls) == 0 && len(self.datas) == 0 {
+        if self.globls.len() == 0 && self.datas.len() == 0 {
             return Ok([])
         }
         var order List[Text] = []
@@ -1197,8 +1145,8 @@ impl AsmFile {
         var globl_map = collections.Map[Text, GloblDecl].new()
 
         var gi = 0
-        while gi < len(self.globls)
-            invariant 0 <= gi && gi <= len(self.globls)
+        while gi < self.globls.len()
+            invariant 0 <= gi && gi <= self.globls.len()
         {
             let g = self.globls[gi]
             let sym = sanitize_kir_sym(g.raw_sym, g.is_local, pkg_prefix)
@@ -1213,8 +1161,8 @@ impl AsmFile {
         // Group DATA entries by sanitized symbol name
         var data_syms = collections.Set[Text].new()
         var di = 0
-        while di < len(self.datas)
-            invariant 0 <= di && di <= len(self.datas)
+        while di < self.datas.len()
+            invariant 0 <= di && di <= self.datas.len()
         {
             let d = self.datas[di]
             let sym = sanitize_kir_sym(d.raw_sym, d.is_local, pkg_prefix)
@@ -1228,8 +1176,8 @@ impl AsmFile {
 
         var blobs List[KirDataBlob] = []
         var oi = 0
-        while oi < len(order)
-            invariant 0 <= oi && oi <= len(order)
+        while oi < order.len()
+            invariant 0 <= oi && oi <= order.len()
         {
             let sym = order[oi]
             var is_rodata = false
@@ -1264,8 +1212,8 @@ impl AsmFile {
             // Compute required size across all DATA entries for `sym`
             var total_size = decl_size
             di = 0
-            while di < len(self.datas)
-                invariant 0 <= di && di <= len(self.datas)
+            while di < self.datas.len()
+                invariant 0 <= di && di <= self.datas.len()
             {
                 let d = self.datas[di]
                 if sanitize_kir_sym(d.raw_sym, d.is_local, pkg_prefix) == sym {
@@ -1292,38 +1240,35 @@ impl AsmFile {
             var relocs List[KirDataReloc] = []
 
             di = 0
-            while di < len(self.datas)
-                invariant 0 <= di && di <= len(self.datas)
+            while di < self.datas.len()
+                invariant 0 <= di && di <= self.datas.len()
             {
                 let d = self.datas[di]
                 if sanitize_kir_sym(d.raw_sym, d.is_local, pkg_prefix) == sym {
                     let doff = d.offset.raw()
-                    if doff >= 0 {
+                    let buf_len = buf.len()
+                    if doff >= 0 && doff <= buf_len && buf_len <= 1048576 {
+                        let avail = buf_len - doff
                         match d.val_kind {
                             DataValKind.IntVal => {
                                 var bi = 0
-                                while bi < d.width && doff + bi < buf.len()
-                                    invariant 0 <= bi
+                                while bi < d.width && bi < avail
+                                    invariant 0 <= bi && bi <= avail && 0 <= doff && doff <= 1048576 && avail <= 1048576
                                 {
-                                    let shift = (bi * 8) & 63
+                                    let shift = (bi & 7) * 8
                                     let byte_v = (d.int_val >> shift) & 255
-                                    let idx = doff + bi
-                                    if idx >= 0 && idx < buf.len() {
-                                        buf[idx] = byte_v.wrapping_as(UInt8)
-                                    }
+                                    buf[doff + bi] = byte_v.wrapping_as(UInt8)
                                     bi += 1
                                 }
                             }
                             DataValKind.StrVal => {
                                 let sbytes = d.str_val.to_bytes()
                                 var bi = 0
-                                while bi < d.width && bi < sbytes.len() && doff + bi < buf.len()
-                                    invariant 0 <= bi
+                                while bi < d.width && bi < sbytes.len() && bi < avail
+                                    invariant 0 <= bi && bi <= avail && 0 <= doff && doff <= 1048576 && avail <= 1048576
+                                    && bi <= sbytes.len()
                                 {
-                                    let idx = doff + bi
-                                    if idx >= 0 && idx < buf.len() {
-                                        buf[idx] = sbytes[bi]
-                                    }
+                                    buf[doff + bi] = sbytes[bi]
                                     bi += 1
                                 }
                             }
@@ -1337,15 +1282,13 @@ impl AsmFile {
                                     Err(msg) => return Err(P9Error.abi(self.file_name, d.line, msg))
                                 }
                                 var bi = 0
-                                while bi < d.width && bi < 8 && doff + bi < buf.len()
-                                    invariant 0 <= bi
+                                while bi < d.width && bi < 8 && bi < avail
+                                    invariant 0 <= bi && bi <= 8 && bi <= avail && 0 <= doff && doff <= 1048576
+                                    && avail <= 1048576
                                 {
                                     let shift = (bi * 8) & 63
                                     let byte_v = (bits >> shift) & 255
-                                    let idx = doff + bi
-                                    if idx >= 0 && idx < buf.len() {
-                                        buf[idx] = byte_v.wrapping_as(UInt8)
-                                    }
+                                    buf[doff + bi] = byte_v.wrapping_as(UInt8)
                                     bi += 1
                                 }
                             }

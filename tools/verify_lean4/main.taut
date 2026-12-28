@@ -1,0 +1,103 @@
+// tools/verify_lean4/main.taut — Pure-Taut Lean 4 Kernel Auditor for `p9ir`
+//
+// Dogfoods `taut_kit.verifykit.Lean4AuditConfig` to verify:
+//   1. All 68 direct-exported production obligations from `core/kernels/opt_kernels.taut` via `lean4-kernel`
+//      (`0 sorry`, exact obligation inventory, rejecting static-only fallback fail-closed).
+//   2. All 693 metatheory theorems in `proofs/lean4/P9IrMetatheory.lean` (`0 sorry`, `0` custom axioms,
+//      `require_all_declared_theorems = true` exact declared vs `#print axioms` audit).
+
+import std.os.env
+import std.os.io
+import taut_kit.verifykit as vk
+
+pure fn opt_kernels_obligations() List[Text] {
+    [
+        "taut_obl_p9_x64_bitmanip_req_feat_code_ensures_0",
+        "taut_obl_p9_x64_bitmanip_req_feat_code_ensures_1",
+        "taut_obl_p9_x64_bitmanip_req_feat_code_ensures_2",
+        "taut_obl_p9_x64_bitmanip_req_feat_code_ensures_3",
+        "taut_obl_p9_x64_bitmanip_req_feat_code_ensures_4",
+        "taut_obl_p9_x64_bitmanip_req_feat_code_ensures_5",
+        "taut_obl_p9_caps_x64_bitmanip_native_ensures_0",
+        "taut_obl_p9_caps_should_expand_bitmanip_ensures_0",
+        "taut_obl_p9_caps_fma_contraction_allowed_ensures_0",
+        "taut_obl_p9_caps_fma_requires_single_rounding_ensures_0",
+        "taut_obl_p9_caps_select_lowering_path_ensures_0",
+        "taut_obl_p9_caps_select_lowering_path_ensures_1",
+        "taut_obl_p9_caps_select_lowering_path_ensures_2",
+        "taut_obl_p9_zext_range_hi_ensures_0",
+        "taut_obl_p9_sext_range_lo_ensures_0",
+        "taut_obl_p9_sext_range_hi_ensures_0",
+        "taut_obl_p9_and_mask_range_valid_ensures_0",
+        "taut_obl_p9_fp_offset_fact_valid_ensures_0",
+        "taut_obl_p9_nonzero_range_valid_ensures_0",
+        "taut_obl_p9_disjoint_slot_pair_valid_ensures_0",
+        "taut_obl_p9_narrow_i32_add_sub_no_signed_overflow_ensures_0",
+        "taut_obl_p9_kbc_emit_version_valid_ensures_0",
+        "taut_obl_p9_nosplit_frame_ok_ensures_0",
+        "taut_obl_p9_noframe_valid_ensures_0",
+        "taut_obl_p9_data_spans_disjoint_ensures_0",
+        "taut_obl_p9_data_within_globl_ensures_0",
+        "taut_obl_p9_nonnull_slot_addr_valid_ensures_0",
+        "taut_obl_p9_aligned_fact_valid_ensures_0",
+        "taut_obl_p9_bitcount_range_hi_ensures_0",
+        "taut_obl_p9_bitcount_range_hi_ensures_1",
+        "taut_obl_p9_bitcount_range_hi_ensures_2",
+        "taut_obl_p9_shift_range_valid_ensures_0",
+        "taut_obl_p9_vec_lane_count_ensures_0",
+        "taut_obl_p9_vec_lane_count_ensures_1",
+        "taut_obl_p9_vec_lane_count_ensures_2",
+        "taut_obl_p9_vec_lane_count_ensures_3",
+        "taut_obl_p9_plan9_dst_operand_idx_ensures_0",
+        "taut_obl_p9_plan9_dst_operand_idx_ensures_1",
+        "taut_obl_p9_zext32_upper_zero_ensures_0",
+        "taut_obl_p9_int_range_add_nsw_valid_ensures_0",
+        "taut_obl_p9_arm64_reg5_valid_ensures_0",
+        "taut_obl_p9_arm64_imm12_valid_ensures_0",
+        "taut_obl_p9_x86_modrm_reg_ensures_0",
+        "taut_obl_p9_x86_modrm_reg_ensures_1",
+        "taut_obl_p9_x86_evex_reg_ensures_0",
+        "taut_obl_p9_x86_evex_reg_ensures_1",
+        "taut_obl_p9_raw_byte_stream_len_valid_ensures_0",
+        "taut_obl_p9_arm32_reg4_valid_ensures_0",
+        "taut_obl_p9_clamped_local_frame_bytes_ensures_0",
+        "taut_obl_p9_clamped_local_frame_bytes_ensures_1",
+        "taut_obl_p9_arch_gpr_slot_count_ensures_0",
+        "taut_obl_p9_arch_gpr_slot_count_ensures_1",
+        "taut_obl_p9_arch_gpr_slot_count_ensures_2",
+        "taut_obl_p9_arch_gpr_slot_count_ensures_3",
+        "taut_obl_p9_arch_gpr_slot_count_ensures_4",
+        "taut_obl_p9_wasm_ctrl_depth_valid_ensures_0",
+        "taut_obl_p9_wasm_vsp_push_safe_ensures_0",
+        "taut_obl_p9_x87_stack_idx_valid_ensures_0",
+        "taut_obl_p9_sve_pred_slot_valid_ensures_0",
+        "taut_obl_p9_vec8_lane_idx_valid_ensures_0",
+        "taut_obl_p9_reloc_within_blob_ensures_0",
+        "taut_obl_p9_relocs_disjoint_ensures_0",
+        "taut_obl_p9_sysv_arg_count_valid_ensures_0",
+        "taut_obl_p9_f64_exp_is_finite_ensures_0",
+        "taut_obl_p9_f64_is_nan_fields_ensures_0",
+        "taut_obl_p9_f64_is_inf_fields_ensures_0",
+        "taut_obl_p9_f32_exp_is_finite_ensures_0",
+        "taut_obl_p9_f64_cmp_flags_valid_ensures_0",
+    ]
+}
+
+pub fn main() Int {
+    let cwd = env.Env.cwd()
+    var cfg = vk.Lean4AuditConfig.new(cwd, "build/lean4_export")
+    cfg.add_prod_target_with_inventory("core/kernels/opt_kernels.taut", opt_kernels_obligations())
+    cfg.add_metatheory_file("proofs/lean4/P9IrMetatheory.lean")
+    cfg.min_exported_modules = 1
+    cfg.min_exported_obligations = 68
+    cfg.min_metatheory_thms = 693
+    cfg.require_all_declared_theorems = true
+
+    match cfg.run() {
+        Ok(_) => 0
+        Err(msg) => {
+            io.eprintln(msg)
+            1
+        }
+    }
+}

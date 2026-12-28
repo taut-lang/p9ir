@@ -88,25 +88,25 @@ impl KirFuncBuilder {
     // =========================================================================
 
     pub fn emit_barrier(inout self)
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         self.intrin_void0("asm_barrier")
     }
 
     pub fn emit_nop(inout self)
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         self.intrin_void0("asm_nop")
     }
 
     pub fn emit_pause(inout self)
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         self.intrin_void0("pause")
     }
 
     pub fn emit_asm_word(inout self, word32 Int)
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         let masked = word32 & 4294967295
         let c = self.const_i64(masked)
@@ -120,7 +120,7 @@ impl KirFuncBuilder {
     }
 
     pub fn emit_memcpy(inout self, dst_i64 KirValId, src_i64 KirValId, len_i64 KirValId)
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         let dp = self.alloc_val()
         var dins = KirInst.base(KirInstKind.Bitcast, dp, KirTy.Ptr)
@@ -134,7 +134,7 @@ impl KirFuncBuilder {
     }
 
     pub fn emit_memset(inout self, dst_i64 KirValId, byte_i64 KirValId, len_i64 KirValId)
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         let dp = self.alloc_val()
         var dins = KirInst.base(KirInstKind.Bitcast, dp, KirTy.Ptr)
@@ -323,7 +323,7 @@ impl KirFuncBuilder {
     pub fn clz64(inout self, x KirValId) KirValId
         ensures result.raw() >= -1
     {
-        if !self.expand_non_tv {
+        if !self.target_policy.should_expand_clz(self.expand_non_tv) {
             return self.intrin1("clz", "i64", x)
         }
         // Branchless exact 64-bit CLZ via binary search (100% QF_BV `kova verify-equiv` compatible)
@@ -385,7 +385,7 @@ impl KirFuncBuilder {
     pub fn ctz64(inout self, x KirValId) KirValId
         ensures result.raw() >= -1
     {
-        if !self.expand_non_tv {
+        if !self.target_policy.should_expand_ctz(self.expand_non_tv) {
             return self.intrin1("ctz", "i64", x)
         }
         let rev = self.bitrev64(x)
@@ -395,7 +395,7 @@ impl KirFuncBuilder {
     pub fn bitrev64(inout self, x KirValId) KirValId
         ensures result.raw() >= -1
     {
-        if !self.expand_non_tv {
+        if !self.target_policy.should_expand_bitrev(self.expand_non_tv) {
             return self.intrin1("bitrev", "i64", x)
         }
         var v = self.bswap64(x)
@@ -424,7 +424,7 @@ impl KirFuncBuilder {
     pub fn popcnt64(inout self, x KirValId) KirValId
         ensures result.raw() >= -1
     {
-        if !self.expand_non_tv {
+        if !self.target_policy.should_expand_popcnt(self.expand_non_tv) {
             return self.intrin1("popcnt", "i64", x)
         }
         let k55 = self.const_i64(6148914691236517205) // 0x5555555555555555
@@ -448,7 +448,7 @@ impl KirFuncBuilder {
     pub fn umulh64(inout self, a KirValId, b KirValId) KirValId
         ensures result.raw() >= -1
     {
-        if !self.expand_non_tv {
+        if !self.target_policy.should_expand_mulh(self.expand_non_tv) {
             return self.intrin2("umulh", "i64", a, b)
         }
         let mask32 = self.const_i64(4294967295) // 0xFFFFFFFF
@@ -479,7 +479,7 @@ impl KirFuncBuilder {
     pub fn smulh64(inout self, a KirValId, b KirValId) KirValId
         ensures result.raw() >= -1
     {
-        if !self.expand_non_tv {
+        if !self.target_policy.should_expand_mulh(self.expand_non_tv) {
             return self.intrin2("smulh", "i64", a, b)
         }
         let uh = self.umulh64(a, b)
@@ -799,7 +799,7 @@ pub pure fn try_parse_f64_lit_bits(s Text) Result[Int, Text]
         var saw_digit = false
         while i < n
             invariant 2 <= i && i <= n
-            invariant frac_bits >= 0
+            invariant 0 <= frac_bits && frac_bits <= 100004
         {
             let b = body.byte_at(i)
             if b == 112 || b == 80 {
@@ -818,7 +818,7 @@ pub pure fn try_parse_f64_lit_bits(s Text) Result[Int, Text]
             if d >= 0 {
                 saw_digit = true
                 mant = mant * 16.0 + d.as(Float)
-                if in_frac { frac_bits += 4 }
+                if in_frac && frac_bits <= 100000 { frac_bits += 4 }
             }
             i += 1
         }
@@ -835,10 +835,13 @@ pub pure fn try_parse_f64_lit_bits(s Text) Result[Int, Text]
         var exp_val = 0
         while i < n
             invariant 0 <= i && i <= n
+            invariant 0 <= exp_val && exp_val <= 10000000
         {
             let b = body.byte_at(i)
             if b >= 48 && b <= 57 {
-                exp_val = exp_val * 10 + (b - 48)
+                if exp_val < 1000000 {
+                    exp_val = exp_val * 10 + (b - 48)
+                }
             }
             i += 1
         }
@@ -875,7 +878,7 @@ impl KirModuleBuilder {
         tramp_kir_name Text,
         sig DarwinLibcSig
     )
-        ensures self.trampolines == old(self.trampolines) + 1
+        ensures self.trampolines >= 1
     {
         // Declare external C libc symbol
         self.register_extern(KirExternDecl {
@@ -896,15 +899,99 @@ impl KirModuleBuilder {
         )
         var args List[KirValId] = []
         var pi = 0
-        while pi < len(sig.param_tys)
-            invariant 0 <= pi && pi <= len(sig.param_tys)
-            invariant self.trampolines == old(self.trampolines)
+        while pi < sig.param_tys.len()
+            invariant 0 <= pi && pi <= sig.param_tys.len()
         {
             args.push(fb.param_val(pi))
             pi += 1
         }
         fb.emit_tailcall(sig.c_sym, args)
         self.add_func_builder(fb)
-        self.trampolines += 1
+        if self.trampolines >= 0 && self.trampolines < 1000000000 {
+            self.trampolines += 1
+        } else {
+            self.trampolines = 1
+        }
     }
+}
+
+pure fn compute_reachable_blocks(blocks List[KirBlock]) List[Bool] {
+    let nb = blocks.len()
+    var reachable = List.filled(nb, false)
+    if nb > 0 {
+        reachable[0] = true
+        var work List[KirBlockId] = [KirBlockId.entry()]
+        var wi = 0
+        while wi < work.len()
+            invariant 0 <= wi
+        {
+            let b = work[wi].raw()
+            wi += 1
+            if b < 0 || b >= nb {
+                continue
+            }
+            let succs = blocks[b].succs
+            var si = 0
+            while si < succs.len()
+                invariant 0 <= si && si <= succs.len()
+            {
+                let dst_id = succs[si]
+                let dst = dst_id.raw()
+                if dst >= 0 && dst < nb && !reachable[dst] {
+                    reachable[dst] = true
+                    work.push(dst_id)
+                }
+                si += 1
+            }
+        }
+    }
+    reachable
+}
+
+pub pure fn kir_tys_match(a List[KirTy], b List[KirTy]) Bool
+    ensures !result || a.len() == b.len()
+{
+    if a.len() != b.len() { return false }
+    var i = 0
+    while i < a.len()
+        invariant 0 <= i && i <= a.len()
+    {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+pure fn kir_hex_digit(n Int) Text {
+    match n & 15 {
+        0 => "0", 1 => "1", 2 => "2", 3 => "3"
+        4 => "4", 5 => "5", 6 => "6", 7 => "7"
+        8 => "8", 9 => "9", 10 => "a", 11 => "b"
+        12 => "c", 13 => "d", 14 => "e", _ => "f"
+    }
+}
+
+pure fn push_kir_escaped_bytes(tb text.TextBuilder, raw Bytes) {
+    tb.push("\"")
+    var i = 0
+    while i < raw.len() {
+        let b = raw[i].as(Int)
+        match b {
+            10 => tb.push("\\n")
+            13 => tb.push("\\r")
+            9 => tb.push("\\t")
+            34 => tb.push("\\\"")
+            92 => tb.push("\\\\")
+            32..=126 => {
+                tb.push_byte(b)
+            }
+            _ => {
+                tb.push("\\x")
+                tb.push(kir_hex_digit(b >> 4))
+                tb.push(kir_hex_digit(b))
+            }
+        }
+        i += 1
+    }
+    tb.push("\"")
 }

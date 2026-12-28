@@ -29,59 +29,90 @@ pub record Riscv64Lower {
     data_refs    List[Text]
 }
 
+pure fn resolve_rv64_arg_reg(reg_idx AbiRegId, slot_idx Int) Int
+    ensures 0 <= result && result < 32
+{
+    let raw = reg_idx.raw()
+    if raw >= 0 && raw < 32 {
+        raw
+    } else if slot_idx >= 0 && slot_idx <= 15 {
+        10 + slot_idx
+    } else {
+        10
+    }
+}
+
 impl Riscv64Lower {
-    fn read_gpr(inout self, name Text, line LineNo, mn Text) Result[KirValId, P9Error] {
-        let idx = Riscv64GprId.parse(name)
-        if idx.is_zero() {
+    fn read_gpr(inout self, name Text, line LineNo, mn Text) Result[KirValId, P9Error]
+        requires self.gpr_slots.len() == 32 && self.fp_slots.len() == 32 && self.vec_slots.len() == 32
+        ensures self.gpr_slots.len() == 32 && self.fp_slots.len() == 32 && self.vec_slots.len() == 32
+    {
+        let ri = Riscv64GprId.parse(name).raw()
+        if ri == 0 {
             return Ok(self.fb.const_i64(0))
         }
-        if idx.is_nonzero() {
-            return Ok(self.fb.load_slot_i64(self.gpr_slots[idx.raw()]))
+        if ri >= 1 && ri < 32 {
+            return Ok(self.fb.load_slot_i64(self.gpr_slots[ri]))
         }
         Err(P9Error.lower(self.ctx.file_name, line, mn, f"unknown RISC-V64 GPR `{name}`"))
     }
 
-    fn write_gpr(inout self, name Text, val KirValId, line LineNo, mn Text) Result[Bool, P9Error] {
-        let idx = Riscv64GprId.parse(name)
-        if idx.is_zero() {
+    fn write_gpr(inout self, name Text, val KirValId, line LineNo, mn Text) Result[Bool, P9Error]
+        requires self.gpr_slots.len() == 32 && self.fp_slots.len() == 32 && self.vec_slots.len() == 32
+        ensures self.gpr_slots.len() == 32 && self.fp_slots.len() == 32 && self.vec_slots.len() == 32
+    {
+        let ri = Riscv64GprId.parse(name).raw()
+        if ri == 0 {
             return Ok(true) // writes to X0/ZERO are discarded
         }
-        if idx.is_nonzero() {
-            self.fb.store_slot_i64(self.gpr_slots[idx.raw()], val)
+        if ri >= 1 && ri < 32 {
+            self.fb.store_slot_i64(self.gpr_slots[ri], val)
             return Ok(true)
         }
         Err(P9Error.lower(self.ctx.file_name, line, mn, f"unknown RISC-V64 destination GPR `{name}`"))
     }
 
-    fn read_fp(inout self, name Text, line LineNo, mn Text) Result[KirValId, P9Error] {
-        let idx = Riscv64FpId.parse(name)
-        if idx.is_valid() {
-            return Ok(self.fb.load_slot_i64(self.fp_slots[idx.raw()]))
+    fn read_fp(inout self, name Text, line LineNo, mn Text) Result[KirValId, P9Error]
+        requires self.gpr_slots.len() == 32 && self.fp_slots.len() == 32 && self.vec_slots.len() == 32
+        ensures self.gpr_slots.len() == 32 && self.fp_slots.len() == 32 && self.vec_slots.len() == 32
+    {
+        let fi = Riscv64FpId.parse(name).raw()
+        if fi >= 0 && fi < 32 {
+            return Ok(self.fb.load_slot_i64(self.fp_slots[fi]))
         }
         Err(P9Error.lower(self.ctx.file_name, line, mn, f"unknown RISC-V64 FP reg `{name}`"))
     }
 
-    fn write_fp(inout self, name Text, val KirValId, line LineNo, mn Text) Result[Bool, P9Error] {
-        let idx = Riscv64FpId.parse(name)
-        if idx.is_valid() {
-            self.fb.store_slot_i64(self.fp_slots[idx.raw()], val)
+    fn write_fp(inout self, name Text, val KirValId, line LineNo, mn Text) Result[Bool, P9Error]
+        requires self.gpr_slots.len() == 32 && self.fp_slots.len() == 32 && self.vec_slots.len() == 32
+        ensures self.gpr_slots.len() == 32 && self.fp_slots.len() == 32 && self.vec_slots.len() == 32
+    {
+        let fi = Riscv64FpId.parse(name).raw()
+        if fi >= 0 && fi < 32 {
+            self.fb.store_slot_i64(self.fp_slots[fi], val)
             return Ok(true)
         }
         Err(P9Error.lower(self.ctx.file_name, line, mn, f"unknown RISC-V64 destination FP reg `{name}`"))
     }
 
-    fn read_vec(inout self, name Text, line LineNo, mn Text) Result[KirValId, P9Error] {
-        let idx = Riscv64VecId.parse(name)
-        if idx.is_valid() {
-            return Ok(self.fb.load_slot_i64(self.vec_slots[idx.raw()]))
+    fn read_vec(inout self, name Text, line LineNo, mn Text) Result[KirValId, P9Error]
+        requires self.gpr_slots.len() == 32 && self.fp_slots.len() == 32 && self.vec_slots.len() == 32
+        ensures self.gpr_slots.len() == 32 && self.fp_slots.len() == 32 && self.vec_slots.len() == 32
+    {
+        let vi = Riscv64VecId.parse(name).raw()
+        if vi >= 0 && vi < 32 {
+            return Ok(self.fb.load_slot_i64(self.vec_slots[vi]))
         }
         Err(P9Error.lower(self.ctx.file_name, line, mn, f"unknown RISC-V64 vector reg `{name}`"))
     }
 
-    fn write_vec(inout self, name Text, val KirValId, line LineNo, mn Text) Result[Bool, P9Error] {
-        let idx = Riscv64VecId.parse(name)
-        if idx.is_valid() {
-            self.fb.store_slot_i64(self.vec_slots[idx.raw()], val)
+    fn write_vec(inout self, name Text, val KirValId, line LineNo, mn Text) Result[Bool, P9Error]
+        requires self.gpr_slots.len() == 32 && self.fp_slots.len() == 32 && self.vec_slots.len() == 32
+        ensures self.gpr_slots.len() == 32 && self.fp_slots.len() == 32 && self.vec_slots.len() == 32
+    {
+        let vi = Riscv64VecId.parse(name).raw()
+        if vi >= 0 && vi < 32 {
+            self.fb.store_slot_i64(self.vec_slots[vi], val)
             return Ok(true)
         }
         Err(P9Error.lower(self.ctx.file_name, line, mn, f"unknown RISC-V64 destination vector reg `{name}`"))
@@ -95,7 +126,10 @@ impl Riscv64Lower {
     }
 
     @deny(wildcard_match)
-    fn eval_mem_addr(inout self, op Operand, line LineNo, mn Text) Result[KirValId, P9Error] {
+    fn eval_mem_addr(inout self, op Operand, line LineNo, mn Text) Result[KirValId, P9Error]
+        requires self.gpr_slots.len() == 32 && self.fp_slots.len() == 32 && self.vec_slots.len() == 32
+        ensures self.gpr_slots.len() == 32 && self.fp_slots.len() == 32 && self.vec_slots.len() == 32
+    {
         match op.kind {
             OperandKind.Mem => {
                 var addr = self.read_gpr(op.reg, line, mn)?
@@ -143,7 +177,10 @@ impl Riscv64Lower {
     }
 
     @deny(wildcard_match)
-    fn eval_scalar(inout self, op Operand, line LineNo, mn Text) Result[KirValId, P9Error] {
+    fn eval_scalar(inout self, op Operand, line LineNo, mn Text) Result[KirValId, P9Error]
+        requires self.gpr_slots.len() == 32 && self.fp_slots.len() == 32 && self.vec_slots.len() == 32
+        ensures self.gpr_slots.len() == 32 && self.fp_slots.len() == 32 && self.vec_slots.len() == 32
+    {
         match op.kind {
             OperandKind.Imm => Ok(self.fb.const_i64(op.imm))
             OperandKind.Reg => self.read_gpr(op.reg, line, mn)
@@ -177,11 +214,16 @@ impl Riscv64Lower {
         }
     }
 
-    fn emit_epilogue_ret(inout self) {
+    fn emit_epilogue_ret(inout self)
+        requires self.gpr_slots.len() == 32 && self.fp_slots.len() == 32 && self.vec_slots.len() == 32
+        ensures self.gpr_slots.len() == 32 && self.fp_slots.len() == 32 && self.vec_slots.len() == 32
+    {
         var rvals List[KirValId] = []
         if self.sig.abi == GoAbi.Abi0 {
             var ri = 0
-            while ri < len(self.sig.rets) {
+            while ri < self.sig.rets.len()
+                invariant 0 <= ri && ri <= self.sig.rets.len()
+            {
                 let rs = self.sig.rets[ri]
                 let p = self.fb.fp_ptr_add(self.fp_frame_ptr, rs.offset)
                 let raw = self.fb.load_mem_ptr(p, rs.size, false)
@@ -190,20 +232,16 @@ impl Riscv64Lower {
             }
         } else {
             var ri = 0
-            while ri < len(self.sig.rets) {
+            while ri < self.sig.rets.len()
+                invariant 0 <= ri && ri <= self.sig.rets.len()
+            {
                 let rs = self.sig.rets[ri]
                 if rs.ty == KirTy.F64 || rs.ty == KirTy.F32 {
                     let fidx = if ri < 8 { 10 + ri } else { 10 }
                     let bits = self.fb.load_slot_i64(self.fp_slots[fidx])
                     rvals.push(self.fb.coerce_i64_to_ty(bits, rs.ty))
                 } else {
-                    let ridx = if rs.reg_idx.is_valid() && rs.reg_idx.raw() < 32 {
-                        rs.reg_idx.raw()
-                    } else if ri >= 0 && ri <= 15 {
-                        Riscv64GprId.abi_internal(ri).raw()
-                    } else {
-                        10
-                    }
+                    let ridx = resolve_rv64_arg_reg(rs.reg_idx, ri)
                     let raw = self.fb.load_slot_i64(self.gpr_slots[ridx])
                     rvals.push(self.fb.coerce_i64_to_ty(raw, rs.ty))
                 }
@@ -217,11 +255,14 @@ impl Riscv64Lower {
     // Single RISC-V64 Instruction Lowering
     // =========================================================================
 
-    fn lower_inst(inout self, idx InstrIdx, ins AsmInst, inout mb KirModuleBuilder) Result[Bool, P9Error] {
+    fn lower_inst(inout self, idx InstrIdx, ins AsmInst, inout mb KirModuleBuilder) Result[Bool, P9Error]
+        requires self.gpr_slots.len() == 32 && self.fp_slots.len() == 32 && self.vec_slots.len() == 32
+        ensures self.gpr_slots.len() == 32 && self.fp_slots.len() == 32 && self.vec_slots.len() == 32
+    {
         let raw_mn = ins.mnemonic
         let mn = strip_mnemonic_suffixes(raw_mn)
         let ops = ins.operands
-        let nops = len(ops)
+        let nops = ops.len()
         let line = ins.line
 
         // ---- 0. Directives, Barriers, System & Raw Word ----
@@ -470,7 +511,9 @@ impl Riscv64Lower {
                     let z0 = self.fb.const_i64(0)
                     var out = z0
                     var bi = 0
-                    while bi < 8 {
+                    while bi < 8
+                        invariant 0 <= bi && bi <= 8
+                    {
                         let v_e23 = self.fb.lshr_i64_imm(src, bi * 8)
                         let b = self.fb.and_i64(v_e23, m8)
                         let nz = self.fb.icmp("ne", b, z0)
@@ -593,6 +636,7 @@ impl Riscv64Lower {
             return Ok(true)
         }
         if mn == "JAL" {
+            if nops < 1 { return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, "JAL requires target")) }
             let tgt = ops[nops - 1]
             let dst_bb = self.cfg.resolve_branch_bb(tgt, idx, line, raw_mn, self.ctx.file_name)?
             self.fb.emit_jmp(dst_bb)
@@ -1078,14 +1122,19 @@ impl Riscv64Lower {
         ))
     }
 
-    fn lower_tailjump(inout self, target Operand, inout mb KirModuleBuilder) Result[Bool, P9Error] {
+    fn lower_tailjump(inout self, target Operand, inout mb KirModuleBuilder) Result[Bool, P9Error]
+        requires self.gpr_slots.len() == 32 && self.fp_slots.len() == 32 && self.vec_slots.len() == 32
+        ensures self.gpr_slots.len() == 32 && self.fp_slots.len() == 32 && self.vec_slots.len() == 32
+    {
         let callee_sym = sanitize_kir_sym(target.reg, target.is_local, self.ctx.pkg_prefix)
         match self.ctx.known_sigs.get(callee_sym) {
             Some(csig) => {
                 var cargs List[KirValId] = []
-                if csig.abi == GoAbi.Abi0 && self.sig.abi == GoAbi.Abi0 && len(csig.params) == len(self.sig.params) {
+                if csig.abi == GoAbi.Abi0 && self.sig.abi == GoAbi.Abi0 && csig.params.len() == self.sig.params.len() {
                     var pi = 0
-                    while pi < len(csig.params) {
+                    while pi < csig.params.len()
+                        invariant 0 <= pi && pi <= csig.params.len()
+                    {
                         let ps = csig.params[pi]
                         let p = self.fb.fp_ptr_add(self.fp_frame_ptr, ps.offset)
                         let raw = self.fb.load_mem_ptr(p, ps.size, false)
@@ -1094,14 +1143,10 @@ impl Riscv64Lower {
                     }
                 } else {
                     var pi = 0
-                    while pi < len(csig.params) {
-                        let ridx = if csig.params[pi].reg_idx.is_valid() && csig.params[pi].reg_idx.raw() < 32 {
-                            csig.params[pi].reg_idx.raw()
-                        } else if pi >= 0 && pi <= 15 {
-                            Riscv64GprId.abi_internal(pi).raw()
-                        } else {
-                            10
-                        }
+                    while pi < csig.params.len()
+                        invariant 0 <= pi && pi <= csig.params.len()
+                    {
+                        let ridx = resolve_rv64_arg_reg(csig.params[pi].reg_idx, pi)
                         let raw = self.fb.load_slot_i64(self.gpr_slots[ridx])
                         cargs.push(self.fb.coerce_i64_to_ty(raw, csig.params[pi].ty))
                         pi += 1
@@ -1110,12 +1155,12 @@ impl Riscv64Lower {
                 if abi_slot_tys_match(csig.rets, self.sig.rets) {
                     self.fb.emit_tailcall(callee_sym, cargs)
                 } else {
-                    let rty = if len(csig.rets) > 0 { csig.rets[0].ty } else { KirTy.Void }
+                    let rty = if csig.rets.len() > 0 { csig.rets[0].ty } else { KirTy.Void }
                     let r = self.fb.emit_call(rty, callee_sym, cargs)
                     if r.is_valid() {
                         let v64 = self.fb.coerce_ty_to_i64(r, rty)
                         self.fb.store_slot_i64(self.gpr_slots[10], v64)
-                        if self.sig.abi == GoAbi.Abi0 && len(self.sig.rets) > 0 {
+                        if self.sig.abi == GoAbi.Abi0 && self.sig.rets.len() > 0 {
                             let rp = self.fb.fp_ptr_add(self.fp_frame_ptr, self.sig.rets[0].offset)
                             self.fb.store_mem_ptr(rp, v64, self.sig.rets[0].size)
                         }
@@ -1129,26 +1174,24 @@ impl Riscv64Lower {
                 var rtys List[KirTy] = []
                 var cargs List[KirValId] = []
                 var pi = 0
-                while pi < len(self.sig.params) {
+                while pi < self.sig.params.len()
+                    invariant 0 <= pi && pi <= self.sig.params.len()
+                {
                     ptys.push(self.sig.params[pi].ty)
                     let raw = if self.sig.abi == GoAbi.Abi0 {
                         let p = self.fb.fp_ptr_add(self.fp_frame_ptr, self.sig.params[pi].offset)
                         self.fb.load_mem_ptr(p, self.sig.params[pi].size, false)
                     } else {
-                        let ridx = if self.sig.params[pi].reg_idx.is_valid() && self.sig.params[pi].reg_idx.raw() < 32 {
-                            self.sig.params[pi].reg_idx.raw()
-                        } else if pi >= 0 && pi <= 15 {
-                            Riscv64GprId.abi_internal(pi).raw()
-                        } else {
-                            10
-                        }
+                        let ridx = resolve_rv64_arg_reg(self.sig.params[pi].reg_idx, pi)
                         self.fb.load_slot_i64(self.gpr_slots[ridx])
                     }
                     cargs.push(self.fb.coerce_i64_to_ty(raw, self.sig.params[pi].ty))
                     pi += 1
                 }
                 var ri = 0
-                while ri < len(self.sig.rets) {
+                while ri < self.sig.rets.len()
+                    invariant 0 <= ri && ri <= self.sig.rets.len()
+                {
                     rtys.push(self.sig.rets[ri].ty)
                     ri += 1
                 }
@@ -1159,7 +1202,10 @@ impl Riscv64Lower {
         }
     }
 
-    fn lower_call(inout self, target Operand, inout mb KirModuleBuilder, line LineNo, mn Text) Result[Bool, P9Error] {
+    fn lower_call(inout self, target Operand, inout mb KirModuleBuilder, line LineNo, mn Text) Result[Bool, P9Error]
+        requires self.gpr_slots.len() == 32 && self.fp_slots.len() == 32 && self.vec_slots.len() == 32
+        ensures self.gpr_slots.len() == 32 && self.fp_slots.len() == 32 && self.vec_slots.len() == 32
+    {
         if target.kind == OperandKind.Reg || target.kind == OperandKind.Mem {
             let fn_addr = if target.kind == OperandKind.Reg {
                 self.read_gpr(target.reg, line, mn)?
@@ -1181,19 +1227,15 @@ impl Riscv64Lower {
             Some(csig) => {
                 var cargs List[KirValId] = []
                 var pi = 0
-                while pi < len(csig.params) {
-                    let ridx = if csig.params[pi].reg_idx.is_valid() && csig.params[pi].reg_idx.raw() < 32 {
-                        csig.params[pi].reg_idx.raw()
-                    } else if pi >= 0 && pi <= 15 {
-                        Riscv64GprId.abi_internal(pi).raw()
-                    } else {
-                        10
-                    }
+                while pi < csig.params.len()
+                    invariant 0 <= pi && pi <= csig.params.len()
+                {
+                    let ridx = resolve_rv64_arg_reg(csig.params[pi].reg_idx, pi)
                     let raw = self.fb.load_slot_i64(self.gpr_slots[ridx])
                     cargs.push(self.fb.coerce_i64_to_ty(raw, csig.params[pi].ty))
                     pi += 1
                 }
-                let rty = if len(csig.rets) > 0 { csig.rets[0].ty } else { KirTy.Void }
+                let rty = if csig.rets.len() > 0 { csig.rets[0].ty } else { KirTy.Void }
                 let r = self.fb.emit_call(rty, callee_sym, cargs)
                 if r.is_valid() {
                     let v_e80 = self.fb.coerce_ty_to_i64(r, rty)
@@ -1218,49 +1260,60 @@ impl Riscv64Lower {
         td TextDecl,
         sig FuncSig,
         inout mb KirModuleBuilder
-    ) Result[Bool, P9Error] {
+    ) Result[Bool, P9Error]
+        ensures match result {
+        Ok(_) => true
+        Err(_) => td.items.len() > 0
+    }
+    {
         var ptys List[KirTy] = []
         var pi = 0
-        while pi < len(sig.params) {
+        while pi < sig.params.len()
+            invariant 0 <= pi && pi <= sig.params.len()
+        {
             ptys.push(sig.params[pi].ty)
             pi += 1
         }
         var rtys List[KirTy] = []
         var ri = 0
-        while ri < len(sig.rets) {
+        while ri < sig.rets.len()
+            invariant 0 <= ri && ri <= sig.rets.len()
+        {
             rtys.push(sig.rets[ri].ty)
             ri += 1
         }
 
-        var fb = KirFuncBuilder.new(
-            sig.name,
-            td.is_local || td.flags.has(TF_LOCAL),
-            ptys,
-            rtys,
-            sig.cc,
-            ctx.expand_non_tv,
-        )
+        let is_loc = td.is_local || td.flags.has(TF_LOCAL)
+        var fb = KirFuncBuilder.new(sig.name, is_loc, ptys, rtys, sig.cc, ctx.expand_non_tv)
+        fb.set_target_policy(ctx.target_policy)
 
         var gpr_slots List[KirSlotId] = []
         var g = 0
-        while g < 32 {
+        while g < 32
+            invariant 0 <= g && g <= 32 && gpr_slots.len() == g
+        {
             gpr_slots.push(fb.alloc_slot(8, 8))
             g += 1
         }
         var fp_slots List[KirSlotId] = []
         var f = 0
-        while f < 32 {
+        while f < 32
+            invariant 0 <= f && f <= 32 && fp_slots.len() == f
+        {
             fp_slots.push(fb.alloc_slot(8, 8))
             f += 1
         }
         var vec_slots List[KirSlotId] = []
         var v = 0
-        while v < 32 {
+        while v < 32
+            invariant 0 <= v && v <= 32 && vec_slots.len() == v
+        {
             vec_slots.push(fb.alloc_slot(8, 8))
             v += 1
         }
 
-        let local_sz = if td.frame_size > 0 { td.frame_size + 128 } else { 256 }
+        let clamped_fs = if td.frame_size > MAX_FP_OFFSET { MAX_FP_OFFSET } else { td.frame_size }
+        let local_sz = if td.frame_size > 0 { clamped_fs + 128 } else { 256 }
         let raw_sp_buf = fb.alloc_slot(local_sz, 16)
         let raw_tls_buf = fb.alloc_slot(64, 8)
         let vl_slot = fb.alloc_slot(8, 8)
@@ -1281,7 +1334,9 @@ impl Riscv64Lower {
 
         if sig.abi == GoAbi.Abi0 {
             pi = 0
-            while pi < len(sig.params) {
+            while pi < sig.params.len()
+                invariant 0 <= pi && pi <= sig.params.len()
+            {
                 let ps = sig.params[pi]
                 let pval = fb.coerce_ty_to_i64(fb.param_val(pi), ps.ty)
                 let addr_p = fb.fp_ptr_add(fp_frame_ptr, ps.offset)
@@ -1290,20 +1345,16 @@ impl Riscv64Lower {
             }
         } else {
             pi = 0
-            while pi < len(sig.params) {
+            while pi < sig.params.len()
+                invariant 0 <= pi && pi <= sig.params.len()
+            {
                 let ps = sig.params[pi]
                 let pval = fb.coerce_ty_to_i64(fb.param_val(pi), ps.ty)
                 if ps.ty == KirTy.F64 || ps.ty == KirTy.F32 {
                     let fidx = if pi < 8 { 10 + pi } else { 10 }
                     fb.store_slot_i64(fp_slots[fidx], pval)
                 } else {
-                    let ridx = if ps.reg_idx.is_valid() && ps.reg_idx.raw() < 32 {
-                        ps.reg_idx.raw()
-                    } else if pi >= 0 && pi <= 15 {
-                        Riscv64GprId.abi_internal(pi).raw()
-                    } else {
-                        10
-                    }
+                    let ridx = resolve_rv64_arg_reg(ps.reg_idx, pi)
                     fb.store_slot_i64(gpr_slots[ridx], pval)
                 }
                 pi += 1
@@ -1312,7 +1363,9 @@ impl Riscv64Lower {
 
         var plan = BranchCfgPlan.flatten(td.items)
         var k = 0
-        while k < plan.len() {
+        while k < plan.insts.len()
+            invariant 0 <= k && k <= plan.insts.len()
+        {
             if OpSpec.lookup(Arch.Riscv64, plan.insts[k].mnemonic).is_terminator {
                 plan.mark_branch(InstrIdx.from(k))
             }
@@ -1336,14 +1389,27 @@ impl Riscv64Lower {
             data_refs = [],
         }
 
-        let ninst = st.cfg.len()
         st.fb.switch_to(st.cfg.first_bb)
+        if td.items.len() == 0 {
+            st.cfg.enter_end_block(st.fb)
+            if !st.fb.cur_terminated() {
+                st.emit_epilogue_ret()
+            }
+            mb.add_func_builder(st.fb)
+            return Ok(true)
+        }
         k = 0
-        while k < ninst {
+        while k < st.cfg.insts.len()
+            invariant 0 <= k && k <= st.cfg.insts.len()
+            invariant st.gpr_slots.len() == 32 && st.fp_slots.len() == 32 && st.vec_slots.len() == 32
+        {
             let ki = InstrIdx.from(k)
             st.cfg.enter_inst_block(ki, st.fb)
             let ins_k = st.cfg.insts[k]
-            discard st.lower_inst(ki, ins_k, mb)?
+            match st.lower_inst(ki, ins_k, mb) {
+                Ok(_) => {}
+                Err(e) => return Err(e)
+            }
             k += 1
         }
 
@@ -1353,7 +1419,9 @@ impl Riscv64Lower {
         }
 
         var dri = 0
-        while dri < len(st.data_refs) {
+        while dri < st.data_refs.len()
+            invariant 0 <= dri && dri <= st.data_refs.len()
+        {
             mb.register_data_ref(st.data_refs[dri])
             dri += 1
         }

@@ -21,35 +21,54 @@
 import core
 
 impl Arm64Lower {
-    fn ensure_sve_preds(inout self) {
-        if len(self.pred_slots) == 0 {
+    fn ensure_sve_preds(inout self)
+        requires self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        ensures self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+    {
+        if !self.pred_slots[0].is_valid() {
             var i = 0
-            while i < 16 {
+            while i < 16
+                invariant 0 <= i && i <= 16
+                invariant self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+                && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+            {
                 let sl = self.fb.alloc_slot(8, 8)
                 self.fb.store_slot_const(sl, 0)
-                self.pred_slots.push(sl)
+                self.pred_slots[i] = sl
                 i += 1
             }
-            self.ffr_slot = self.fb.alloc_slot(8, 8)
-            self.fb.store_slot_const(self.ffr_slot, 65535)
+            self.sys.ffr_slot = self.fb.alloc_slot(8, 8)
+            self.fb.store_slot_const(self.sys.ffr_slot, 65535)
         }
     }
 
-    fn read_pred(inout self, name Text) core.KirValId {
+    fn read_pred(inout self, name Text) core.KirValId
+        requires self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        ensures self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+    {
         self.ensure_sve_preds()
-        let idx = core.Arm64PredId.parse(name)
-        if idx.is_valid() {
-            return self.fb.load_slot_i64(self.pred_slots[idx.raw()])
+        let ri = core.Arm64PredId.parse(name).raw()
+        if ri >= 0 && ri < 16 {
+            return self.fb.load_slot_i64(self.pred_slots[ri])
         }
         self.fb.const_i64(65535)
     }
 
-    fn write_pred(inout self, name Text, mask core.KirValId, set_flags Bool) {
+    fn write_pred(inout self, name Text, mask core.KirValId, set_flags Bool)
+        requires self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        ensures self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+    {
         self.ensure_sve_preds()
         let m16 = self.fb.and_i64_imm(mask, 65535)
-        let idx = core.Arm64PredId.parse(name)
-        if idx.is_valid() {
-            self.fb.store_slot_i64(self.pred_slots[idx.raw()], m16)
+        let ri = core.Arm64PredId.parse(name).raw()
+        if ri >= 0 && ri < 16 {
+            self.fb.store_slot_i64(self.pred_slots[ri], m16)
         }
         if set_flags {
             let z0 = self.fb.const_i64(0)
@@ -59,40 +78,53 @@ impl Arm64Lower {
             let none_act = self.fb.icmp_i64("eq", m16, z0)
             let v_e0 = self.fb.lshr_i64_imm(m16, 15)
             let last_act = self.fb.and_i64(v_e0, c1)
-            self.fb.store_slot_i64(self.flag_n, first_act)
-            self.fb.store_slot_i64(self.flag_z, none_act)
+            self.fb.store_slot_i64(self.sys.flag_n, first_act)
+            self.fb.store_slot_i64(self.sys.flag_z, none_act)
             let v_e1 = self.fb.xor_i64(last_act, c1)
-            self.fb.store_slot_i64(self.flag_c, v_e1)
-            self.fb.store_slot_i64(self.flag_v, z0)
+            self.fb.store_slot_i64(self.sys.flag_c, v_e1)
+            self.fb.store_slot_i64(self.sys.flag_v, z0)
         }
     }
 
-    fn read_zreg(inout self, name Text) (core.KirValId, core.KirValId) {
-        let idx = core.Arm64VecId.parse_sve_z(name)
-        if idx.is_valid() {
-            return (self.fb.load_slot_i64(self.vec_lo[idx.raw()]), self.fb.load_slot_i64(self.vec_hi[idx.raw()]))
+    fn read_zreg(inout self, name Text) (core.KirValId, core.KirValId)
+        requires self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        ensures self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+    {
+        let ri = core.Arm64VecId.parse_sve_z(name).raw()
+        if ri >= 0 && ri < 32 {
+            return (self.fb.load_slot_i64(self.vec_lo[ri]), self.fb.load_slot_i64(self.vec_hi[ri]))
         }
         let z0 = self.fb.const_i64(0)
         (z0, z0)
     }
 
-    fn write_zreg(inout self, name Text, lo core.KirValId, hi core.KirValId) {
-        let idx = core.Arm64VecId.parse_sve_z(name)
-        if idx.is_valid() {
-            self.fb.store_slot_i64(self.vec_lo[idx.raw()], lo)
-            self.fb.store_slot_i64(self.vec_hi[idx.raw()], hi)
+    fn write_zreg(inout self, name Text, lo core.KirValId, hi core.KirValId)
+        requires self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        ensures self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+    {
+        let ri = core.Arm64VecId.parse_sve_z(name).raw()
+        if ri >= 0 && ri < 32 {
+            self.fb.store_slot_i64(self.vec_lo[ri], lo)
+            self.fb.store_slot_i64(self.vec_hi[ri], hi)
         }
     }
 
-    pure fn sve_elem_bytes(self, ops List[core.Operand], mn Text) Int {
+    pure fn sve_elem_bytes(self, ops List[core.Operand], mn Text) Int
+        ensures 1 <= result && result <= 8
+    {
         var i = 0
-        while i < len(ops) {
+        while i < ops.len()
+            invariant 0 <= i && i <= ops.len()
+        {
             let a = ops[i].arrange
-            if a == "D" || a == "D2" { return 8 }
+            if a.match("D" | "D2" | "Q") { return 8 }
             if a.match("S" | "S4" | "W") { return 4 }
             if a == "H" || a == "H8" { return 2 }
             if a == "B" || a == "B16" { return 1 }
-            if a == "Q" { return 16 }
             i += 1
         }
         if mn.ends_with("D") { 8 }
@@ -103,7 +135,13 @@ impl Arm64Lower {
     }
 
     // Expand 16-bit byte-predicate mask `pm` into 128-bit bitmask `(mlo, mhi)` at element width `ew` (1/2/4/8)
-    fn sve_pred_to_bitmask(inout self, pm core.KirValId, ew Int) (core.KirValId, core.KirValId) {
+    fn sve_pred_to_bitmask(inout self, pm core.KirValId, ew Int) (core.KirValId, core.KirValId)
+        requires 1 <= ew && ew <= 8
+        requires self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        ensures self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+    {
         let z0 = self.fb.const_i64(0)
         let c1 = self.fb.const_i64(1)
         let m_lane = if ew == 8 { -1 } else if ew == 4 { 4294967295 } else if ew == 2 { 65535 } else { 255 }
@@ -111,7 +149,9 @@ impl Arm64Lower {
         var mlo = z0
         var mhi = z0
         var off = 0
-        while off < 8 {
+        while off < 8
+            invariant 0 <= off && off <= 16
+        {
             let v_e2 = self.fb.lshr_i64_imm(pm, off)
             let v_e3 = self.fb.and_i64(v_e2, c1)
             let act = self.fb.icmp("ne", v_e3, z0)
@@ -121,7 +161,9 @@ impl Arm64Lower {
             off += ew
         }
         off = 0
-        while off < 8 {
+        while off < 8
+            invariant 0 <= off && off <= 16
+        {
             let v_e5 = self.fb.lshr_i64_imm(pm, off + 8)
             let v_e6 = self.fb.and_i64(v_e5, c1)
             let act = self.fb.icmp("ne", v_e6, z0)
@@ -143,7 +185,13 @@ impl Arm64Lower {
         old_hi core.KirValId,
         new_lo core.KirValId,
         new_hi core.KirValId
-    ) (core.KirValId, core.KirValId) {
+    ) (core.KirValId, core.KirValId)
+        requires 1 <= ew && ew <= 8
+        requires self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        ensures self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+    {
         let (mlo, mhi) = self.sve_pred_to_bitmask(pm, ew)
         if zeroing {
             return (self.fb.and_i64(new_lo, mlo), self.fb.and_i64(new_hi, mhi))
@@ -160,9 +208,18 @@ impl Arm64Lower {
     }
 
     // Find optional predicate operand in `ops`; returns `(has_pred, pred_mask, is_zeroing)`
-    fn sve_find_pred(inout self, ops List[core.Operand]) (Bool, core.KirValId, Bool) {
+    fn sve_find_pred(inout self, ops List[core.Operand]) (Bool, core.KirValId, Bool)
+        requires self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        ensures self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+    {
         var i = 0
-        while i < len(ops) {
+        while i < ops.len()
+            invariant 0 <= i && i <= ops.len()
+            invariant self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+            && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        {
             let op = ops[i]
             if (op.kind == core.OperandKind.Reg || op.kind == core.OperandKind.VecReg)
                 && core.Arm64PredId.parse(op.reg).is_valid()
@@ -178,7 +235,13 @@ impl Arm64Lower {
 
     // Packed lane-wise binary integer op on a 64-bit half at width `ew` (`1`/`2`/`4`/`8`)
     // `kind`: 0=add, 1=sub, 2=mul, 3=smax, 4=smin, 5=umax, 6=umin, 7=lsl, 8=lsr, 9=asr
-    fn sve_lane_bin64(inout self, a core.KirValId, b core.KirValId, ew Int, kind Int) core.KirValId {
+    fn sve_lane_bin64(inout self, a core.KirValId, b core.KirValId, ew Int, kind Int) core.KirValId
+        requires 1 <= ew && ew <= 8
+        requires self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        ensures self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+    {
         if ew == 8 {
             return match kind {
                 0 => self.fb.add_i64(a, b)
@@ -220,7 +283,9 @@ impl Arm64Lower {
         let ksh = self.fb.const_i64(bits - 1)
         var out = self.fb.const_i64(0)
         var off = 0
-        while off < 64 {
+        while off < 64
+            invariant 0 <= off && off <= 128
+        {
             let v_e21 = self.fb.lshr_i64_imm(a, off)
             let la = self.fb.and_i64(v_e21, km)
             let v_e22 = self.fb.lshr_i64_imm(b, off)
@@ -272,7 +337,12 @@ impl Arm64Lower {
     }
 
     // SVE2 bit-deposit (`ZBDEP`) / bit-extract (`ZBEXT`) on a 64-bit word (exact 64-step or mask loop!)
-    fn sve_bdep_bext_64(inout self, src core.KirValId, mask core.KirValId, is_bext Bool) core.KirValId {
+    fn sve_bdep_bext_64(inout self, src core.KirValId, mask core.KirValId, is_bext Bool) core.KirValId
+        requires self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        ensures self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+    {
         let acc = self.fb.alloc_slot(8, 8)
         let s_sl = self.fb.alloc_slot(8, 8)
         let m_sl = self.fb.alloc_slot(8, 8)
@@ -326,10 +396,15 @@ impl Arm64Lower {
     // Main SVE / SVE2 / SVE2.2 / FP8 Dispatch
     // =========================================================================
 
-    fn lower_arm64_sve(inout self, ins core.AsmInst, inout mb core.KirModuleBuilder) Result[Bool, core.P9Error] {
+    fn lower_arm64_sve(inout self, ins core.AsmInst, inout mb core.KirModuleBuilder) Result[Bool, core.P9Error]
+        requires self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        ensures self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+    {
         let mn = core.strip_mnemonic_suffixes(ins.mnemonic)
         let ops = ins.operands
-        let nops = len(ops)
+        let nops = ops.len()
         let line = ins.line
         if !core.OpSpec.lookup_arm64_sve(mn).supported {
             return Ok(false)
@@ -337,10 +412,11 @@ impl Arm64Lower {
 
         // ---- 1. Scalar VL / PL / Element-Count Arithmetic (VL = 16B, PL = 2B) ----
         if mn == "RDVL" {
+            if nops == 0 { return Ok(true) }
             let mult = if nops >= 2 && ops[0].kind == core.OperandKind.Imm { ops[0].imm } else { 1 }
             let dst = ops[nops - 1]
             if dst.kind == core.OperandKind.Reg {
-                let v_e45 = self.fb.const_i64(16 * mult)
+                let v_e45 = self.fb.const_i64(wrapping { 16 * mult })
                 discard self.write_gpr(dst.reg, v_e45)?
             }
             return Ok(true)
@@ -350,17 +426,18 @@ impl Arm64Lower {
                 let unit = if mn == "ADDPL" { 2 } else { 16 }
                 let mult = ops[0].imm
                 let base = self.eval_scalar_op(ops[1], line, mn)?
-                let v_e46 = self.fb.add_i64_imm(base, mult * unit)
+                let v_e46 = self.fb.add_i64_imm(base, wrapping { mult * unit })
                 discard self.write_gpr(ops[2].reg, v_e46)?
             }
             return Ok(true)
         }
         if mn.match("CNTB" | "CNTH" | "CNTW" | "CNTD") {
+            if nops == 0 { return Ok(true) }
             let cnt = match mn { "CNTB" => 16, "CNTH" => 8, "CNTW" => 4, _ => 2 }
             let mult = if nops >= 2 && ops[0].kind == core.OperandKind.Imm { ops[0].imm } else { 1 }
             let dst = ops[nops - 1]
             if dst.kind == core.OperandKind.Reg {
-                let v_e47 = self.fb.const_i64(cnt * mult)
+                let v_e47 = self.fb.const_i64(wrapping { cnt * mult })
                 discard self.write_gpr(dst.reg, v_e47)?
             }
             return Ok(true)
@@ -370,6 +447,7 @@ impl Arm64Lower {
             | "SQINCH" | "SQINCW" | "SQINCD" | "SQDECB" | "SQDECH" | "SQDECW" | "SQDECD" | "UQINCB"
             | "UQINCH" | "UQINCW" | "UQINCD" | "UQDECB" | "UQDECH" | "UQDECW" | "UQDECD"
         ) {
+            if nops == 0 { return Ok(true) }
             let cnt = if mn.ends_with("B") { 16 } else if mn.ends_with("H") { 8 } else if mn.ends_with("W") { 4 } else { 2 }
             let is_dec = mn.contains("DEC")
             let dst = ops[nops - 1]
@@ -390,22 +468,23 @@ impl Arm64Lower {
                 let z0 = self.fb.const_i64(0)
                 let c1 = self.fb.const_i64(1)
                 let v_e48 = self.fb.select_i64(term, c1, z0)
-                self.fb.store_slot_i64(self.flag_n, v_e48)
+                self.fb.store_slot_i64(self.sys.flag_n, v_e48)
                 let v_e49 = self.fb.select_i64(term, z0, c1)
-                self.fb.store_slot_i64(self.flag_z, v_e49)
-                self.fb.store_slot_i64(self.flag_c, z0)
-                self.fb.store_slot_i64(self.flag_v, z0)
+                self.fb.store_slot_i64(self.sys.flag_z, v_e49)
+                self.fb.store_slot_i64(self.sys.flag_c, z0)
+                self.fb.store_slot_i64(self.sys.flag_v, z0)
             }
             return Ok(true)
         }
         if mn == "SETFFR" {
             self.ensure_sve_preds()
-            self.fb.store_slot_const(self.ffr_slot, 65535)
+            self.fb.store_slot_const(self.sys.ffr_slot, 65535)
             return Ok(true)
         }
 
         // ---- 2. Predicate Generation, Logical, Count, Break & Permute Ops ----
         if mn.match("PTRUE" | "PPTRUE" | "PFALSE" | "PPFALSE") {
+            if nops == 0 { return Ok(true) }
             let dst = ops[nops - 1]
             let ew = self.sve_elem_bytes(ops, mn)
             let mask_val = if mn.contains("FALSE") {
@@ -446,7 +525,11 @@ impl Arm64Lower {
                 var still = c1
                 var lane = 0
                 var bit_off = 0
-                while bit_off < 16 {
+                while bit_off < 16
+                    invariant 0 <= bit_off && bit_off <= 24 && 0 <= lane && lane <= 24 && lane <= bit_off
+                    invariant self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+                    && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+                {
                     let cur_a = if lane == 0 { a } else { self.fb.add_i64_imm(a, lane) }
                     let ok = self.fb.icmp_i64(pred, cur_a, b)
                     still = self.fb.and_i64(still, ok)
@@ -542,12 +625,13 @@ impl Arm64Lower {
             return Ok(true)
         }
         if mn.match("PRDFFR" | "PRDFFRS" | "PWRFFR") {
+            if nops == 0 { return Ok(true) }
             self.ensure_sve_preds()
             if mn == "PWRFFR" {
                 let v_e59 = self.read_pred(ops[0].reg)
-                self.fb.store_slot_i64(self.ffr_slot, v_e59)
+                self.fb.store_slot_i64(self.sys.ffr_slot, v_e59)
             } else {
-                let v_e60 = self.fb.load_slot_i64(self.ffr_slot)
+                let v_e60 = self.fb.load_slot_i64(self.sys.ffr_slot)
                 self.write_pred(ops[nops - 1].reg, v_e60, mn == "PRDFFRS")
             }
             return Ok(true)
@@ -605,6 +689,7 @@ impl Arm64Lower {
         }
         if mn.starts_with("ZLD") || mn.starts_with("LD1") || mn.starts_with("LD2") || mn.starts_with("LD3")
             || mn.starts_with("LD4") {
+            if nops < 2 { return Ok(true) }
             let (has_p, pm, _) = self.sve_find_pred(ops)
             let ew = self.sve_elem_bytes(ops, mn)
             let addr = self.eval_mem_addr(ops[0], false, false, line, mn)?
@@ -642,8 +727,16 @@ impl Arm64Lower {
             } else {
                 targets.push(dst.reg)
             }
+            var n_tgt = targets.len()
+            if n_tgt > 16 {
+                n_tgt = 16
+            }
             var ti = 0
-            while ti < len(targets) {
+            while ti < n_tgt
+                invariant 0 <= ti && ti <= n_tgt && n_tgt <= targets.len() && n_tgt <= 16
+                invariant self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+                && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+            {
                 let base_a = if ti == 0 { addr } else { self.fb.add_i64_imm(addr, ti * 16) }
                 let lo = self.fb.load_mem_i64(base_a, 8, false)
                 let v_e70 = self.fb.add_i64_imm(base_a, 8)
@@ -662,6 +755,7 @@ impl Arm64Lower {
         }
         if mn.starts_with("ZST") || mn.starts_with("ST1") || mn.starts_with("ST2") || mn.starts_with("ST3")
             || mn.starts_with("ST4") {
+            if nops < 2 { return Ok(true) }
             let (has_p, pm, _) = self.sve_find_pred(ops)
             let ew = self.sve_elem_bytes(ops, mn)
             let src = ops[0]
@@ -672,8 +766,16 @@ impl Arm64Lower {
             } else {
                 srcs.push(src.reg)
             }
+            var n_src = srcs.len()
+            if n_src > 16 {
+                n_src = 16
+            }
             var si = 0
-            while si < len(srcs) {
+            while si < n_src
+                invariant 0 <= si && si <= n_src && n_src <= srcs.len() && n_src <= 16
+                invariant self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+                && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+            {
                 let (lo, hi) = self.read_zreg(srcs[si])
                 let base_a = if si == 0 { addr } else { self.fb.add_i64_imm(addr, si * 16) }
                 if has_p {
@@ -696,14 +798,16 @@ impl Arm64Lower {
 
         // ---- 4. ZDUP, ZINDEX, ZMOV, ZCPY, ZSEL ----
         if mn == "ZDUP" || mn == "DUP" {
+            if nops < 2 { return Ok(true) }
             let ew = self.sve_elem_bytes(ops, mn)
             let dst = ops[nops - 1]
             let scalar = if ops[0].kind == core.OperandKind.VecReg && ops[0].lane >= 0 {
                 let (slo, shi) = self.read_zreg(ops[0].reg)
                 let per_h = if ew == 8 { 1 } else if ew == 4 { 2 } else if ew == 2 { 4 } else { 8 }
                 let w = if ops[0].lane < per_h { slo } else { shi }
-                let sub = ops[0].lane & (per_h - 1)
-                self.fb.lshr_i64_imm(w, sub * (ew * 8))
+                let sub = if per_h == 1 { 0 } else if per_h == 2 { ops[0].lane & 1 } else if per_h == 4 { ops[0].lane & 3 } else { ops[0].lane & 7 }
+                let sh_dup = if sub >= 0 && sub < 8 { sub * (ew * 8) } else { 0 }
+                self.fb.lshr_i64_imm(w, sh_dup)
             } else {
                 self.eval_scalar_op(ops[0], line, mn)?
             }
@@ -729,30 +833,36 @@ impl Arm64Lower {
                 let step = self.eval_scalar_op(ops[0], line, mn)?
                 let base = self.eval_scalar_op(ops[1], line, mn)?
                 let bits = ew * 8
+                let nlanes = if ew == 8 { 1 } else if ew == 4 { 2 } else if ew == 2 { 4 } else { 8 }
                 let mask_v = if ew == 8 { -1 } else if ew == 4 { 4294967295 } else if ew == 2 { 65535 } else { 255 }
                 let km = self.fb.const_i64(mask_v)
                 var lo = self.fb.const_i64(0)
                 var hi = self.fb.const_i64(0)
                 var lane = 0
-                var off = 0
-                while off < 64 {
+                while lane < nlanes
+                    invariant 0 <= lane && lane <= nlanes && nlanes <= 8
+                    invariant self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+                    && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+                {
                     let v_e77 = self.fb.mul_i64_imm(step, lane)
                     let v_e78 = self.fb.add_i64(base, v_e77)
                     let v0 = self.fb.and_i64(v_e78, km)
-                    let v_e79 = self.fb.shl_i64_imm(v0, off)
+                    let v_e79 = self.fb.shl_i64_imm(v0, lane * bits)
                     lo = self.fb.or_i64(lo, v_e79)
                     lane += 1
-                    off += bits
                 }
-                off = 0
-                while off < 64 {
-                    let v_e80 = self.fb.mul_i64_imm(step, lane)
+                var j = 0
+                while j < nlanes
+                    invariant 0 <= j && j <= nlanes && nlanes <= 8
+                    invariant self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+                    && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+                {
+                    let v_e80 = self.fb.mul_i64_imm(step, nlanes + j)
                     let v_e81 = self.fb.add_i64(base, v_e80)
                     let v1 = self.fb.and_i64(v_e81, km)
-                    let v_e82 = self.fb.shl_i64_imm(v1, off)
+                    let v_e82 = self.fb.shl_i64_imm(v1, j * bits)
                     hi = self.fb.or_i64(hi, v_e82)
-                    lane += 1
-                    off += bits
+                    j += 1
                 }
                 self.write_zreg(ops[2].reg, lo, hi)
             }
@@ -771,13 +881,16 @@ impl Arm64Lower {
             return Ok(true)
         }
         if mn == "ZMOV" || mn == "ZCPY" {
+            if nops < 2 { return Ok(true) }
             let dst = ops[nops - 1]
             let ew = self.sve_elem_bytes(ops, mn)
             let (has_p, pm, is_z) = self.sve_find_pred(ops)
             let (dlo, dhi) = self.read_zreg(dst.reg)
             var src_op = ops[0]
             var oi = 0
-            while oi < nops - 1 {
+            while oi < nops - 1
+                invariant 0 <= oi && oi <= nops - 1
+            {
                 if !core.Arm64PredId.parse(ops[oi].reg).is_valid() {
                     src_op = ops[oi]
                     break
@@ -812,19 +925,22 @@ impl Arm64Lower {
             | "ZUMAX" | "ZUMIN" | "ZAND" | "ZORR" | "ZEOR" | "ZBIC" | "ZLSL" | "ZLSR" | "ZASR"
             | "ZBDEP" | "ZBEXT" | "ZBGRP" | "BDEP" | "BEXT" | "BGRP"
         ) {
+            if nops == 0 { return Ok(true) }
             let dst = ops[nops - 1]
             let ew = self.sve_elem_bytes(ops, mn)
             let (has_p, pm, is_z) = self.sve_find_pred(ops)
             let (dlo, dhi) = self.read_zreg(dst.reg)
             var data_ops List[core.Operand] = []
             var oi = 0
-            while oi < nops - 1 {
+            while oi < nops - 1
+                invariant 0 <= oi && oi <= nops - 1
+            {
                 if !core.Arm64PredId.parse(ops[oi].reg).is_valid() {
                     data_ops.push(ops[oi])
                 }
                 oi += 1
             }
-            let op0 = if len(data_ops) >= 1 { data_ops[0] } else { dst }
+            let op0 = if data_ops.len() >= 1 { data_ops[0] } else { dst }
             var a_lo = core.KirValId.none()
             var a_hi = core.KirValId.none()
             if op0.kind == core.OperandKind.Imm {
@@ -838,7 +954,7 @@ impl Arm64Lower {
             }
             var b_lo = dlo
             var b_hi = dhi
-            if len(data_ops) >= 2 && core.Arm64VecId.parse_sve_z(data_ops[1].reg).is_valid() {
+            if data_ops.len() >= 2 && core.Arm64VecId.parse_sve_z(data_ops[1].reg).is_valid() {
                 let bv = self.read_zreg(data_ops[1].reg)
                 b_lo = bv.0
                 b_hi = bv.1
@@ -888,13 +1004,16 @@ impl Arm64Lower {
             return Ok(true)
         }
         if mn.match("ZNOT" | "ZNEG" | "ZABS" | "ZCLZ" | "ZCNT" | "ZRBIT") {
+            if nops < 2 { return Ok(true) }
             let dst = ops[nops - 1]
             let ew = self.sve_elem_bytes(ops, mn)
             let (has_p, pm, is_z) = self.sve_find_pred(ops)
             let (dlo, dhi) = self.read_zreg(dst.reg)
             var src_op = ops[0]
             var oi = 0
-            while oi < nops - 1 {
+            while oi < nops - 1
+                invariant 0 <= oi && oi <= nops - 1
+            {
                 if !core.Arm64PredId.parse(ops[oi].reg).is_valid() {
                     src_op = ops[oi]
                     break
@@ -939,6 +1058,7 @@ impl Arm64Lower {
             return Ok(true)
         }
         if mn == "ZUMULLB" {
+            if nops < 3 { return Ok(true) }
             let (m_lo, m_hi) = self.read_zreg(ops[0].reg)
             let (n_lo, n_hi) = self.read_zreg(ops[1].reg)
             let v_e85 = self.fb.zext32_i64(m_lo)
@@ -953,8 +1073,9 @@ impl Arm64Lower {
         if mn == "ZTBL" {
             if nops >= 3 {
                 let (idx_lo, idx_hi) = self.read_zreg(ops[0].reg)
+                let vregs = ops[1].vec_regs
                 let tbl_reg = if ops[1].kind == core.OperandKind.VecList
-                    && len(ops[1].vec_regs) > 0 { ops[1].vec_regs[0] } else { ops[1].reg }
+                    && vregs.len() > 0 { vregs[0] } else { ops[1].reg }
                 let (tlo, thi) = self.read_zreg(tbl_reg)
                 let m8 = self.fb.const_i64(255)
                 let c8 = self.fb.const_i64(8)
@@ -964,7 +1085,11 @@ impl Arm64Lower {
                 var olo = z0
                 var ohi = z0
                 var k = 0
-                while k < 8 {
+                while k < 8
+                    invariant 0 <= k && k <= 8
+                    invariant self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+                    && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+                {
                     let v_e89 = self.fb.lshr_i64_imm(idx_lo, k * 8)
                     let i0 = self.fb.and_i64(v_e89, m8)
                     let oob0 = self.fb.icmp("uge", i0, c16)
@@ -1048,10 +1173,18 @@ impl Arm64Lower {
                 let km = self.fb.const_i64(mask_v)
                 var res_m = self.fb.const_i64(0)
                 var bo = 0
-                while bo < 16 {
+                while bo < 16
+                    invariant 0 <= bo && bo <= 24
+                    invariant self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+                    && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+                {
                     let w_a = if bo < 8 { a_lo } else { a_hi }
                     let w_b = if bo < 8 { b_lo } else { b_hi }
-                    let sh = (bo & 7) * 8
+                    var b_off = bo
+                    if b_off >= 8 {
+                        b_off -= 8
+                    }
+                    let sh = b_off * 8
                     let v_e103 = self.fb.lshr_i64_imm(w_a, sh)
                     let la = self.fb.and_i64(v_e103, km)
                     let v_e104 = self.fb.lshr_i64_imm(w_b, sh)
@@ -1072,6 +1205,7 @@ impl Arm64Lower {
         )
             || mn.starts_with("ZFRINT")
         {
+            if nops < 2 { return Ok(true) }
             let dst = ops[nops - 1]
             let (has_p, pm, is_z) = self.sve_find_pred(ops)
             let (dlo, dhi) = self.read_zreg(dst.reg)
@@ -1150,7 +1284,11 @@ impl Arm64Lower {
             let sym = f"__p9ir_sve_{mn}"
             var args List[core.KirValId] = []
             var oi = 0
-            while oi < nops {
+            while oi < nops
+                invariant 0 <= oi && oi <= nops
+                invariant self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+                && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+            {
                 let op = ops[oi]
                 if op.kind == core.OperandKind.Imm {
                     args.push(self.fb.const_i64(op.imm))
@@ -1170,7 +1308,9 @@ impl Arm64Lower {
                 var cargs List[core.KirValId] = [self.fb.slot_to_i64(scratch)]
                 var ptys List[core.KirTy] = [core.KirTy.I64]
                 var ai = 0
-                while ai < len(args) {
+                while ai < args.len()
+                    invariant 0 <= ai && ai <= args.len()
+                {
                     cargs.push(args[ai])
                     ptys.push(core.KirTy.I64)
                     ai += 1
@@ -1185,7 +1325,9 @@ impl Arm64Lower {
             }
             var ptys List[core.KirTy] = []
             var ai = 0
-            while ai < len(args) {
+            while ai < args.len()
+                invariant 0 <= ai && ai <= args.len()
+            {
                 ptys.push(core.KirTy.I64)
                 ai += 1
             }

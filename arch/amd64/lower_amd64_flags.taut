@@ -1,0 +1,282 @@
+// arch/amd64/lower_amd64_flags.taut — AMD64/386 EFLAGS Evaluation, Width/Cond & ABI Slot Resolvers
+//
+// Domain-cohesive flag and ABI register resolver helpers split from `lower_amd64.taut`.
+
+import core.*
+
+pure fn amd64_op_width(mn Text) Int
+    ensures 1 <= result && result <= 8
+{
+    if mn.ends_with("B") { 1 }
+    else if mn.ends_with("W") { 2 }
+    else if mn.ends_with("L") { 4 }
+    else { 8 }
+}
+
+pure fn is_amd64_cond_name(c Text) Bool {
+    match c {
+        "EQ" | "E" | "Z" | "NE" | "NZ" | "B" | "CS" | "C" | "LO"
+            | "AE" | "CC" | "NC" | "HS" | "BE" | "LS" | "A" | "HI"
+            | "L" | "LT" | "GE" | "LE" | "G" | "GT"
+            | "S" | "MI" | "NS" | "PL" | "O" | "OS" | "VS" | "NO" | "OC" | "VC"
+            | "P" | "PE" | "PS" | "NP" | "PO" | "PC" => true
+        _ => false
+    }
+}
+
+pure fn resolve_amd64_arg_gpr(reg_idx AbiRegId, slot_idx Int) Int
+    ensures 0 <= result && result < 16
+{
+    let r = reg_idx.raw()
+    if r >= 0 && r < 16 {
+        r
+    } else if slot_idx >= 0 && slot_idx <= 8 {
+        let a = Amd64GprId.abi_internal(slot_idx).raw()
+        if a >= 0 && a < 16 { a } else { 0 }
+    } else {
+        0
+    }
+}
+
+pure fn resolve_amd64_arg_xmm(slot_idx Int) Int
+    ensures 0 <= result && result < 16
+{
+    if slot_idx >= 0 && slot_idx < 16 { slot_idx } else { 0 }
+}
+
+pure fn resolve_sysv_arg_gpr(idx Int) Int
+    ensures 0 <= result && result < 16
+{
+    match idx {
+        0 => 7
+        1 => 6
+        2 => 2
+        3 => 1
+        4 => 8
+        5 => 9
+        _ => 0
+    }
+}
+
+impl Amd64Lower {
+    // =========================================================================
+    // AMD64 ZF / SF / CF / OF / PF Flag Helpers
+    // =========================================================================
+
+    fn set_parity_flag(inout self, res KirValId)
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
+        let low8 = self.fb.zext8_i64(res)
+        let pop = self.fb.popcnt64(low8)
+        let odd = self.fb.and_i64_imm(pop, 1)
+        let even = self.fb.xor_i64_imm(odd, 1)
+        self.fb.store_slot_i64(self.sys.flag_pf, even)
+    }
+
+    fn set_flags_logic(inout self, res KirValId, width Int)
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
+        let s = self.sext_width(res, width)
+        let z0 = self.fb.const_i64(0)
+        let v_e7 = self.fb.icmp_i64("eq", s, z0)
+        self.fb.store_slot_i64(self.sys.flag_zf, v_e7)
+        let v_e8 = self.fb.icmp_i64("slt", s, z0)
+        self.fb.store_slot_i64(self.sys.flag_sf, v_e8)
+        self.fb.store_slot_i64(self.sys.flag_cf, z0)
+        self.fb.store_slot_i64(self.sys.flag_of, z0)
+        self.set_parity_flag(res)
+    }
+
+    fn set_flags_add(inout self, lhs_in KirValId, rhs_in KirValId, use_cf Bool, width Int) KirValId
+        requires 1 <= width && width <= 8
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
+        let a = self.mask_width(lhs_in, width)
+        let b = self.mask_width(rhs_in, width)
+        let z0 = self.fb.const_i64(0)
+        let cin = if use_cf { self.fb.load_slot_i64(self.sys.flag_cf) } else { z0 }
+        let ab = self.fb.add_i64(a, b)
+        let raw = if use_cf { self.fb.add_i64(ab, cin) } else { ab }
+        let res = self.mask_width(raw, width)
+        let res_s = self.sext_width(res, width)
+        let a_s = self.sext_width(a, width)
+        let b_s = self.sext_width(b, width)
+
+        let cf_i1 = if width < 8 {
+            let bits = width * 8
+            let hi = self.fb.lshr_i64_imm(raw, bits)
+            self.fb.icmp("ne", hi, z0)
+        } else {
+            let c1 = self.fb.icmp("ult", ab, a)
+            if use_cf {
+                let c2 = self.fb.icmp("ult", raw, ab)
+                let v_e9 = self.fb.i1_to_i64(c1)
+                let v_e10 = self.fb.i1_to_i64(c2)
+                let v_e11 = self.fb.or_i64(v_e9, v_e10)
+                self.fb.i64_to_i1(v_e11)
+            } else {
+                c1
+            }
+        }
+        let v_e12 = self.fb.xor_i64(a_s, res_s)
+        let v_e13 = self.fb.xor_i64(b_s, res_s)
+        let ov = self.fb.and_i64(v_e12, v_e13)
+        let v_e14 = self.fb.icmp_i64("eq", res_s, z0)
+        self.fb.store_slot_i64(self.sys.flag_zf, v_e14)
+        let v_e15 = self.fb.icmp_i64("slt", res_s, z0)
+        self.fb.store_slot_i64(self.sys.flag_sf, v_e15)
+        let v_e16 = self.fb.i1_to_i64(cf_i1)
+        self.fb.store_slot_i64(self.sys.flag_cf, v_e16)
+        let v_e17 = self.fb.icmp_i64("slt", ov, z0)
+        self.fb.store_slot_i64(self.sys.flag_of, v_e17)
+        self.set_parity_flag(res)
+        res
+    }
+
+    // AMD64 subtraction / compare: `lhs - rhs (- CF)` -> `CF = 1` when borrow!
+    fn set_flags_sub(inout self, lhs_in KirValId, rhs_in KirValId, use_cf Bool, width Int) KirValId
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
+        let a = self.mask_width(lhs_in, width)
+        let b = self.mask_width(rhs_in, width)
+        let z0 = self.fb.const_i64(0)
+        let cin = if use_cf { self.fb.load_slot_i64(self.sys.flag_cf) } else { z0 }
+        let d1 = self.fb.sub_i64(a, b)
+        let raw = if use_cf { self.fb.sub_i64(d1, cin) } else { d1 }
+        let res = self.mask_width(raw, width)
+        let res_s = self.sext_width(res, width)
+        let a_s = self.sext_width(a, width)
+        let b_s = self.sext_width(b, width)
+
+        let cf_i1 = if !use_cf {
+            self.fb.icmp("ult", a, b)
+        } else {
+            let b1 = self.fb.icmp("ult", a, b)
+            let b2_a = self.fb.icmp("ne", cin, z0)
+            let b2_b = self.fb.icmp("eq", d1, z0)
+            let v_e18 = self.fb.i1_to_i64(b2_a)
+            let v_e19 = self.fb.i1_to_i64(b2_b)
+            let b2 = self.fb.and_i64(v_e18, v_e19)
+            let v_e20 = self.fb.i1_to_i64(b1)
+            let v_e21 = self.fb.or_i64(v_e20, b2)
+            self.fb.i64_to_i1(v_e21)
+        }
+        let v_e22 = self.fb.xor_i64(a_s, b_s)
+        let v_e23 = self.fb.xor_i64(a_s, res_s)
+        let ov = self.fb.and_i64(v_e22, v_e23)
+        let v_e24 = self.fb.icmp_i64("eq", res_s, z0)
+        self.fb.store_slot_i64(self.sys.flag_zf, v_e24)
+        let v_e25 = self.fb.icmp_i64("slt", res_s, z0)
+        self.fb.store_slot_i64(self.sys.flag_sf, v_e25)
+        let v_e26 = self.fb.i1_to_i64(cf_i1)
+        self.fb.store_slot_i64(self.sys.flag_cf, v_e26)
+        let v_e27 = self.fb.icmp_i64("slt", ov, z0)
+        self.fb.store_slot_i64(self.sys.flag_of, v_e27)
+        self.set_parity_flag(res)
+        res
+    }
+
+    fn eval_cond(inout self, cond Text, line LineNo, mn Text) Result[KirValId, P9Error]
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
+        let z0 = self.fb.const_i64(0)
+        let c1 = self.fb.const_i64(1)
+        match cond {
+            "EQ" | "E" | "Z" => {
+                let v_e28 = self.fb.load_slot_i64(self.sys.flag_zf)
+                Ok(self.fb.icmp("ne", v_e28, z0))
+            }
+            "NE" | "NZ" => {
+                let v_e29 = self.fb.load_slot_i64(self.sys.flag_zf)
+                Ok(self.fb.icmp("eq", v_e29, z0))
+            }
+            "B" | "CS" | "C" | "LO" => {
+                let v_e30 = self.fb.load_slot_i64(self.sys.flag_cf)
+                Ok(self.fb.icmp("ne", v_e30, z0))
+            }
+            "AE" | "CC" | "NC" | "HS" => {
+                let v_e31 = self.fb.load_slot_i64(self.sys.flag_cf)
+                Ok(self.fb.icmp("eq", v_e31, z0))
+            }
+            "BE" | "LS" => {
+                let cf = self.fb.load_slot_i64(self.sys.flag_cf)
+                let zf = self.fb.load_slot_i64(self.sys.flag_zf)
+                let v_e32 = self.fb.or_i64(cf, zf)
+                Ok(self.fb.icmp("ne", v_e32, z0))
+            }
+            "A" | "HI" => {
+                let cf = self.fb.load_slot_i64(self.sys.flag_cf)
+                let zf = self.fb.load_slot_i64(self.sys.flag_zf)
+                let v_e33 = self.fb.or_i64(cf, zf)
+                Ok(self.fb.icmp("eq", v_e33, z0))
+            }
+            "L" | "LT" => {
+                let sf = self.fb.load_slot_i64(self.sys.flag_sf)
+                let of = self.fb.load_slot_i64(self.sys.flag_of)
+                Ok(self.fb.icmp("ne", sf, of))
+            }
+            "GE" => {
+                let sf = self.fb.load_slot_i64(self.sys.flag_sf)
+                let of = self.fb.load_slot_i64(self.sys.flag_of)
+                Ok(self.fb.icmp("eq", sf, of))
+            }
+            "LE" => {
+                let zf = self.fb.load_slot_i64(self.sys.flag_zf)
+                let sf = self.fb.load_slot_i64(self.sys.flag_sf)
+                let of = self.fb.load_slot_i64(self.sys.flag_of)
+                let ne = self.fb.icmp_i64("ne", sf, of)
+                let v_e34 = self.fb.or_i64(zf, ne)
+                Ok(self.fb.icmp("ne", v_e34, z0))
+            }
+            "G" | "GT" => {
+                let zf = self.fb.load_slot_i64(self.sys.flag_zf)
+                let sf = self.fb.load_slot_i64(self.sys.flag_sf)
+                let of = self.fb.load_slot_i64(self.sys.flag_of)
+                let eq = self.fb.icmp_i64("eq", sf, of)
+                let nz = self.fb.xor_i64(zf, c1)
+                let v_e35 = self.fb.and_i64(nz, eq)
+                Ok(self.fb.icmp("ne", v_e35, z0))
+            }
+            "S" | "MI" => {
+                let v_e36 = self.fb.load_slot_i64(self.sys.flag_sf)
+                Ok(self.fb.icmp("ne", v_e36, z0))
+            }
+            "NS" | "PL" => {
+                let v_e37 = self.fb.load_slot_i64(self.sys.flag_sf)
+                Ok(self.fb.icmp("eq", v_e37, z0))
+            }
+            "O" | "OS" | "VS" => {
+                let v_e38 = self.fb.load_slot_i64(self.sys.flag_of)
+                Ok(self.fb.icmp("ne", v_e38, z0))
+            }
+            "NO" | "OC" | "VC" => {
+                let v_e39 = self.fb.load_slot_i64(self.sys.flag_of)
+                Ok(self.fb.icmp("eq", v_e39, z0))
+            }
+            "P" | "PE" | "PS" => {
+                let v_e40 = self.fb.load_slot_i64(self.sys.flag_pf)
+                Ok(self.fb.icmp("ne", v_e40, z0))
+            }
+            "NP" | "PO" | "PC" => {
+                let v_e41 = self.fb.load_slot_i64(self.sys.flag_pf)
+                Ok(self.fb.icmp("eq", v_e41, z0))
+            }
+            _ => Err(P9Error.lower(self.ctx.file_name, line, mn, f"unknown AMD64 condition `{cond}`"))
+        }
+    }
+}

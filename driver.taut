@@ -8,6 +8,7 @@
 import std.collections
 import std.core as ops
 import std.text
+import taut_kit.kova_sdk as ksdk
 import core.*
 pub import core.{KirSectionItem}
 import arch.arm64
@@ -19,13 +20,15 @@ import arch.wasm
 pub const P9IR_VERSION Text = "0.4.0"
 
 pub record TranslateConfig {
-    pub arch          Arch
-    pub module_name   Text
-    pub pkg_prefix    Text
-    pub preproc       PreprocConfig
-    pub sigs          collections.Map[Text, FuncSig]
-    pub expand_non_tv Bool // true => expand CLZ/CTZ/POPCNT/BITREV/UMULH to pure BV for `kova verify-equiv`
-    pub darwin_libc   Bool // true => lower `JMP/BL libc_*` directly to Kova `tailcall`/`call` against libSystem
+    pub arch           Arch
+    pub module_name    Text
+    pub pkg_prefix     Text
+    pub preproc        PreprocConfig
+    pub sigs           collections.Map[Text, FuncSig]
+    pub expand_non_tv  Bool                 // true => expand CLZ/CTZ/POPCNT/BITREV/UMULH to pure BV for `kova verify-equiv`
+    pub darwin_libc    Bool                 // true => lower `JMP/BL libc_*` directly to Kova `tailcall`/`call` against libSystem
+    pub target_policy  TargetLoweringPolicy // A-11 v2 TargetCaps + FpContractMode (`OPT-06`, `DEF-295`, `DEF-296`)
+    pub emit_kbc_facts Bool                 // Opt-in `.kbc` v2 `FACT` emission (`OPT-10`; default `false` = `.kbc` v1!)
 }
 
 pub record TranslateResult {
@@ -75,7 +78,9 @@ impl TranslateConfig {
         TranslateConfig.arm64("module")
     }
 
-    pub pure fn arm64(module_name Text) TranslateConfig {
+    pub pure fn arm64(module_name Text) TranslateConfig
+        ensures !result.expand_non_tv && !result.emit_kbc_facts
+    {
         TranslateConfig {
             arch = Arch.Arm64,
             module_name,
@@ -84,10 +89,14 @@ impl TranslateConfig {
             sigs = collections.Map[Text, FuncSig].new(),
             expand_non_tv = false,
             darwin_libc = true,
+            target_policy = TargetLoweringPolicy.default_for(Arch.Arm64),
+            emit_kbc_facts = false,
         }
     }
 
-    pub pure fn amd64(module_name Text) TranslateConfig {
+    pub pure fn amd64(module_name Text) TranslateConfig
+        ensures !result.expand_non_tv && !result.emit_kbc_facts
+    {
         TranslateConfig {
             arch = Arch.Amd64,
             module_name,
@@ -96,10 +105,14 @@ impl TranslateConfig {
             sigs = collections.Map[Text, FuncSig].new(),
             expand_non_tv = false,
             darwin_libc = true,
+            target_policy = TargetLoweringPolicy.default_for(Arch.Amd64),
+            emit_kbc_facts = false,
         }
     }
 
-    pub pure fn x86_32(module_name Text) TranslateConfig {
+    pub pure fn x86_32(module_name Text) TranslateConfig
+        ensures !result.expand_non_tv && !result.emit_kbc_facts
+    {
         TranslateConfig {
             arch = Arch.X86_32,
             module_name,
@@ -108,10 +121,14 @@ impl TranslateConfig {
             sigs = collections.Map[Text, FuncSig].new(),
             expand_non_tv = false,
             darwin_libc = false,
+            target_policy = TargetLoweringPolicy.default_for(Arch.X86_32),
+            emit_kbc_facts = false,
         }
     }
 
-    pub pure fn riscv64(module_name Text) TranslateConfig {
+    pub pure fn riscv64(module_name Text) TranslateConfig
+        ensures !result.expand_non_tv && !result.emit_kbc_facts
+    {
         TranslateConfig {
             arch = Arch.Riscv64,
             module_name,
@@ -120,10 +137,14 @@ impl TranslateConfig {
             sigs = collections.Map[Text, FuncSig].new(),
             expand_non_tv = false,
             darwin_libc = false,
+            target_policy = TargetLoweringPolicy.default_for(Arch.Riscv64),
+            emit_kbc_facts = false,
         }
     }
 
-    pub pure fn arm32(module_name Text) TranslateConfig {
+    pub pure fn arm32(module_name Text) TranslateConfig
+        ensures !result.expand_non_tv && !result.emit_kbc_facts
+    {
         TranslateConfig {
             arch = Arch.Arm32,
             module_name,
@@ -132,10 +153,14 @@ impl TranslateConfig {
             sigs = collections.Map[Text, FuncSig].new(),
             expand_non_tv = false,
             darwin_libc = false,
+            target_policy = TargetLoweringPolicy.default_for(Arch.Arm32),
+            emit_kbc_facts = false,
         }
     }
 
-    pub pure fn wasm(module_name Text) TranslateConfig {
+    pub pure fn wasm(module_name Text) TranslateConfig
+        ensures !result.expand_non_tv && !result.emit_kbc_facts
+    {
         TranslateConfig {
             arch = Arch.Wasm,
             module_name,
@@ -144,11 +169,15 @@ impl TranslateConfig {
             sigs = collections.Map[Text, FuncSig].new(),
             expand_non_tv = false,
             darwin_libc = false,
+            target_policy = TargetLoweringPolicy.default_for(Arch.Wasm),
+            emit_kbc_facts = false,
         }
     }
 
     @deny(wildcard_match)
-    pub pure fn for_arch(arch Arch, module_name Text) TranslateConfig {
+    pub pure fn for_arch(arch Arch, module_name Text) TranslateConfig
+        ensures !result.expand_non_tv && !result.emit_kbc_facts
+    {
         match arch {
             Arch.Arm64 => TranslateConfig.arm64(module_name)
             Arch.Amd64 => TranslateConfig.amd64(module_name)
@@ -171,12 +200,49 @@ impl TranslateConfig {
         self.preproc.add_header(name, content)
     }
 
-    pub pure fn with_tv_expansion(inout self, enabled Bool) {
+    pub pure fn with_tv_expansion(inout self, enabled Bool)
+        ensures self.module_name.len() == old(self.module_name.len())
+    {
         self.expand_non_tv = enabled
+    }
+
+    /// Opt into `A-11 v2` capability-driven lowering with explicit `TargetCaps` (`OPT-06`, `DEF-296`).
+    pub pure fn with_target_caps(inout self, caps ksdk.TargetCaps) {
+        self.target_policy = TargetLoweringPolicy.with_caps(caps).with_fp_mode(self.target_policy.fp_mode)
+    }
+
+    /// Opt into a named `A-11 v2` hardware profile (`"x86-64-v1"`, `"x86-64-v2"`, `"x86-64-v3"`, `"riscv64-zbb"`, ...).
+    pub pure fn with_target_profile(inout self, profile Text) Result[Bool, P9Error] {
+        let caps = self.arch.target_caps_for_profile(profile)?
+        self.with_target_caps(caps)
+        Ok(true)
+    }
+
+    /// Configure strict `DEF-295` IEEE-754 `FpContractMode` (`StrictSingleRoundingFma` default).
+    pub pure fn with_fp_contract_mode(inout self, mode ksdk.FpContractMode) {
+        self.target_policy = self.target_policy.with_fp_mode(mode)
+    }
+
+    /// Opt into `.kbc` v2 proof-carrying `FACT` section emission (`OPT-10`; default `false` = `.kbc` v1).
+    pub pure fn with_emit_kbc_facts(inout self, enabled Bool)
+        ensures self.module_name.len() == old(self.module_name.len())
+    {
+        self.emit_kbc_facts = enabled
+    }
+
+    /// Returns the active `A-11 v2` `TargetCaps` profile for this translation config.
+    pub pure fn target_caps(self) ksdk.TargetCaps {
+        self.target_policy.caps
     }
 }
 
 impl ops.Default for TranslateConfig {}
+
+record LoweredModule {
+    mb          KirModuleBuilder
+    blob_names  List[Text]
+    total_insts Int
+}
 
 pub record Translator {
     cfg TranslateConfig
@@ -188,11 +254,17 @@ impl Translator {
     }
 
     /// Translate raw Go Plan 9 `.s` source text directly to verified Kova KIR v0.1.
-    pub fn translate_source(self, file_name Text, src Text) Result[TranslateResult, P9Error] {
+    pub fn translate_source(self, file_name Text, src Text) Result[TranslateResult, P9Error]
+        ensures match result {
+        Ok(r) => r.inst_count >= 0
+        Err(_) => true
+    }
+    {
         let pp = self.cfg.preproc.preprocess(file_name, src)?
         var asm = AsmFile.parse_plan9_for_arch(file_name, pp.source, self.cfg.arch)?
         asm.build_tags = pp.build_exprs
         let res = self.translate_ast(asm)?
+        let ic = if res.inst_count >= 0 { res.inst_count } else { 0 }
         Ok(TranslateResult {
                 kir = res.kir,
                 funcs = res.funcs,
@@ -201,7 +273,7 @@ impl Translator {
                 data_decls = res.data_decls,
                 extern_decls = res.extern_decls,
                 fn_blocks = res.fn_blocks,
-                inst_count = res.inst_count,
+                inst_count = ic,
                 darwin_trampolines = res.darwin_trampolines,
                 build_exprs = pp.build_exprs,
                 build_match = pp.build_match,
@@ -210,17 +282,48 @@ impl Translator {
 
     /// Translate raw Go Plan 9 `.s` source text directly to binary Kova `.kbc` v1 via `taut_kit.kova_sdk`
     /// (skipping KIR text formatting and text parsing completely; fails closed on unsupported KBC ops).
-    pub fn translate_to_kbc(self, file_name Text, src Text) Result[KbcTranslateResult, P9Error] {
+    pub fn translate_to_kbc(self, file_name Text, src Text) Result[KbcTranslateResult, P9Error]
+        ensures match result {
+        Ok(r) => r.inst_count >= 0
+        Err(_) => true
+    }
+    {
         let pp = self.cfg.preproc.preprocess(file_name, src)?
         var asm = AsmFile.parse_plan9_for_arch(file_name, pp.source, self.cfg.arch)?
         asm.build_tags = pp.build_exprs
         let res = self.translate_ast_to_kbc(asm)?
+        let ic = if res.inst_count >= 0 { res.inst_count } else { 0 }
         Ok(KbcTranslateResult {
                 kbc = res.kbc,
                 funcs = res.funcs,
                 data_blobs = res.data_blobs,
                 externs = res.externs,
-                inst_count = res.inst_count,
+                inst_count = ic,
+                darwin_trampolines = res.darwin_trampolines,
+                build_exprs = pp.build_exprs,
+                build_match = pp.build_match,
+        })
+    }
+
+    /// Translate raw Go Plan 9 `.s` source text directly to binary Kova `.kbc` v2 with SHA-256-sealed
+    /// proof-carrying `FACT` records (`OPT-10`; opt-in path leaving default `.kbc` v1 untouched).
+    pub fn translate_to_kbc_v2_facts(self, file_name Text, src Text) Result[KbcTranslateResult, P9Error]
+        ensures match result {
+        Ok(r) => r.inst_count >= 0
+        Err(_) => true
+    }
+    {
+        let pp = self.cfg.preproc.preprocess(file_name, src)?
+        var asm = AsmFile.parse_plan9_for_arch(file_name, pp.source, self.cfg.arch)?
+        asm.build_tags = pp.build_exprs
+        let res = self.translate_ast_to_kbc_v2_facts(asm)?
+        let ic = if res.inst_count >= 0 { res.inst_count } else { 0 }
+        Ok(KbcTranslateResult {
+                kbc = res.kbc,
+                funcs = res.funcs,
+                data_blobs = res.data_blobs,
+                externs = res.externs,
+                inst_count = ic,
                 darwin_trampolines = res.darwin_trampolines,
                 build_exprs = pp.build_exprs,
                 build_match = pp.build_match,
@@ -228,14 +331,21 @@ impl Translator {
     }
 
     @deny(wildcard_match)
-    fn lower_ast_to_module(self, asm AsmFile) Result[(KirModuleBuilder, List[Text]), P9Error] {
+    fn lower_ast_to_module(self, asm AsmFile) Result[LoweredModule, P9Error]
+        ensures match result {
+        Ok(lm) => lm.total_insts >= 0
+        Err(_) => true
+    }
+    {
         var mb = KirModuleBuilder.new(self.cfg.module_name)
 
         // 1. Assemble DATA / GLOBL tables into Kova KIR data/bss blobs
         let blobs = asm.assemble_data_blobs(self.cfg.pkg_prefix)?
         var blob_names List[Text] = []
         var bi = 0
-        while bi < len(blobs) {
+        while bi < blobs.len()
+            invariant 0 <= bi && bi <= blobs.len()
+        {
             blob_names.push(blobs[bi].name)
             mb.add_data_blob(blobs[bi])
             bi += 1
@@ -245,7 +355,9 @@ impl Translator {
         var known_sigs = collections.Map[Text, FuncSig].new()
         let sig_keys = self.cfg.sigs.keys()
         var ski = 0
-        while ski < len(sig_keys) {
+        while ski < sig_keys.len()
+            invariant 0 <= ski && ski <= sig_keys.len()
+        {
             let k = sig_keys[ski]
             match self.cfg.sigs.get(k) {
                 Some(s) => known_sigs.set(k, s)
@@ -256,7 +368,10 @@ impl Translator {
 
         var resolved_sigs List[FuncSig] = []
         var ti = 0
-        while ti < len(asm.texts) {
+        while ti < asm.texts.len()
+            invariant 0 <= ti && ti <= asm.texts.len()
+            invariant resolved_sigs.len() == ti
+        {
             let td = asm.texts[ti]
             let sname = sanitize_kir_sym(td.raw_sym, td.is_local, self.cfg.pkg_prefix)
             let sig = match known_sigs.get(sname) {
@@ -282,10 +397,13 @@ impl Translator {
 
         // 2b. Propagate signatures for pure tail-jump alias wrappers (`TEXT ·Alias(SB); B ·Target(SB)`)
         ti = 0
-        while ti < len(asm.texts) {
+        while ti < asm.texts.len()
+            invariant 0 <= ti && ti <= asm.texts.len()
+            invariant resolved_sigs.len() == asm.texts.len()
+        {
             let td = asm.texts[ti]
             let sname = resolved_sigs[ti].name
-            if !self.cfg.sigs.contains_key(sname) && len(resolved_sigs[ti].params) == 0 {
+            if !self.cfg.sigs.contains_key(sname) && resolved_sigs[ti].params.len() == 0 {
                 match single_tailjump_target(td) {
                     Some((tgt_raw, tgt_local)) => {
                         let tgt_sym = sanitize_kir_sym(tgt_raw, tgt_local, self.cfg.pkg_prefix)
@@ -316,11 +434,15 @@ impl Translator {
             expand_non_tv = self.cfg.expand_non_tv,
             darwin_libc = self.cfg.darwin_libc,
             known_sigs,
+            target_policy = self.cfg.target_policy,
         }
 
         // 3. Lower every `TEXT` declaration through its dedicated architecture backend
         ti = 0
-        while ti < len(asm.texts) {
+        while ti < asm.texts.len()
+            invariant 0 <= ti && ti <= asm.texts.len()
+            invariant resolved_sigs.len() == asm.texts.len()
+        {
             let td = asm.texts[ti]
             let sig = resolved_sigs[ti]
 
@@ -346,20 +468,32 @@ impl Translator {
             ti += 1
         }
 
-        Ok((mb, blob_names))
+        let total_insts = if mb.total_insts >= 0 { mb.total_insts } else { 0 }
+        if mb.trampolines < 0 { mb.trampolines = 0 }
+        Ok(LoweredModule { mb, blob_names, total_insts })
     }
 
     /// Translate a parsed `AsmFile` AST directly to verified Kova KIR v0.1.
-    pub fn translate_ast(self, asm AsmFile) Result[TranslateResult, P9Error] {
-        let (mb, blob_names) = self.lower_ast_to_module(asm)?
+    pub fn translate_ast(self, asm AsmFile) Result[TranslateResult, P9Error]
+        ensures match result {
+        Ok(r) => r.inst_count >= 0
+        Err(_) => true
+    }
+    {
+        let lm = self.lower_ast_to_module(asm)?
+        let mb = lm.mb
+        let blob_names = lm.blob_names
         let emitted = mb.finish_sections()
         var ext_names List[Text] = []
         var ei = 0
-        while ei < len(emitted.extern_decls) {
+        while ei < emitted.extern_decls.len()
+            invariant 0 <= ei && ei <= emitted.extern_decls.len()
+        {
             ext_names.push(emitted.extern_decls[ei].sym)
             ei += 1
         }
 
+        let ic = if mb.total_insts >= 0 { mb.total_insts } else { 0 }
         Ok(TranslateResult {
                 kir = emitted.kir,
                 funcs = mb.func_names,
@@ -368,83 +502,250 @@ impl Translator {
                 data_decls = emitted.data_decls,
                 extern_decls = emitted.extern_decls,
                 fn_blocks = emitted.fn_blocks,
-                inst_count = mb.total_insts,
+                inst_count = ic,
                 darwin_trampolines = mb.trampolines,
                 build_exprs = asm.build_tags,
                 build_match = true,
         })
     }
 
-    /// Translate a parsed `AsmFile` AST directly to binary Kova `.kbc` v1 bytes via `taut_kit.kova_sdk`.
-    pub fn translate_ast_to_kbc(self, asm AsmFile) Result[KbcTranslateResult, P9Error] {
-        let (mb, blob_names) = self.lower_ast_to_module(asm)?
-        let kbc = mb.emit_kbc()?
+    /// Translate a parsed `AsmFile` AST directly to binary Kova `.kbc` v1 (default) or `.kbc` v2
+    /// `FACT` bytes (when `cfg.emit_kbc_facts` is enabled) via `taut_kit.kova_sdk`.
+    pub fn translate_ast_to_kbc(self, asm AsmFile) Result[KbcTranslateResult, P9Error]
+        ensures match result {
+        Ok(r) => r.inst_count >= 0
+        Err(_) => true
+    }
+    {
+        let lm = self.lower_ast_to_module(asm)?
+        let mb = lm.mb
+        let blob_names = lm.blob_names
+        let kbc = if self.cfg.emit_kbc_facts { mb.emit_kbc_v2_facts()? } else { mb.emit_kbc()? }
+        let ic = if mb.total_insts >= 0 { mb.total_insts } else { 0 }
+        let tr = if mb.trampolines >= 0 { mb.trampolines } else { 0 }
         Ok(KbcTranslateResult {
                 kbc,
                 funcs = mb.func_names,
                 data_blobs = blob_names,
                 externs = mb.active_extern_names(),
-                inst_count = mb.total_insts,
-                darwin_trampolines = mb.trampolines,
+                inst_count = ic,
+                darwin_trampolines = tr,
+                build_exprs = asm.build_tags,
+                build_match = true,
+        })
+    }
+
+    /// Translate a parsed `AsmFile` AST directly to binary Kova `.kbc` v2 with SHA-256-sealed
+    /// proof-carrying `FACT` section (`OPT-10`).
+    pub fn translate_ast_to_kbc_v2_facts(self, asm AsmFile) Result[KbcTranslateResult, P9Error]
+        ensures match result {
+        Ok(r) => r.inst_count >= 0
+        Err(_) => true
+    }
+    {
+        let lm = self.lower_ast_to_module(asm)?
+        let mb = lm.mb
+        let blob_names = lm.blob_names
+        let kbc = mb.emit_kbc_v2_facts()?
+        let ic = if mb.total_insts >= 0 { mb.total_insts } else { 0 }
+        let tr = if mb.trampolines >= 0 { mb.trampolines } else { 0 }
+        Ok(KbcTranslateResult {
+                kbc,
+                funcs = mb.func_names,
+                data_blobs = blob_names,
+                externs = mb.active_extern_names(),
+                inst_count = ic,
+                darwin_trampolines = tr,
                 build_exprs = asm.build_tags,
                 build_match = true,
         })
     }
 
     /// Convenience associated translators for all 6 supported Go Plan 9 targets (KIR text).
-    pub fn translate_arm64(name Text, src Text) Result[TranslateResult, P9Error] {
-        Translator.new(TranslateConfig.arm64(name)).translate_source(f"{name}.s", src)
+    pub fn translate_arm64(name Text, src Text) Result[TranslateResult, P9Error]
+        ensures match result {
+        Ok(r) => r.inst_count >= 0
+        Err(_) => true
+    }
+    {
+        let r = Translator.new(TranslateConfig.arm64(name)).translate_source(f"{name}.s", src)?
+        let ic = if r.inst_count >= 0 { r.inst_count } else { 0 }
+        Ok(TranslateResult { kir = r.kir, funcs = r.funcs, data_blobs = r.data_blobs, externs = r.externs, data_decls = r.data_decls, extern_decls = r.extern_decls, fn_blocks = r.fn_blocks, inst_count = ic, darwin_trampolines = r.darwin_trampolines, build_exprs = r.build_exprs, build_match = r.build_match })
     }
 
-    pub fn translate_amd64(name Text, src Text) Result[TranslateResult, P9Error] {
-        Translator.new(TranslateConfig.amd64(name)).translate_source(f"{name}.s", src)
+    pub fn translate_amd64(name Text, src Text) Result[TranslateResult, P9Error]
+        ensures match result {
+        Ok(r) => r.inst_count >= 0
+        Err(_) => true
+    }
+    {
+        let r = Translator.new(TranslateConfig.amd64(name)).translate_source(f"{name}.s", src)?
+        let ic = if r.inst_count >= 0 { r.inst_count } else { 0 }
+        Ok(TranslateResult { kir = r.kir, funcs = r.funcs, data_blobs = r.data_blobs, externs = r.externs, data_decls = r.data_decls, extern_decls = r.extern_decls, fn_blocks = r.fn_blocks, inst_count = ic, darwin_trampolines = r.darwin_trampolines, build_exprs = r.build_exprs, build_match = r.build_match })
     }
 
-    pub fn translate_386(name Text, src Text) Result[TranslateResult, P9Error] {
-        Translator.new(TranslateConfig.x86_32(name)).translate_source(f"{name}.s", src)
+    pub fn translate_386(name Text, src Text) Result[TranslateResult, P9Error]
+        ensures match result {
+        Ok(r) => r.inst_count >= 0
+        Err(_) => true
+    }
+    {
+        let r = Translator.new(TranslateConfig.x86_32(name)).translate_source(f"{name}.s", src)?
+        let ic = if r.inst_count >= 0 { r.inst_count } else { 0 }
+        Ok(TranslateResult { kir = r.kir, funcs = r.funcs, data_blobs = r.data_blobs, externs = r.externs, data_decls = r.data_decls, extern_decls = r.extern_decls, fn_blocks = r.fn_blocks, inst_count = ic, darwin_trampolines = r.darwin_trampolines, build_exprs = r.build_exprs, build_match = r.build_match })
     }
 
-    pub fn translate_riscv64(name Text, src Text) Result[TranslateResult, P9Error] {
-        Translator.new(TranslateConfig.riscv64(name)).translate_source(f"{name}.s", src)
+    pub fn translate_riscv64(name Text, src Text) Result[TranslateResult, P9Error]
+        ensures match result {
+        Ok(r) => r.inst_count >= 0
+        Err(_) => true
+    }
+    {
+        let r = Translator.new(TranslateConfig.riscv64(name)).translate_source(f"{name}.s", src)?
+        let ic = if r.inst_count >= 0 { r.inst_count } else { 0 }
+        Ok(TranslateResult { kir = r.kir, funcs = r.funcs, data_blobs = r.data_blobs, externs = r.externs, data_decls = r.data_decls, extern_decls = r.extern_decls, fn_blocks = r.fn_blocks, inst_count = ic, darwin_trampolines = r.darwin_trampolines, build_exprs = r.build_exprs, build_match = r.build_match })
     }
 
-    pub fn translate_arm32(name Text, src Text) Result[TranslateResult, P9Error] {
-        Translator.new(TranslateConfig.arm32(name)).translate_source(f"{name}.s", src)
+    pub fn translate_arm32(name Text, src Text) Result[TranslateResult, P9Error]
+        ensures match result {
+        Ok(r) => r.inst_count >= 0
+        Err(_) => true
+    }
+    {
+        let r = Translator.new(TranslateConfig.arm32(name)).translate_source(f"{name}.s", src)?
+        let ic = if r.inst_count >= 0 { r.inst_count } else { 0 }
+        Ok(TranslateResult { kir = r.kir, funcs = r.funcs, data_blobs = r.data_blobs, externs = r.externs, data_decls = r.data_decls, extern_decls = r.extern_decls, fn_blocks = r.fn_blocks, inst_count = ic, darwin_trampolines = r.darwin_trampolines, build_exprs = r.build_exprs, build_match = r.build_match })
     }
 
-    pub fn translate_wasm(name Text, src Text) Result[TranslateResult, P9Error] {
-        Translator.new(TranslateConfig.wasm(name)).translate_source(f"{name}.s", src)
+    pub fn translate_wasm(name Text, src Text) Result[TranslateResult, P9Error]
+        ensures match result {
+        Ok(r) => r.inst_count >= 0
+        Err(_) => true
+    }
+    {
+        let r = Translator.new(TranslateConfig.wasm(name)).translate_source(f"{name}.s", src)?
+        let ic = if r.inst_count >= 0 { r.inst_count } else { 0 }
+        Ok(TranslateResult { kir = r.kir, funcs = r.funcs, data_blobs = r.data_blobs, externs = r.externs, data_decls = r.data_decls, extern_decls = r.extern_decls, fn_blocks = r.fn_blocks, inst_count = ic, darwin_trampolines = r.darwin_trampolines, build_exprs = r.build_exprs, build_match = r.build_match })
     }
 
     /// Convenience associated direct binary `.kbc` v1 translators via `taut_kit.kova_sdk`.
-    pub fn translate_arm64_kbc(name Text, src Text) Result[KbcTranslateResult, P9Error] {
-        Translator.new(TranslateConfig.arm64(name)).translate_to_kbc(f"{name}.s", src)
+    pub fn translate_arm64_kbc(name Text, src Text) Result[KbcTranslateResult, P9Error]
+        ensures match result {
+        Ok(r) => r.inst_count >= 0
+        Err(_) => true
+    }
+    {
+        let r = Translator.new(TranslateConfig.arm64(name)).translate_to_kbc(f"{name}.s", src)?
+        let ic = if r.inst_count >= 0 { r.inst_count } else { 0 }
+        Ok(KbcTranslateResult { kbc = r.kbc, funcs = r.funcs, data_blobs = r.data_blobs, externs = r.externs, inst_count = ic, darwin_trampolines = r.darwin_trampolines, build_exprs = r.build_exprs, build_match = r.build_match })
     }
 
-    pub fn translate_amd64_kbc(name Text, src Text) Result[KbcTranslateResult, P9Error] {
-        Translator.new(TranslateConfig.amd64(name)).translate_to_kbc(f"{name}.s", src)
+    pub fn translate_amd64_kbc(name Text, src Text) Result[KbcTranslateResult, P9Error]
+        ensures match result {
+        Ok(r) => r.inst_count >= 0
+        Err(_) => true
+    }
+    {
+        let r = Translator.new(TranslateConfig.amd64(name)).translate_to_kbc(f"{name}.s", src)?
+        let ic = if r.inst_count >= 0 { r.inst_count } else { 0 }
+        Ok(KbcTranslateResult { kbc = r.kbc, funcs = r.funcs, data_blobs = r.data_blobs, externs = r.externs, inst_count = ic, darwin_trampolines = r.darwin_trampolines, build_exprs = r.build_exprs, build_match = r.build_match })
     }
 
-    pub fn translate_386_kbc(name Text, src Text) Result[KbcTranslateResult, P9Error] {
-        Translator.new(TranslateConfig.x86_32(name)).translate_to_kbc(f"{name}.s", src)
+    pub fn translate_386_kbc(name Text, src Text) Result[KbcTranslateResult, P9Error]
+        ensures match result {
+        Ok(r) => r.inst_count >= 0
+        Err(_) => true
+    }
+    {
+        let r = Translator.new(TranslateConfig.x86_32(name)).translate_to_kbc(f"{name}.s", src)?
+        let ic = if r.inst_count >= 0 { r.inst_count } else { 0 }
+        Ok(KbcTranslateResult { kbc = r.kbc, funcs = r.funcs, data_blobs = r.data_blobs, externs = r.externs, inst_count = ic, darwin_trampolines = r.darwin_trampolines, build_exprs = r.build_exprs, build_match = r.build_match })
     }
 
-    pub fn translate_riscv64_kbc(name Text, src Text) Result[KbcTranslateResult, P9Error] {
-        Translator.new(TranslateConfig.riscv64(name)).translate_to_kbc(f"{name}.s", src)
+    pub fn translate_riscv64_kbc(name Text, src Text) Result[KbcTranslateResult, P9Error]
+        ensures match result {
+        Ok(r) => r.inst_count >= 0
+        Err(_) => true
+    }
+    {
+        let r = Translator.new(TranslateConfig.riscv64(name)).translate_to_kbc(f"{name}.s", src)?
+        let ic = if r.inst_count >= 0 { r.inst_count } else { 0 }
+        Ok(KbcTranslateResult { kbc = r.kbc, funcs = r.funcs, data_blobs = r.data_blobs, externs = r.externs, inst_count = ic, darwin_trampolines = r.darwin_trampolines, build_exprs = r.build_exprs, build_match = r.build_match })
     }
 
-    pub fn translate_arm32_kbc(name Text, src Text) Result[KbcTranslateResult, P9Error] {
-        Translator.new(TranslateConfig.arm32(name)).translate_to_kbc(f"{name}.s", src)
+    pub fn translate_arm32_kbc(name Text, src Text) Result[KbcTranslateResult, P9Error]
+        ensures match result {
+        Ok(r) => r.inst_count >= 0
+        Err(_) => true
+    }
+    {
+        let r = Translator.new(TranslateConfig.arm32(name)).translate_to_kbc(f"{name}.s", src)?
+        let ic = if r.inst_count >= 0 { r.inst_count } else { 0 }
+        Ok(KbcTranslateResult { kbc = r.kbc, funcs = r.funcs, data_blobs = r.data_blobs, externs = r.externs, inst_count = ic, darwin_trampolines = r.darwin_trampolines, build_exprs = r.build_exprs, build_match = r.build_match })
     }
 
-    pub fn translate_wasm_kbc(name Text, src Text) Result[KbcTranslateResult, P9Error] {
-        Translator.new(TranslateConfig.wasm(name)).translate_to_kbc(f"{name}.s", src)
+    pub fn translate_wasm_kbc(name Text, src Text) Result[KbcTranslateResult, P9Error]
+        ensures match result {
+        Ok(r) => r.inst_count >= 0
+        Err(_) => true
+    }
+    {
+        let r = Translator.new(TranslateConfig.wasm(name)).translate_to_kbc(f"{name}.s", src)?
+        let ic = if r.inst_count >= 0 { r.inst_count } else { 0 }
+        Ok(KbcTranslateResult { kbc = r.kbc, funcs = r.funcs, data_blobs = r.data_blobs, externs = r.externs, inst_count = ic, darwin_trampolines = r.darwin_trampolines, build_exprs = r.build_exprs, build_match = r.build_match })
+    }
+
+    /// Convenience associated opt-in `.kbc` v2 proof-carrying `FACT` translators (`OPT-10`).
+    pub fn translate_arm64_kbc_v2_facts(name Text, src Text) Result[KbcTranslateResult, P9Error]
+        ensures match result {
+        Ok(r) => r.inst_count >= 0
+        Err(_) => true
+    }
+    {
+        let r = Translator.new(TranslateConfig.arm64(name)).translate_to_kbc_v2_facts(f"{name}.s", src)?
+        let ic = if r.inst_count >= 0 { r.inst_count } else { 0 }
+        Ok(KbcTranslateResult { kbc = r.kbc, funcs = r.funcs, data_blobs = r.data_blobs, externs = r.externs, inst_count = ic, darwin_trampolines = r.darwin_trampolines, build_exprs = r.build_exprs, build_match = r.build_match })
+    }
+
+    pub fn translate_amd64_kbc_v2_facts(name Text, src Text) Result[KbcTranslateResult, P9Error]
+        ensures match result {
+        Ok(r) => r.inst_count >= 0
+        Err(_) => true
+    }
+    {
+        let r = Translator.new(TranslateConfig.amd64(name)).translate_to_kbc_v2_facts(f"{name}.s", src)?
+        let ic = if r.inst_count >= 0 { r.inst_count } else { 0 }
+        Ok(KbcTranslateResult { kbc = r.kbc, funcs = r.funcs, data_blobs = r.data_blobs, externs = r.externs, inst_count = ic, darwin_trampolines = r.darwin_trampolines, build_exprs = r.build_exprs, build_match = r.build_match })
+    }
+
+    pub fn translate_riscv64_kbc_v2_facts(name Text, src Text) Result[KbcTranslateResult, P9Error]
+        ensures match result {
+        Ok(r) => r.inst_count >= 0
+        Err(_) => true
+    }
+    {
+        let r = Translator.new(TranslateConfig.riscv64(name)).translate_to_kbc_v2_facts(f"{name}.s", src)?
+        let ic = if r.inst_count >= 0 { r.inst_count } else { 0 }
+        Ok(KbcTranslateResult { kbc = r.kbc, funcs = r.funcs, data_blobs = r.data_blobs, externs = r.externs, inst_count = ic, darwin_trampolines = r.darwin_trampolines, build_exprs = r.build_exprs, build_match = r.build_match })
+    }
+
+    pub fn translate_wasm_kbc_v2_facts(name Text, src Text) Result[KbcTranslateResult, P9Error]
+        ensures match result {
+        Ok(r) => r.inst_count >= 0
+        Err(_) => true
+    }
+    {
+        let r = Translator.new(TranslateConfig.wasm(name)).translate_to_kbc_v2_facts(f"{name}.s", src)?
+        let ic = if r.inst_count >= 0 { r.inst_count } else { 0 }
+        Ok(KbcTranslateResult { kbc = r.kbc, funcs = r.funcs, data_blobs = r.data_blobs, externs = r.externs, inst_count = ic, darwin_trampolines = r.darwin_trampolines, build_exprs = r.build_exprs, build_match = r.build_match })
     }
 }
 
 impl ScanFileReport {
     /// Audit a single `.s` source file for parse, `OpSpec` mnemonic coverage, and full KIR lowering.
-    pub fn scan(arch Arch, file_name Text, src Text) ScanFileReport {
+    pub fn scan(arch Arch, file_name Text, src Text) ScanFileReport
+        ensures result.total_insts >= 0 && result.supported_insts >= 0
+    {
         let cfg = TranslateConfig.for_arch(arch, file_name)
         let pp = match cfg.preproc.preprocess(file_name, src) {
             Ok(v) => v
@@ -497,16 +798,24 @@ impl ScanFileReport {
         var supported_insts = 0
 
         var ti = 0
-        while ti < len(asm.texts) {
+        while ti < asm.texts.len()
+            invariant 0 <= ti && ti <= asm.texts.len()
+            invariant 0 <= total_insts && total_insts <= 1000000000
+            invariant 0 <= supported_insts && supported_insts <= total_insts
+        {
             let items = asm.texts[ti].items
             var ii = 0
-            while ii < len(items) {
+            while ii < items.len()
+                invariant 0 <= ii && ii <= items.len()
+                invariant 0 <= total_insts && total_insts <= 1000000000
+                invariant 0 <= supported_insts && supported_insts <= total_insts
+            {
                 let it = items[ii]
                 if it.kind == AsmItemKind.Inst {
                     let mn = it.inst.mnemonic
                     let base_mn = strip_mnemonic_suffixes(mn)
                     let fmt = it.inst.describe_form(arch)
-                    total_insts += 1
+                    if total_insts < 1000000000 { total_insts += 1 }
                     let spec = OpSpec.lookup(arch, mn)
                     if !seen_mn.contains(base_mn) {
                         seen_mn.insert(base_mn)
@@ -517,7 +826,7 @@ impl ScanFileReport {
                         unique_fmts.push(fmt)
                     }
                     if spec.supported {
-                        supported_insts += 1
+                        if supported_insts < total_insts { supported_insts += 1 }
                         if !supp_fmt_seen.contains(fmt) {
                             supp_fmt_seen.insert(fmt)
                             supp_fmts.push(fmt)
@@ -545,7 +854,7 @@ impl ScanFileReport {
             arch,
             parsed = true,
             translated,
-            text_count = len(asm.texts),
+            text_count = asm.texts.len(),
             total_insts,
             supported_insts,
             unique_mnemonics = unique_mns,
@@ -562,7 +871,10 @@ pure fn single_tailjump_target(td TextDecl) Option[(Text, Bool)] {
     var sym = ""
     var is_loc = false
     var i = 0
-    while i < len(td.items) {
+    while i < td.items.len()
+        invariant 0 <= i && i <= td.items.len()
+        invariant 0 <= count && count <= 2
+    {
         let it = td.items[i]
         if it.kind == AsmItemKind.Inst {
             let mn = it.inst.mnemonic
@@ -572,7 +884,7 @@ pure fn single_tailjump_target(td TextDecl) Option[(Text, Bool)] {
             }
             count += 1
             if count > 1 { return None }
-            if (mn == "B" || mn == "JMP") && len(it.inst.operands) == 1 {
+            if (mn == "B" || mn == "JMP") && it.inst.operands.len() == 1 {
                 let op = it.inst.operands[0]
                 if op.kind == OperandKind.SymRef {
                     sym = op.reg

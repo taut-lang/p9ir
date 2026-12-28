@@ -1,0 +1,605 @@
+// core/opt_kernels.taut — Direct-Production `@verify.checkfree` Decision Kernels (`OPT-06`, `OPT-10`, `DEF-295`, `DEF-296`)
+//
+// Zero-dependency pure arithmetic & boolean decision predicates invoked directly by `core/target_caps.taut`,
+// `core/kbc_facts_emit.taut`, and `core/kbc_emit.taut`. Every obligation exports directly via
+// `taut check core/opt_kernels.taut --export-lean4` with `0 sorry` and is re-checked by the Lean 4.36.0 kernel
+// (`tools/verify_lean4`) and locked by Marmot semantic token-hash pins (`verify/pins.txt` / `tools/check_pins`).
+
+import std.verify
+
+// Exact mirrors of `taut_kit.kova_sdk.FEAT_*` bit positions (verified equal in `p9ir_test.taut`).
+// lint_style:allow(S047)
+pub const P9_FEAT_FMA    Int = 1024        // 1 << 10
+pub const P9_FEAT_BMI1   Int = 2048        // 1 << 11 (`DEF-296` independent)
+pub const P9_FEAT_BMI2   Int = 2097152     // 1 << 21
+pub const P9_FEAT_POPCNT Int = 8589934592  // 1 << 33 (`DEF-296` independent)
+pub const P9_FEAT_LZCNT  Int = 17179869184 // 1 << 34 (`DEF-296` independent)
+
+/// Plan 9 ABI0 FP frame ceiling mirrored from `MAX_FP_OFFSET` (`core/ids.taut`).
+pub const P9_OPT_MAX_FP_OFFSET Int = 65536
+/// Go Plan 9 `NOSPLIT` single-frame stack-check omission ceiling (`StackLimit = 792` bytes).
+pub const P9_NOSPLIT_STACK_LIMIT Int = 792
+/// Maximum static `DATA`/`GLOBL` blob byte capacity mirrored from `MAX_DATA_SIZE`.
+pub const P9_OPT_MAX_DATA_BLOB Int = 1048576
+
+// =========================================================================
+// 1. `A-11 v2` `TargetCaps` (`OPT-06`, `DEF-295`, `DEF-296`) Kernels
+// =========================================================================
+
+/// Maps a closed x86-64 bitmanip/FMA operation class (`0=POPCNT, 1=BMI1/TZCNT, 2=LZCNT, 3=BMI2, 4=FMA`)
+/// to its exact Kova `FEAT_*` bitmask (`DEF-296` independent bits; `0` for unknown).
+@verify.checkfree
+pub pure fn p9_x64_bitmanip_req_feat_code(op_kind Int) Int
+    ensures result >= 0
+    ensures op_kind != 0 || result == P9_FEAT_POPCNT
+    ensures op_kind != 1 || result == P9_FEAT_BMI1
+    ensures op_kind != 2 || result == P9_FEAT_LZCNT
+    ensures op_kind != 3 || result == P9_FEAT_BMI2
+    ensures op_kind != 4 || result == P9_FEAT_FMA
+{
+    if op_kind == 0 {
+        P9_FEAT_POPCNT
+    } else if op_kind == 1 {
+        P9_FEAT_BMI1
+    } else if op_kind == 2 {
+        P9_FEAT_LZCNT
+    } else if op_kind == 3 {
+        P9_FEAT_BMI2
+    } else if op_kind == 4 {
+        P9_FEAT_FMA
+    } else {
+        0
+    }
+}
+
+/// `DEF-296` independent x86-64 native bitmanip gate:
+///   - `op_kind == 0` (`POPCNT`) depends ONLY on `has_popcnt`
+///   - `op_kind == 1` (`BMI1`/`TZCNT`) depends ONLY on `has_bmi1`
+///   - `op_kind == 2` (`LZCNT`) depends ONLY on `has_lzcnt`
+///   - any other `op_kind` fails closed (`false`).
+@verify.checkfree
+pub pure fn p9_caps_x64_bitmanip_native(
+    has_popcnt Bool,
+    has_bmi1 Bool,
+    has_lzcnt Bool,
+    op_kind Int,
+) Bool
+    ensures result == (
+    (op_kind == 0 && has_popcnt) || (op_kind == 1 && has_bmi1) || (op_kind == 2 && has_lzcnt)
+)
+{
+    (op_kind == 0 && has_popcnt) || (op_kind == 1 && has_bmi1) || (op_kind == 2 && has_lzcnt)
+}
+
+/// Decides whether `KirFuncBuilder` must emit a pure-BV legalized expansion instead of a native
+/// KIR bitmanip intrinsic (`clz`/`ctz`/`popcnt`/`bitrev`/`umulh`/`smulh`).
+@verify.checkfree
+pub pure fn p9_caps_should_expand_bitmanip(
+    expand_non_tv Bool,
+    respect_target_caps Bool,
+    has_hw Bool,
+) Bool
+    ensures result == (expand_non_tv || (respect_target_caps && !has_hw))
+{
+    expand_non_tv || (respect_target_caps && !has_hw)
+}
+
+/// `DEF-295` 4-way IEEE-754 `FpContractMode` contraction gate:
+///   - `0 = StrictSingleRoundingFma` -> NEVER authorizes contraction (`false`)
+///   - `1 = ContractAllowed`         -> authorizes contraction iff `has_hw_fma`
+///   - `2 = FiniteOnly`              -> NEVER authorizes contraction (`false`)
+///   - `3 = ErrorBound`              -> NEVER authorizes contraction (`false`)
+@verify.checkfree
+pub pure fn p9_caps_fma_contraction_allowed(mode_tag Int, has_hw_fma Bool) Bool
+    requires mode_tag >= 0 && mode_tag <= 3
+    ensures result == (mode_tag == 1 && has_hw_fma)
+{
+    mode_tag == 1 && has_hw_fma
+}
+
+/// `DEF-295` single-rounding predicate: returns `true` iff `mode_tag == 0` (`StrictSingleRoundingFma`).
+@verify.checkfree
+pub pure fn p9_caps_fma_requires_single_rounding(mode_tag Int) Bool
+    requires mode_tag >= 0 && mode_tag <= 3
+    ensures result == (mode_tag == 0)
+{
+    mode_tag == 0
+}
+
+/// 3-axis capability-implies-lowering selector (`0 = Native`, `1 = LegalizeKir`, `2 = RejectUnsupported`).
+@verify.checkfree
+@verify.lean("proofs/lean4/P9IrMetatheory.lean#p9_select_lowering_path_native_iff")
+pub pure fn p9_caps_select_lowering_path(
+    has_isa_feat Bool,
+    has_backend_path Bool,
+    kir_legalizable Bool,
+) Int
+    ensures result >= 0 && result <= 2
+    ensures (result == 0) == (has_isa_feat && has_backend_path)
+    ensures result == (if has_isa_feat && has_backend_path { 0 } else if kir_legalizable { 1 } else { 2 })
+{
+    if has_isa_feat && has_backend_path {
+        0
+    } else if kir_legalizable {
+        1
+    } else {
+        2
+    }
+}
+
+// =========================================================================
+// 2. `.kbc` v2 Proof-Carrying `FACT` Synthesis (`OPT-10`) Kernels
+// =========================================================================
+
+/// Exact upper bound of a zero-extended narrow integer (`i1`/`i8`/`i16`/`i32` -> `i64`), or `-1`.
+@verify.checkfree
+pub pure fn p9_zext_range_hi(src_ty_tag Int) Int
+    ensures result == -1 || result == 1 || result == 255 || result == 65535 || result == 4294967295 // lint_style:allow(S011)
+{
+    if src_ty_tag == 1 {
+        1
+    } else if src_ty_tag == 2 {
+        255
+    } else if src_ty_tag == 3 {
+        65535
+    } else if src_ty_tag == 4 {
+        4294967295
+    } else {
+        -1
+    }
+}
+
+/// Exact signed lower bound of a sign-extended narrow integer (`i8`/`i16`/`i32` -> `i64`), or `1` (sentinel).
+@verify.checkfree
+pub pure fn p9_sext_range_lo(src_ty_tag Int) Int
+    ensures result == 1 || result == -128 || result == -32768 || result == -2147483648 // lint_style:allow(S011)
+{
+    if src_ty_tag == 2 {
+        -128
+    } else if src_ty_tag == 3 {
+        -32768
+    } else if src_ty_tag == 4 {
+        -2147483648
+    } else {
+        1
+    }
+}
+
+/// Exact signed upper bound of a sign-extended narrow integer (`i8`/`i16`/`i32` -> `i64`), or `0` (sentinel).
+@verify.checkfree
+pub pure fn p9_sext_range_hi(src_ty_tag Int) Int
+    ensures result == 0 || result == 127 || result == 32767 || result == 2147483647 // lint_style:allow(S011)
+{
+    if src_ty_tag == 2 {
+        127
+    } else if src_ty_tag == 3 {
+        32767
+    } else if src_ty_tag == 4 {
+        2147483647
+    } else {
+        0
+    }
+}
+
+/// Returns `true` iff non-negative constant bitmask `mask` soundly certifies `IntRange [0, mask]`
+/// for `(x & mask)` in signed 64-bit arithmetic (covers shift masks `31`/`63`, byte/word/u32 masks).
+@verify.checkfree
+pub pure fn p9_and_mask_range_valid(mask Int) Bool
+    ensures result == (mask >= 0 && mask <= 4294967295)
+{
+    mask >= 0 && mask <= 4294967295
+}
+
+/// Returns `true` iff Plan 9 FP/SP offset `off` is within the verified frame envelope `[0, P9_OPT_MAX_FP_OFFSET]`.
+@verify.checkfree
+pub pure fn p9_fp_offset_fact_valid(off Int) Bool
+    ensures result == (off >= 0 && off <= P9_OPT_MAX_FP_OFFSET)
+{
+    off >= 0 && off <= P9_OPT_MAX_FP_OFFSET
+}
+
+/// Returns `true` iff integer range `[lo, hi]` strictly excludes zero (`0` cannot lie in `[lo, hi]`).
+@verify.checkfree
+pub pure fn p9_nonzero_range_valid(lo Int, hi Int) Bool
+    ensures result == (lo <= hi && (lo >= 1 || hi <= -1))
+{
+    lo <= hi && (lo >= 1 || hi <= -1)
+}
+
+/// Returns `true` iff distinct hoisted stack-slot region IDs `(r0, r1)` form a valid `DisjointRegion` pair.
+@verify.checkfree
+pub pure fn p9_disjoint_slot_pair_valid(r0 Int, r1 Int) Bool
+    ensures result == (r0 >= 0 && r1 >= 0 && r0 != r1)
+{
+    r0 >= 0 && r1 >= 0 && r0 != r1
+}
+
+/// Returns `true` iff two signed 64-bit operands bounded inside `[-2^31, 2^31 - 1]` cannot overflow
+/// signed 64-bit addition or subtraction (`NoSignedOverflow`).
+@verify.checkfree
+pub pure fn p9_narrow_i32_add_sub_no_signed_overflow(lo Int, hi Int) Bool
+    ensures result == (lo >= -2147483648 && hi <= 2147483647 && lo <= hi)
+{
+    lo >= -2147483648 && hi <= 2147483647 && lo <= hi
+}
+
+/// Version negotiation compatibility invariant for default `.kbc` v1 vs opt-in `.kbc` v2 `FACT`.
+@verify.checkfree
+@verify.lean("proofs/lean4/P9IrMetatheory.lean#p9_kbc_emit_v1_v2_disjoint")
+pub pure fn p9_kbc_emit_version_valid(emit_facts Bool, ver Int, flags Int) Bool
+    ensures result == (
+    if emit_facts {
+        ver == 2 && flags >= 0 && flags <= 255 && ((((flags / 32) % 2) == 0) || ((flags % 2) == 1))
+    } else {
+        ver == 1 && flags >= 0 && flags <= 127 && ((flags / 128) % 2) == 0
+        && ((((flags / 32) % 2) == 0) || ((flags % 2) == 1))
+    }
+)
+{
+    if emit_facts {
+        ver == 2 && flags >= 0 && flags <= 255 && ((((flags / 32) % 2) == 0) || ((flags % 2) == 1))
+    } else {
+        ver == 1 && flags >= 0 && flags <= 127 && ((flags / 128) % 2) == 0
+            && ((((flags / 32) % 2) == 0) || ((flags % 2) == 1))
+    }
+}
+
+// =========================================================================
+// 3. Plan 9 Frame (`NOSPLIT`/`NOFRAME`), `DATA`/`GLOBL`, Vector & Extended `FACT` Kernels
+// =========================================================================
+
+/// Go runtime `NOSPLIT` stack-check omission precondition: frame bytes in `[0, 792]`.
+@verify.checkfree
+pub pure fn p9_nosplit_frame_ok(frame_bytes Int) Bool
+    ensures result == (frame_bytes >= 0 && frame_bytes <= P9_NOSPLIT_STACK_LIMIT)
+{
+    frame_bytes >= 0 && frame_bytes <= P9_NOSPLIT_STACK_LIMIT
+}
+
+/// Go Plan 9 `NOFRAME` precondition: requires zero local frame and a leaf routine (no `CALL`).
+@verify.checkfree
+pub pure fn p9_noframe_valid(frame_bytes Int, is_leaf Bool) Bool
+    ensures result == (frame_bytes == 0 && is_leaf)
+{
+    frame_bytes == 0 && is_leaf
+}
+
+/// Pairwise non-overlapping `DATA` initialization span check within `P9_OPT_MAX_DATA_BLOB`.
+@verify.checkfree
+pub pure fn p9_data_spans_disjoint(o1 Int, w1 Int, o2 Int, w2 Int) Bool
+    requires o1 >= 0 && o1 <= P9_OPT_MAX_DATA_BLOB && w1 >= 1 && w1 <= 16
+    requires o2 >= 0 && o2 <= P9_OPT_MAX_DATA_BLOB && w2 >= 1 && w2 <= 16
+    ensures result == (o1 + w1 <= o2 || o2 + w2 <= o1)
+{
+    o1 + w1 <= o2 || o2 + w2 <= o1
+}
+
+/// `DATA` write envelope containment check against declared `GLOBL` symbol byte size.
+@verify.checkfree
+pub pure fn p9_data_within_globl(off Int, width Int, globl_size Int) Bool
+    requires off >= 0 && off <= P9_OPT_MAX_DATA_BLOB
+    requires width >= 1 && width <= 16
+    requires globl_size >= 1 && globl_size <= P9_OPT_MAX_DATA_BLOB
+    ensures result == (off + width <= globl_size)
+{
+    off + width <= globl_size
+}
+
+/// `.kbc` v2 `NonNull` address fact check: positive base + non-negative FP offset is strictly `>= 1`.
+@verify.checkfree
+pub pure fn p9_nonnull_slot_addr_valid(base Int, off Int) Bool
+    ensures result == (base >= 1 && base <= 1000000000 && off >= 0 && off <= P9_OPT_MAX_FP_OFFSET)
+{
+    base >= 1 && base <= 1000000000 && off >= 0 && off <= P9_OPT_MAX_FP_OFFSET
+}
+
+/// `.kbc` v2 `Aligned` fact power-of-2 validity check (`1, 2, 4, ..., 4096`).
+@verify.checkfree
+pub pure fn p9_aligned_fact_valid(align Int) Bool
+    ensures result == (
+    // lint_style:allow(S011)
+    align == 1 || align == 2 || align == 4 || align == 8 || align == 16 || align == 32
+    || align == 64 || align == 128 || align == 256 || align == 512 || align == 1024
+    || align == 2048 || align == 4096 // lint_style:allow(S011)
+)
+{
+    // lint_style:allow(S011)
+    align == 1 || align == 2 || align == 4 || align == 8 || align == 16 || align == 32
+        || align == 64 || align == 128 || align == 256 || align == 512 || align == 1024
+        || align == 2048 || align == 4096 // lint_style:allow(S011)
+}
+
+/// Exact inclusive upper bound of hardware bit-count intrinsics (`clz`/`ctz`/`popcnt`) for 32/64-bit widths.
+@verify.checkfree
+pub pure fn p9_bitcount_range_hi(bit_width Int) Int
+    ensures result == -1 || result == 32 || result == 64 // lint_style:allow(S011)
+    ensures bit_width != 32 || result == 32
+    ensures bit_width != 64 || result == 64
+{
+    if bit_width == 32 {
+        32
+    } else if bit_width == 64 {
+        64
+    } else {
+        -1
+    }
+}
+
+/// Poison-free shift-count range predicate for 32-bit (`[0, 31]`) and 64-bit (`[0, 63]`) KIR shifts.
+@verify.checkfree
+pub pure fn p9_shift_range_valid(bit_width Int, sh Int) Bool
+    ensures result == ((bit_width == 32 && sh >= 0 && sh <= 31) || (bit_width == 64 && sh >= 0 && sh <= 63))
+{
+    (bit_width == 32 && sh >= 0 && sh <= 31) || (bit_width == 64 && sh >= 0 && sh <= 63)
+}
+
+/// Exact lane count for legal SIMD/vector geometries (`128`/`256`/`512`-bit × `8`/`16`/`32`/`64`-bit lanes; `0` otherwise).
+@verify.checkfree
+pub pure fn p9_vec_lane_count(vec_bits Int, lane_bits Int) Int
+    ensures result >= 0 && result <= 64
+    ensures vec_bits != 128 || lane_bits != 8 || result == 16
+    ensures vec_bits != 256 || lane_bits != 32 || result == 8
+    ensures vec_bits != 512 || lane_bits != 64 || result == 8
+{
+    if vec_bits == 128 {
+        if lane_bits == 8 { 16 } else if lane_bits == 16 { 8 } else if lane_bits == 32 { 4 } else if lane_bits == 64 { 2 } else { 0 }
+    } else if vec_bits == 256 {
+        if lane_bits == 8 { 32 } else if lane_bits == 16 { 16 } else if lane_bits == 32 { 8 } else if lane_bits == 64 { 4 } else { 0 }
+    } else if vec_bits == 512 {
+        if lane_bits == 8 { 64 } else if lane_bits == 16 { 32 } else if lane_bits == 32 { 16 } else if lane_bits == 64 { 8 } else { 0 }
+    } else {
+        0
+    }
+}
+
+/// Plan 9 operand-order destination index (`nops - 1` for legal 2..=6-operand instructions, `-1` otherwise).
+@verify.checkfree
+pub pure fn p9_plan9_dst_operand_idx(nops Int) Int
+    ensures result >= -1 && result <= 5
+    ensures nops < 2 || nops > 6 || result == nops - 1
+{
+    if nops >= 2 && nops <= 6 { nops - 1 } else { -1 }
+}
+
+/// Certifies that a non-negative 32-bit zero-extended value fits in `[0, 2^32 - 1]` (upper 32 bits zero).
+@verify.checkfree
+pub pure fn p9_zext32_upper_zero(v Int) Bool
+    ensures result == (v >= 0 && v <= 4294967295)
+{
+    v >= 0 && v <= 4294967295
+}
+
+/// Certifies that two narrow signed 32-bit intervals `[lo1, hi1]` and `[lo2, hi2]` cannot overflow 64-bit signed add/sub.
+@verify.checkfree
+pub pure fn p9_int_range_add_nsw_valid(lo1 Int, hi1 Int, lo2 Int, hi2 Int) Bool
+    ensures result == (
+    lo1 <= hi1 && lo2 <= hi2 && lo1 >= -2147483648 && hi1 <= 2147483647 && lo2 >= -2147483648 && hi2 <= 2147483647
+)
+{
+    lo1 <= hi1 && lo2 <= hi2 && lo1 >= -2147483648 && hi1 <= 2147483647 && lo2 >= -2147483648 && hi2 <= 2147483647
+}
+
+// =========================================================================
+// 4. Multi-Arch Raw Machine-Code Decode Bitfield Kernels (`arch/{arm64,amd64,arm}`)
+// =========================================================================
+
+/// AArch64 5-bit register operand field validity (`0..31`, covering `R0..R30` + `ZR`/`SP`).
+@verify.checkfree
+pub pure fn p9_arm64_reg5_valid(r Int) Bool
+    ensures result == (r >= 0 && r <= 31)
+{
+    r >= 0 && r <= 31
+}
+
+/// AArch64 12-bit unsigned immediate field validity (`0..4095`).
+@verify.checkfree
+pub pure fn p9_arm64_imm12_valid(imm Int) Bool
+    ensures result == (imm >= 0 && imm <= 4095)
+{
+    imm >= 0 && imm <= 4095
+}
+
+/// x86-64 ModRM + REX 4-bit register index combination (`reg_lo + rex_r * 8`, range `0..15`).
+@verify.checkfree
+pub pure fn p9_x86_modrm_reg(reg_lo Int, rex_r Int) Int
+    requires reg_lo >= 0 && reg_lo <= 7
+    requires rex_r == 0 || rex_r == 1
+    ensures result >= 0 && result <= 15
+    ensures (rex_r == 0) == (result <= 7)
+{
+    reg_lo + rex_r * 8
+}
+
+/// x86-64 EVEX 5-bit vector register index combination (`reg_lo + rex_r * 8 + evex_rp * 16`, range `0..31`).
+@verify.checkfree
+pub pure fn p9_x86_evex_reg(reg_lo Int, rex_r Int, evex_rp Int) Int
+    requires reg_lo >= 0 && reg_lo <= 7
+    requires rex_r == 0 || rex_r == 1
+    requires evex_rp == 0 || evex_rp == 1
+    ensures result >= 0 && result <= 31
+    ensures (evex_rp == 0) == (result <= 15)
+{
+    reg_lo + rex_r * 8 + evex_rp * 16
+}
+
+/// Coalesced raw machine-code byte stream length guard (`1..=1048576` bytes).
+@verify.checkfree
+pub pure fn p9_raw_byte_stream_len_valid(n Int) Bool
+    ensures result == (n >= 1 && n <= P9_OPT_MAX_DATA_BLOB)
+{
+    n >= 1 && n <= P9_OPT_MAX_DATA_BLOB
+}
+
+/// ARM32 4-bit register operand field validity (`0..15`, covering `R0..R15`).
+@verify.checkfree
+pub pure fn p9_arm32_reg4_valid(r Int) Bool
+    ensures result == (r >= 0 && r <= 15)
+{
+    r >= 0 && r <= 15
+}
+
+// =========================================================================
+// 5. Plan 9 ABI, 5-Arch Register-File & Clamped Stack-Frame Safety Kernels
+// =========================================================================
+
+/// Exact clamped local virtual-SP buffer byte size used across all 5 Plan 9 backends.
+/// Prevents signed overflow on adversarial `TEXT $huge` frames while guaranteeing `[129, 1048704]`.
+@verify.checkfree
+pub pure fn p9_clamped_local_frame_bytes(frame_size Int) Int
+    ensures result >= 129 && result <= 1048704
+    ensures frame_size > 0 || result == 256
+{
+    let clamped = if frame_size > P9_OPT_MAX_DATA_BLOB {
+        P9_OPT_MAX_DATA_BLOB
+    } else if frame_size > 0 {
+        frame_size
+    } else {
+        0
+    }
+    if clamped > 0 { clamped + 128 } else { 256 }
+}
+
+/// Exact per-architecture GPR/local slot table size (`0=arm64:31, 1=amd64:16, 2=riscv64:32, 3=arm32:16, 4=wasm:41`).
+@verify.checkfree
+pub pure fn p9_arch_gpr_slot_count(arch_tag Int) Int
+    ensures result >= 0 && result <= 41
+    ensures arch_tag != 0 || result == 31
+    ensures arch_tag != 1 || result == 16
+    ensures arch_tag != 2 || result == 32
+    ensures arch_tag != 4 || result == 41
+{
+    if arch_tag == 0 {
+        31
+    } else if arch_tag == 1 {
+        16
+    } else if arch_tag == 2 {
+        32
+    } else if arch_tag == 3 {
+        16
+    } else if arch_tag == 4 {
+        41
+    } else {
+        0
+    }
+}
+
+/// WebAssembly structured control-flow nesting depth ceiling (`0..=1048576`).
+@verify.checkfree
+pub pure fn p9_wasm_ctrl_depth_valid(depth Int) Bool
+    ensures result == (depth >= 0 && depth <= P9_OPT_MAX_DATA_BLOB)
+{
+    depth >= 0 && depth <= P9_OPT_MAX_DATA_BLOB
+}
+
+/// WebAssembly virtual value-stack push precondition (`0 <= vsp < 64`).
+@verify.checkfree
+pub pure fn p9_wasm_vsp_push_safe(vsp Int) Bool
+    ensures result == (vsp >= 0 && vsp < 64)
+{
+    vsp >= 0 && vsp < 64
+}
+
+/// x87 8-entry circular FP stack index validity (`0..=7`).
+@verify.checkfree
+pub pure fn p9_x87_stack_idx_valid(idx Int) Bool
+    ensures result == (idx >= 0 && idx <= 7)
+{
+    idx >= 0 && idx <= 7
+}
+
+/// ARM64 SVE predicate slot index validity (`P0..P15`, `0..=15`).
+@verify.checkfree
+pub pure fn p9_sve_pred_slot_valid(idx Int) Bool
+    ensures result == (idx >= 0 && idx <= 15)
+{
+    idx >= 0 && idx <= 15
+}
+
+/// AMD64 `Vec8` 64-bit lane index validity (`0..=7`, covering up to 512-bit ZMM registers).
+@verify.checkfree
+pub pure fn p9_vec8_lane_idx_valid(idx Int) Bool
+    ensures result == (idx >= 0 && idx <= 7)
+{
+    idx >= 0 && idx <= 7
+}
+
+// =========================================================================
+// 6. Relocation, Object-Layout & Darwin `libc_*` SysV Argument Kernels
+// =========================================================================
+
+/// Certifies a 4-byte or 8-byte relocation site `[off, off + width)` lies strictly inside a blob of `blob_size`.
+@verify.checkfree
+pub pure fn p9_reloc_within_blob(off Int, width Int, blob_size Int) Bool
+    requires off >= 0 && off <= P9_OPT_MAX_DATA_BLOB
+    requires width == 4 || width == 8
+    requires blob_size >= 1 && blob_size <= P9_OPT_MAX_DATA_BLOB
+    ensures result == (off + width <= blob_size)
+{
+    off + width <= blob_size
+}
+
+/// Certifies two relocation sites `[o1, o1 + w1)` and `[o2, o2 + w2)` are pairwise disjoint.
+@verify.checkfree
+pub pure fn p9_relocs_disjoint(o1 Int, w1 Int, o2 Int, w2 Int) Bool
+    requires o1 >= 0 && o1 <= P9_OPT_MAX_DATA_BLOB && (w1 == 4 || w1 == 8)
+    requires o2 >= 0 && o2 <= P9_OPT_MAX_DATA_BLOB && (w2 == 4 || w2 == 8)
+    ensures result == (o1 + w1 <= o2 || o2 + w2 <= o1)
+{
+    o1 + w1 <= o2 || o2 + w2 <= o1
+}
+
+/// SysV AMD64 integer register-argument count bound (`0..=6`: DI, SI, DX, CX, R8, R9).
+@verify.checkfree
+pub pure fn p9_sysv_arg_count_valid(nargs Int) Bool
+    ensures result == (nargs >= 0 && nargs <= 6)
+{
+    nargs >= 0 && nargs <= 6
+}
+
+// =========================================================================
+// 7. IEEE-754 Bit-Exact FP Classification & Comparison-Flag Kernels
+// =========================================================================
+
+/// IEEE-754 binary64 biased 11-bit exponent finiteness predicate (`exp11 <= 2046`, rejecting Inf & NaN).
+@verify.checkfree
+pub pure fn p9_f64_exp_is_finite(exp11 Int) Bool
+    requires exp11 >= 0 && exp11 <= 2047
+    ensures result == (exp11 <= 2046)
+{
+    exp11 <= 2046
+}
+
+/// IEEE-754 binary64 NaN field classifier (`exp11 == 2047 && mant_nonzero`).
+@verify.checkfree
+pub pure fn p9_f64_is_nan_fields(exp11 Int, mant_nonzero Bool) Bool
+    requires exp11 >= 0 && exp11 <= 2047
+    ensures result == (exp11 == 2047 && mant_nonzero)
+{
+    exp11 == 2047 && mant_nonzero
+}
+
+/// IEEE-754 binary64 Infinity field classifier (`exp11 == 2047 && !mant_nonzero`).
+@verify.checkfree
+pub pure fn p9_f64_is_inf_fields(exp11 Int, mant_nonzero Bool) Bool
+    requires exp11 >= 0 && exp11 <= 2047
+    ensures result == (exp11 == 2047 && !mant_nonzero)
+{
+    exp11 == 2047 && !mant_nonzero
+}
+
+/// IEEE-754 binary32 biased 8-bit exponent finiteness predicate (`exp8 <= 254`, rejecting Inf & NaN).
+@verify.checkfree
+pub pure fn p9_f32_exp_is_finite(exp8 Int) Bool
+    requires exp8 >= 0 && exp8 <= 255
+    ensures result == (exp8 <= 254)
+{
+    exp8 <= 254
+}
+
+/// 4-bit architectural FP comparison flag encoding validity (`0..=15`, covering ARM64 NZCV and x86 UCOMISD codes).
+@verify.checkfree
+pub pure fn p9_f64_cmp_flags_valid(code Int) Bool
+    ensures result == (code >= 0 && code <= 15)
+{
+    code >= 0 && code <= 15
+}

@@ -1,0 +1,353 @@
+// arch/amd64/lower_amd64_crypto.taut — AMD64/386 AVX-512 Ternlog/Compress/GFNI & Hardware Crypto Lowerer
+//
+// Domain-cohesive crypto, GFNI, PCMPESTRI, CRC32 & AVX-512 ternlog/compress lowerer split from `lower_amd64_avx.taut`.
+
+import core.*
+
+impl Amd64Lower {
+    // Exact 3-input Boolean truth-table evaluation for `VPTERNLOGD`/`VPTERNLOGQ`!
+    fn vpternlog64(inout self, a KirValId, b KirValId, c KirValId, imm8 Int) KirValId
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
+        let na = self.fb.not_i64(a)
+        let nb = self.fb.not_i64(b)
+        let nc = self.fb.not_i64(c)
+        var acc = self.fb.const_i64(0)
+        var has_any = false
+        var k = 0
+        while k < 8
+            invariant 0 <= k && k <= 8
+            invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+            && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        {
+            if ((imm8 >> k) & 1) != 0 {
+                let ta = if (k & 4) != 0 { a } else { na }
+                let tb = if (k & 2) != 0 { b } else { nb }
+                let tc = if (k & 1) != 0 { c } else { nc }
+                let v_e2 = self.fb.and_i64(ta, tb)
+                let term = self.fb.and_i64(v_e2, tc)
+                acc = if has_any { self.fb.or_i64(acc, term) } else { term }
+                has_any = true
+            }
+            k += 1
+        }
+        acc
+    }
+
+    // Compact 128-bit crypto helper call: `sym(dst_ptr, args...) -> void`
+    fn emit_x86_crypto_call(
+        inout self,
+        sym Text,
+        args List[KirValId],
+        dst Operand,
+        nq Int,
+        inout mb KirModuleBuilder,
+        line LineNo,
+        mn Text
+    ) Result[Bool, P9Error]
+        requires 1 <= nq && nq <= 8
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
+        let scratch = self.fb.alloc_slot(nq * 8, 8)
+        let dst_i64 = self.fb.slot_to_i64(scratch)
+        var cargs List[KirValId] = [dst_i64]
+        var ptys List[KirTy] = [KirTy.I64]
+        var i = 0
+        while i < args.len()
+            invariant 0 <= i && i <= args.len()
+        {
+            cargs.push(args[i])
+            ptys.push(KirTy.I64)
+            i += 1
+        }
+        mb.add_extern(KirExternDecl { name = sym, param_tys = ptys, ret_tys = [], cc = "c", is_variadic = false })
+        discard self.fb.emit_call(KirTy.Void, sym, cargs)
+        var res List[KirValId] = []
+        var q = 0
+        while q < nq
+            invariant 0 <= q && q <= nq
+            invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+            && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        {
+            let p = self.fb.ptr_add_imm(scratch, q * 8)
+            res.push(self.fb.load_mem_ptr(p, 8, false))
+            q += 1
+        }
+        self.write_vec_qwords(dst, res, true, line, mn)
+    }
+
+    fn lower_amd64_crypto(inout self, ins AsmInst, inout mb KirModuleBuilder) Result[Bool, P9Error]
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
+        let mn = ins.mnemonic
+        let ops = ins.operands
+        let nops = ops.len()
+        let line = ins.line
+
+        // ---- 1. Go 1.26 AVX-512 & GFNI Instructions (100% Inline Bit-Exact!) ----
+        if mn == "VPTERNLOGD" || mn == "VPTERNLOGQ" {
+            // Plan 9: `VPTERNLOG{D,Q} $imm8, src2, src1, dst` -> `dst = LUT(imm8, dst, src1, src2)`!
+            if nops != 4 {
+                return Err(P9Error.lower(self.ctx.file_name, line, mn, "VPTERNLOG requires $imm8, s2, s1, dst"))
+            }
+            let imm8 = ops[0].imm & 255
+            let nq = amd64_vec_qwords(ops[3].reg)
+            let s2 = self.read_vec_qwords(ops[1], nq, line, mn)?
+            let s1 = self.read_vec_qwords(ops[2], nq, line, mn)?
+            let d = self.read_vec_qwords(ops[3], nq, line, mn)?
+            var out List[KirValId] = []
+            var q = 0
+            while q < nq
+                invariant 0 <= q && q <= nq
+                invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+            {
+                out.push(self.vpternlog64(d.get(q), s1.get(q), s2.get(q), imm8))
+                q += 1
+            }
+            return self.write_vec_qwords(ops[3], out, true, line, mn)
+        }
+        if mn == "VPCMPUQ" {
+            // Plan 9: `VPCMPUQ $imm8, src2, src1, kdst` (8x64b unsigned compare -> opmask K!)
+            if nops != 4 {
+                return Err(P9Error.lower(self.ctx.file_name, line, mn, "VPCMPUQ requires $imm, s2, s1, kdst"))
+            }
+            let nq = amd64_vec_qwords(ops[2].reg)
+            let s2 = self.read_vec_qwords(ops[1], nq, line, mn)?
+            let s1 = self.read_vec_qwords(ops[2], nq, line, mn)?
+            let pred = match ops[0].imm & 7 {
+                0 => "eq", 1 => "ult", 2 => "ule", 4 => "ne", 5 => "uge", 6 => "ugt", _ => "eq"
+            }
+            var mask = self.fb.const_i64(0)
+            var q = 0
+            while q < nq
+                invariant 0 <= q && q <= nq
+                invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+            {
+                let bit = self.fb.icmp_i64(pred, s1.get(q), s2.get(q))
+                let v_e122 = self.fb.shl_i64_imm(bit, q)
+                mask = self.fb.or_i64(mask, v_e122)
+                q += 1
+            }
+            self.write_k_reg(ops[3].reg, mask)
+            return Ok(true)
+        }
+        if mn == "VPCOMPRESSQ" {
+            // Plan 9: `VPCOMPRESSQ src, kmask, dst`
+            if nops != 3 {
+                return Err(P9Error.lower(self.ctx.file_name, line, mn, "VPCOMPRESSQ requires src, kmask, dst"))
+            }
+            let nq = amd64_vec_qwords(ops[0].reg)
+            let s = self.read_vec_qwords(ops[0], nq, line, mn)?
+            let km = self.read_k_reg(ops[1].reg)
+            let scratch = self.fb.alloc_slot(nq * 8, 8)
+            let ptr_sl = self.fb.alloc_slot(8, 8)
+            let v_e123 = self.fb.slot_to_i64(scratch)
+            self.fb.store_slot_i64(ptr_sl, v_e123)
+            let c1 = self.fb.const_i64(1)
+            let c8 = self.fb.const_i64(8)
+            let z0 = self.fb.const_i64(0)
+            var q = 0
+            while q < nq
+                invariant 0 <= q && q <= nq
+                invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+            {
+                let p = self.fb.load_slot_i64(ptr_sl)
+                let v_e124 = self.fb.lshr_i64_imm(km, q)
+                let bit = self.fb.and_i64(v_e124, c1)
+                let active = self.fb.icmp("ne", bit, z0)
+                let t_bb = self.fb.new_block("vcomp_w")
+                let m_bb = self.fb.new_block("vcomp_m")
+                self.fb.emit_br(active, t_bb, m_bb)
+                self.fb.switch_to(t_bb)
+                self.fb.store_mem_i64(p, s.get(q), 8)
+                let v_e125 = self.fb.add_i64(p, c8)
+                self.fb.store_slot_i64(ptr_sl, v_e125)
+                self.fb.emit_jmp(m_bb)
+                self.fb.switch_to(m_bb)
+                q += 1
+            }
+            if ops[2].kind == OperandKind.Reg && Amd64VecId.parse(ops[2].reg).is_valid() {
+                var out List[KirValId] = []
+                q = 0
+                while q < nq
+                    invariant 0 <= q && q <= nq
+                    invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                    && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+                {
+                    let v_e126 = self.fb.ptr_add_imm(scratch, q * 8)
+                    out.push(self.fb.load_mem_ptr(v_e126, 8, false))
+                    q += 1
+                }
+                return self.write_vec_qwords(ops[2], out, true, line, mn)
+            }
+            let dst_addr = self.eval_mem_addr(ops[2], line, mn)?
+            let scratch_i64 = self.fb.slot_to_i64(scratch)
+            let v_e127 = self.fb.load_slot_i64(ptr_sl)
+            let written = self.fb.sub_i64(v_e127, scratch_i64)
+            self.fb.emit_memcpy(dst_addr, scratch_i64, written)
+            return Ok(true)
+        }
+        if mn == "VPOPCNTB" {
+            if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "VPOPCNTB requires src, dst")) }
+            let nq = amd64_vec_qwords(ops[1].reg)
+            let s = self.read_vec_qwords(ops[0], nq, line, mn)?
+            let m8 = self.fb.const_i64(255)
+            var out List[KirValId] = []
+            var q = 0
+            while q < nq
+                invariant 0 <= q && q <= nq
+                invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+            {
+                var acc = self.fb.const_i64(0)
+                var bi = 0
+                while bi < 8
+                    invariant 0 <= bi && bi <= 8
+                    invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                    && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+                {
+                    let v_e128 = self.fb.lshr_i64_imm(s.get(q), bi * 8)
+                    let b = self.fb.and_i64(v_e128, m8)
+                    let pc = self.fb.popcnt64(b)
+                    let v_e129 = self.fb.shl_i64_imm(pc, bi * 8)
+                    acc = self.fb.or_i64(acc, v_e129)
+                    bi += 1
+                }
+                out.push(acc)
+                q += 1
+            }
+            return self.write_vec_qwords(ops[1], out, true, line, mn)
+        }
+        if mn.match("VPERMB" | "VPERMB.Z" | "VPERMI2B" | "VPERMI2B.Z" | "VGF2P8AFFINEQB") {
+            if nops < 2 {
+                return Err(P9Error.lower(self.ctx.file_name, line, mn, f"{mn} requires at least 2 operands"))
+            }
+            let dst = ops[nops - 1]
+            let nq = amd64_vec_qwords(dst.reg)
+            var args List[KirValId] = []
+            var oi = 0
+            while oi < nops
+                invariant 0 <= oi && oi <= nops
+                invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+            {
+                let op = ops[oi]
+                if op.kind == OperandKind.Imm {
+                    args.push(self.fb.const_i64(op.imm))
+                } else if op.kind == OperandKind.Reg && Amd64KRegId.parse(op.reg).is_valid() {
+                    args.push(self.read_k_reg(op.reg))
+                } else {
+                    let vs = self.read_vec_qwords(op, nq, line, mn)?
+                    var q = 0
+                    while q < nq
+                        invariant 0 <= q && q <= nq
+                        invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+                    {
+                        args.push(vs.get(q))
+                        q += 1
+                    }
+                }
+                oi += 1
+            }
+            let clean_sym = if mn.ends_with(".Z") { f"__p9ir_x86_{mn[0..mn.len() - 2]}_z" } else { f"__p9ir_x86_{mn}" }
+            return self.emit_x86_crypto_call(clean_sym, args, dst, nq, mb, line, mn)
+        }
+
+        // ---- 2. Hardware Crypto, PCLMUL, PCMPESTRI & CRC32 ----
+        if mn == "PCMPESTRI" {
+            if nops != 3 {
+                return Err(P9Error.lower(self.ctx.file_name, line, mn, "PCMPESTRI requires $imm, src, dst"))
+            }
+            let ax = self.read_gpr_idx(0, 4, false)
+            let dx = self.read_gpr_idx(2, 4, false)
+            let s0 = self.read_vec_qwords(ops[1], 2, line, mn)?
+            let s1 = self.read_vec_qwords(ops[2], 2, line, mn)?
+            mb.add_extern(KirExternDecl {
+                    name = "__p9ir_x86_pcmpestri",
+                    param_tys = [KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64],
+                    ret_tys = [KirTy.I64],
+                    cc = "c",
+                    is_variadic = false,
+            })
+            let v_e130 = self.fb.const_i64(ops[0].imm)
+            let idx = self.fb.emit_call(
+                KirTy.I64,
+                "__p9ir_x86_pcmpestri",
+                [v_e130, ax, dx, s0.q0, s0.q1, s1.q0, s1.q1]
+            )
+            self.write_gpr_idx(1, 4, false, idx)
+            let v_e131 = self.fb.const_i64(16)
+            let v_e132 = self.fb.icmp_i64("ult", idx, v_e131)
+            self.fb.store_slot_i64(self.sys.flag_cf, v_e132)
+            return Ok(true)
+        }
+        if mn.match(
+            "AESENC" | "AESENCLAST" | "AESDEC" | "AESDECLAST" | "AESIMC" | "AESKEYGENASSIST"
+            | "PCLMULQDQ" | "VPCLMULQDQ" | "SHA1MSG1" | "SHA1MSG2" | "SHA1NEXTE" | "SHA1RNDS4"
+            | "SHA256MSG1" | "SHA256MSG2" | "SHA256RNDS2"
+        ) {
+            if nops < 2 {
+                return Err(P9Error.lower(self.ctx.file_name, line, mn, f"{mn} requires at least 2 operands"))
+            }
+            let dst = ops[nops - 1]
+            let nq = amd64_op_vec_qwords(dst)
+            var args List[KirValId] = []
+            var oi = 0
+            while oi < nops
+                invariant 0 <= oi && oi <= nops
+                invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+            {
+                if ops[oi].kind == OperandKind.Imm {
+                    args.push(self.fb.const_i64(ops[oi].imm))
+                } else {
+                    let vs = self.read_vec_qwords(ops[oi], nq, line, mn)?
+                    var q = 0
+                    while q < nq
+                        invariant 0 <= q && q <= nq
+                        invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+                    {
+                        args.push(vs.get(q))
+                        q += 1
+                    }
+                }
+                oi += 1
+            }
+            return self.emit_x86_crypto_call(f"__p9ir_x86_{mn}", args, dst, nq, mb, line, mn)
+        }
+        if mn.match("CRC32B" | "CRC32W" | "CRC32L" | "CRC32Q") {
+            if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "CRC32 requires src, dst")) }
+            let sw = amd64_op_width(mn)
+            let data = self.read_op(ops[0], sw, line, mn)?
+            let acc = self.read_op(ops[1], 4, line, mn)?
+            let sym = f"__p9ir_x86_{mn}"
+            mb.add_extern(KirExternDecl {
+                    name = sym,
+                    param_tys = [KirTy.I64, KirTy.I64],
+                    ret_tys = [KirTy.I64],
+                    cc = "c",
+                    is_variadic = false,
+            })
+            let r = self.fb.emit_call(KirTy.I64, sym, [acc, data])
+            let v_e133 = self.fb.zext32_i64(r)
+            discard self.write_op(ops[1], 4, v_e133, line, mn)?
+            return Ok(true)
+        }
+
+        Ok(false)
+    }
+}

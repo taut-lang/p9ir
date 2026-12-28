@@ -11,21 +11,31 @@ impl Arm64Lower {
     // ARM64 NZCV Flag Computation & Condition Evaluation
     // =========================================================================
 
-    fn set_flags_logic(inout self, res core.KirValId, is32 Bool) {
+    fn set_flags_logic(inout self, res core.KirValId, is32 Bool)
+        requires self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        ensures self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+    {
         let v = if is32 { self.fb.sext32_i64(res) } else { res }
         let z0 = self.fb.const_i64(0)
         let n_i1 = self.fb.icmp("slt", v, z0)
         let z_i1 = self.fb.icmp("eq", v, z0)
         let v_e14 = self.fb.i1_to_i64(n_i1)
-        self.fb.store_slot_i64(self.flag_n, v_e14)
+        self.fb.store_slot_i64(self.sys.flag_n, v_e14)
         let v_e15 = self.fb.i1_to_i64(z_i1)
-        self.fb.store_slot_i64(self.flag_z, v_e15)
-        self.fb.store_slot_i64(self.flag_c, z0)
-        self.fb.store_slot_i64(self.flag_v, z0)
+        self.fb.store_slot_i64(self.sys.flag_z, v_e15)
+        self.fb.store_slot_i64(self.sys.flag_c, z0)
+        self.fb.store_slot_i64(self.sys.flag_v, z0)
     }
 
     // `ADDS`: computes `a + b` (and optional `cin` 0/1) setting N, Z, C, V
-    fn set_flags_add(inout self, a_in core.KirValId, b_in core.KirValId, cin core.KirValId, is32 Bool) core.KirValId {
+    fn set_flags_add(inout self, a_in core.KirValId, b_in core.KirValId, cin core.KirValId, is32 Bool) core.KirValId
+        requires self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        ensures self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+    {
         let a = if is32 { self.fb.zext32_i64(a_in) } else { a_in }
         let b = if is32 { self.fb.zext32_i64(b_in) } else { b_in }
         let ab = self.fb.add_i64(a, b)
@@ -65,19 +75,24 @@ impl Arm64Lower {
         let v_i1 = self.fb.icmp("slt", ov, z0)
 
         let v_e18 = self.fb.i1_to_i64(n_i1)
-        self.fb.store_slot_i64(self.flag_n, v_e18)
+        self.fb.store_slot_i64(self.sys.flag_n, v_e18)
         let v_e19 = self.fb.i1_to_i64(z_i1)
-        self.fb.store_slot_i64(self.flag_z, v_e19)
+        self.fb.store_slot_i64(self.sys.flag_z, v_e19)
         let v_e20 = self.fb.i1_to_i64(c_i1)
-        self.fb.store_slot_i64(self.flag_c, v_e20)
+        self.fb.store_slot_i64(self.sys.flag_c, v_e20)
         let v_e21 = self.fb.i1_to_i64(v_i1)
-        self.fb.store_slot_i64(self.flag_v, v_e21)
+        self.fb.store_slot_i64(self.sys.flag_v, v_e21)
         res
     }
 
     // `SUBS` / `CMP`: computes `lhs - rhs` (ARM64 C = 1 when NO borrow, i.e., `lhs >=u rhs`!)
     // For `SBCS` (`use_carry = true`): computes `lhs - rhs - (1 - C_in)` = `lhs + (~rhs) + C_in`!
-    fn set_flags_sub(inout self, lhs_in core.KirValId, rhs_in core.KirValId, use_carry Bool, is32 Bool) core.KirValId {
+    fn set_flags_sub(inout self, lhs_in core.KirValId, rhs_in core.KirValId, use_carry Bool, is32 Bool) core.KirValId
+        requires self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        ensures self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+    {
         let lhs = if is32 { self.fb.zext32_i64(lhs_in) } else { lhs_in }
         let rhs = if is32 { self.fb.zext32_i64(rhs_in) } else { rhs_in }
         let z0 = self.fb.const_i64(0)
@@ -85,7 +100,7 @@ impl Arm64Lower {
 
         var borrow = z0
         if use_carry {
-            let cin = self.fb.load_slot_i64(self.flag_c)
+            let cin = self.fb.load_slot_i64(self.sys.flag_c)
             borrow = self.fb.sub_i64(c1, cin) // borrow = 1 - C
         }
         let d1 = self.fb.sub_i64(lhs, rhs)
@@ -122,83 +137,88 @@ impl Arm64Lower {
         let v_i1 = self.fb.icmp("slt", ov, z0)
 
         let v_e25 = self.fb.i1_to_i64(n_i1)
-        self.fb.store_slot_i64(self.flag_n, v_e25)
+        self.fb.store_slot_i64(self.sys.flag_n, v_e25)
         let v_e26 = self.fb.i1_to_i64(z_i1)
-        self.fb.store_slot_i64(self.flag_z, v_e26)
+        self.fb.store_slot_i64(self.sys.flag_z, v_e26)
         let v_e27 = self.fb.i1_to_i64(c_i1)
-        self.fb.store_slot_i64(self.flag_c, v_e27)
+        self.fb.store_slot_i64(self.sys.flag_c, v_e27)
         let v_e28 = self.fb.i1_to_i64(v_i1)
-        self.fb.store_slot_i64(self.flag_v, v_e28)
+        self.fb.store_slot_i64(self.sys.flag_v, v_e28)
         res
     }
 
-    fn eval_cond(inout self, cond Text, line core.LineNo, mn Text) Result[core.KirValId, core.P9Error] {
+    fn eval_cond(inout self, cond Text, line core.LineNo, mn Text) Result[core.KirValId, core.P9Error]
+        requires self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        ensures self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+    {
         let z0 = self.fb.const_i64(0)
         let c1 = self.fb.const_i64(1)
         match cond {
             "EQ" => {
-                let z = self.fb.load_slot_i64(self.flag_z)
+                let z = self.fb.load_slot_i64(self.sys.flag_z)
                 Ok(self.fb.icmp("ne", z, z0))
             }
             "NE" => {
-                let z = self.fb.load_slot_i64(self.flag_z)
+                let z = self.fb.load_slot_i64(self.sys.flag_z)
                 Ok(self.fb.icmp("eq", z, z0))
             }
             "HS" | "CS" => {
-                let c = self.fb.load_slot_i64(self.flag_c)
+                let c = self.fb.load_slot_i64(self.sys.flag_c)
                 Ok(self.fb.icmp("ne", c, z0))
             }
             "LO" | "CC" => {
-                let c = self.fb.load_slot_i64(self.flag_c)
+                let c = self.fb.load_slot_i64(self.sys.flag_c)
                 Ok(self.fb.icmp("eq", c, z0))
             }
             "MI" => {
-                let n = self.fb.load_slot_i64(self.flag_n)
+                let n = self.fb.load_slot_i64(self.sys.flag_n)
                 Ok(self.fb.icmp("ne", n, z0))
             }
             "PL" => {
-                let n = self.fb.load_slot_i64(self.flag_n)
+                let n = self.fb.load_slot_i64(self.sys.flag_n)
                 Ok(self.fb.icmp("eq", n, z0))
             }
             "VS" => {
-                let v = self.fb.load_slot_i64(self.flag_v)
+                let v = self.fb.load_slot_i64(self.sys.flag_v)
                 Ok(self.fb.icmp("ne", v, z0))
             }
             "VC" => {
-                let v = self.fb.load_slot_i64(self.flag_v)
+                let v = self.fb.load_slot_i64(self.sys.flag_v)
                 Ok(self.fb.icmp("eq", v, z0))
             }
             "HI" => {
                 // C == 1 && Z == 0
-                let c = self.fb.load_slot_i64(self.flag_c)
-                let z = self.fb.load_slot_i64(self.flag_z)
+                let c = self.fb.load_slot_i64(self.sys.flag_c)
+                let z = self.fb.load_slot_i64(self.sys.flag_z)
                 let nz = self.fb.xor_i64(z, c1)
                 let both = self.fb.and_i64(c, nz)
                 Ok(self.fb.icmp("ne", both, z0))
             }
             "LS" => {
                 // C == 0 || Z == 1
-                let c = self.fb.load_slot_i64(self.flag_c)
-                let z = self.fb.load_slot_i64(self.flag_z)
+                let c = self.fb.load_slot_i64(self.sys.flag_c)
+                let z = self.fb.load_slot_i64(self.sys.flag_z)
                 let nc = self.fb.xor_i64(c, c1)
                 let either = self.fb.or_i64(nc, z)
                 Ok(self.fb.icmp("ne", either, z0))
             }
             "GE" => {
-                let n = self.fb.load_slot_i64(self.flag_n)
-                let v = self.fb.load_slot_i64(self.flag_v)
+                let n = self.fb.load_slot_i64(self.sys.flag_n)
+                let v = self.fb.load_slot_i64(self.sys.flag_v)
                 Ok(self.fb.icmp("eq", n, v))
             }
             "LT" => {
-                let n = self.fb.load_slot_i64(self.flag_n)
-                let v = self.fb.load_slot_i64(self.flag_v)
+                let n = self.fb.load_slot_i64(self.sys.flag_n)
+                let v = self.fb.load_slot_i64(self.sys.flag_v)
                 Ok(self.fb.icmp("ne", n, v))
             }
             "GT" => {
                 // Z == 0 && N == V
-                let z = self.fb.load_slot_i64(self.flag_z)
-                let n = self.fb.load_slot_i64(self.flag_n)
-                let v = self.fb.load_slot_i64(self.flag_v)
+                let z = self.fb.load_slot_i64(self.sys.flag_z)
+                let n = self.fb.load_slot_i64(self.sys.flag_n)
+                let v = self.fb.load_slot_i64(self.sys.flag_v)
                 let nv = self.fb.icmp_i64("eq", n, v)
                 let nz = self.fb.xor_i64(z, c1)
                 let both = self.fb.and_i64(nz, nv)
@@ -206,9 +226,9 @@ impl Arm64Lower {
             }
             "LE" => {
                 // Z == 1 || N != V
-                let z = self.fb.load_slot_i64(self.flag_z)
-                let n = self.fb.load_slot_i64(self.flag_n)
-                let v = self.fb.load_slot_i64(self.flag_v)
+                let z = self.fb.load_slot_i64(self.sys.flag_z)
+                let n = self.fb.load_slot_i64(self.sys.flag_n)
+                let v = self.fb.load_slot_i64(self.sys.flag_v)
                 let nv = self.fb.icmp_i64("ne", n, v)
                 let either = self.fb.or_i64(z, nv)
                 Ok(self.fb.icmp("ne", either, z0))
@@ -229,9 +249,30 @@ pure fn is_arm64_cond_name(c Text) Bool {
     }
 }
 
-pure fn arm64_atomic_width(mn Text) Int {
+pure fn arm64_atomic_width(mn Text) Int
+    ensures result == 1 || result == 2 || result == 4 || result == 8
+{
     if mn.ends_with("B") { 1 }
     else if mn.ends_with("H") { 2 }
     else if mn.ends_with("W") { 4 }
     else { 8 }
+}
+
+pure fn resolve_arm64_arg_gpr(reg_idx core.AbiRegId, slot_idx Int) Int
+    ensures 0 <= result && result < 31
+{
+    let r = reg_idx.raw()
+    if r >= 0 && r < 31 {
+        r
+    } else if slot_idx >= 0 && slot_idx < 31 {
+        slot_idx
+    } else {
+        0
+    }
+}
+
+pure fn resolve_arm64_arg_fp(slot_idx Int) Int
+    ensures 0 <= result && result < 32
+{
+    if slot_idx >= 0 && slot_idx < 32 { slot_idx } else { 0 }
 }

@@ -46,8 +46,26 @@ pub record WasmLower {
     data_refs     List[Text]
 }
 
+pure fn resolve_wasm_arg_local(reg_idx AbiRegId, slot_idx Int) Int
+    ensures 0 <= result && result < 41
+{
+    let r = reg_idx.raw()
+    if r >= 0 && r < 36 {
+        r
+    } else if slot_idx >= 0 && slot_idx < 41 {
+        slot_idx
+    } else {
+        0
+    }
+}
+
 impl WasmLower {
-    fn ensure_local_lo(inout self, idx Int) KirSlotId {
+    fn ensure_local_lo(inout self, idx Int) KirSlotId
+        requires 0 <= idx && idx < 41
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         if !self.local_lo[idx].is_valid() {
             self.local_lo[idx] = self.fb.alloc_slot(8, 8)
             self.fb.store_slot_const(self.local_lo[idx], 0)
@@ -55,7 +73,12 @@ impl WasmLower {
         self.local_lo[idx]
     }
 
-    fn ensure_local_hi(inout self, idx Int) KirSlotId {
+    fn ensure_local_hi(inout self, idx Int) KirSlotId
+        requires 0 <= idx && idx < 41
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         if !self.local_hi[idx].is_valid() {
             self.local_hi[idx] = self.fb.alloc_slot(8, 8)
             self.fb.store_slot_const(self.local_hi[idx], 0)
@@ -63,62 +86,95 @@ impl WasmLower {
         self.local_hi[idx]
     }
 
-    fn ensure_stk_lo(inout self, idx Int) KirSlotId {
+    fn ensure_stk_lo(inout self, idx Int) KirSlotId
+        requires 0 <= idx && idx < 64
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         if !self.stk_lo[idx].is_valid() {
             self.stk_lo[idx] = self.fb.alloc_slot(8, 8)
         }
         self.stk_lo[idx]
     }
 
-    fn ensure_stk_hi(inout self, idx Int) KirSlotId {
+    fn ensure_stk_hi(inout self, idx Int) KirSlotId
+        requires 0 <= idx && idx < 64
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         if !self.stk_hi[idx].is_valid() {
             self.stk_hi[idx] = self.fb.alloc_slot(8, 8)
         }
         self.stk_hi[idx]
     }
 
-    fn push_scalar(inout self, val KirValId) {
+    fn push_scalar(inout self, val KirValId)
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         let idx = if self.vsp >= 0 && self.vsp < WASM_MAX_STACK { self.vsp } else { WASM_MAX_STACK - 1 }
         let slot = self.ensure_stk_lo(idx)
         self.fb.store_slot_i64(slot, val)
         if self.stk_hi[idx].is_valid() {
             self.fb.store_slot_const(self.stk_hi[idx], 0)
         }
-        if self.vsp < WASM_MAX_STACK { self.vsp += 1 }
+        if self.vsp >= 0 && self.vsp < WASM_MAX_STACK { self.vsp += 1 }
     }
 
-    fn pop_scalar(inout self) KirValId {
-        if self.vsp > 0 {
-            self.vsp -= 1
-            let idx = if self.vsp < WASM_MAX_STACK { self.vsp } else { WASM_MAX_STACK - 1 }
+    fn pop_scalar(inout self) KirValId
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
+        let v = if self.vsp > WASM_MAX_STACK { WASM_MAX_STACK } else { self.vsp }
+        if v > 0 {
+            let idx = v - 1
+            self.vsp = idx
             let slot = self.ensure_stk_lo(idx)
             return self.fb.load_slot_i64(slot)
         }
         self.fb.const_i64(0)
     }
 
-    fn peek_scalar(inout self) KirValId {
-        if self.vsp > 0 {
-            let idx = if self.vsp - 1 < WASM_MAX_STACK { self.vsp - 1 } else { WASM_MAX_STACK - 1 }
+    fn peek_scalar(inout self) KirValId
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
+        let v = if self.vsp > WASM_MAX_STACK { WASM_MAX_STACK } else { self.vsp }
+        if v > 0 {
+            let idx = v - 1
             let slot = self.ensure_stk_lo(idx)
             return self.fb.load_slot_i64(slot)
         }
         self.fb.const_i64(0)
     }
 
-    fn push_v128(inout self, lo KirValId, hi KirValId) {
+    fn push_v128(inout self, lo KirValId, hi KirValId)
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         let idx = if self.vsp >= 0 && self.vsp < WASM_MAX_STACK { self.vsp } else { WASM_MAX_STACK - 1 }
         let slo = self.ensure_stk_lo(idx)
         let shi = self.ensure_stk_hi(idx)
         self.fb.store_slot_i64(slo, lo)
         self.fb.store_slot_i64(shi, hi)
-        if self.vsp < WASM_MAX_STACK { self.vsp += 1 }
+        if self.vsp >= 0 && self.vsp < WASM_MAX_STACK { self.vsp += 1 }
     }
 
-    fn pop_v128(inout self) (KirValId, KirValId) {
-        if self.vsp > 0 {
-            self.vsp -= 1
-            let idx = if self.vsp < WASM_MAX_STACK { self.vsp } else { WASM_MAX_STACK - 1 }
+    fn pop_v128(inout self) (KirValId, KirValId)
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
+        let v = if self.vsp > WASM_MAX_STACK { WASM_MAX_STACK } else { self.vsp }
+        if v > 0 {
+            let idx = v - 1
+            self.vsp = idx
             let slo = self.ensure_stk_lo(idx)
             let lo = self.fb.load_slot_i64(slo)
             let hi = if self.stk_hi[idx].is_valid() { self.fb.load_slot_i64(self.stk_hi[idx]) } else { self.fb.const_i64(0) }
@@ -128,10 +184,13 @@ impl WasmLower {
         (z, z)
     }
 
-    fn read_local(inout self, name Text, line LineNo, mn Text) Result[(KirValId, KirValId), P9Error] {
-        let lid = WasmLocalId.parse(name)
-        if lid.is_valid() {
-            let idx = lid.raw()
+    fn read_local(inout self, name Text, line LineNo, mn Text) Result[(KirValId, KirValId), P9Error]
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
+        let idx = WasmLocalId.parse(name).raw()
+        if idx >= 0 && idx < 41 {
             let slo = self.ensure_local_lo(idx)
             let lo = self.fb.load_slot_i64(slo)
             let hi = if self.local_hi[idx].is_valid() { self.fb.load_slot_i64(self.local_hi[idx]) } else { KirValId.none() }
@@ -140,10 +199,13 @@ impl WasmLower {
         Err(P9Error.lower(self.ctx.file_name, line, mn, f"unknown Wasm local `{name}`"))
     }
 
-    fn write_local(inout self, name Text, lo KirValId, hi KirValId, line LineNo, mn Text) Result[Bool, P9Error] {
-        let lid = WasmLocalId.parse(name)
-        if lid.is_valid() {
-            let idx = lid.raw()
+    fn write_local(inout self, name Text, lo KirValId, hi KirValId, line LineNo, mn Text) Result[Bool, P9Error]
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
+        let idx = WasmLocalId.parse(name).raw()
+        if idx >= 0 && idx < 41 {
             let slo = self.ensure_local_lo(idx)
             self.fb.store_slot_i64(slo, lo)
             if hi.is_valid() {
@@ -157,11 +219,19 @@ impl WasmLower {
         Err(P9Error.lower(self.ctx.file_name, line, mn, f"unknown Wasm dest local `{name}`"))
     }
 
-    fn emit_epilogue_ret(inout self, pop_stack_ret Bool) {
+    fn emit_epilogue_ret(inout self, pop_stack_ret Bool)
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         var rvals List[KirValId] = []
         if self.sig.abi == GoAbi.Abi0 {
             var ri = 0
-            while ri < len(self.sig.rets) {
+            while ri < self.sig.rets.len()
+                invariant 0 <= ri && ri <= self.sig.rets.len()
+                invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                && self.stk_hi.len() == 64
+            {
                 let rs = self.sig.rets[ri]
                 let p = self.fb.fp_ptr_add(self.fp_frame_ptr, rs.offset)
                 let raw = self.fb.load_mem_ptr(p, rs.size, false)
@@ -170,12 +240,16 @@ impl WasmLower {
             }
         } else {
             var ri = 0
-            while ri < len(self.sig.rets) {
+            while ri < self.sig.rets.len()
+                invariant 0 <= ri && ri <= self.sig.rets.len()
+                invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                && self.stk_hi.len() == 64
+            {
                 let rs = self.sig.rets[ri]
                 let raw = if pop_stack_ret && self.vsp > 0 {
                     self.pop_scalar()
                 } else {
-                    let ridx = if rs.reg_idx.is_valid() && rs.reg_idx.raw() < 36 { rs.reg_idx.raw() } else { ri }
+                    let ridx = resolve_wasm_arg_local(rs.reg_idx, ri)
                     let slo = self.ensure_local_lo(ridx)
                     self.fb.load_slot_i64(slo)
                 }
@@ -186,16 +260,35 @@ impl WasmLower {
         self.fb.emit_ret(rvals)
     }
 
-    fn push_ctrl(inout self, fr WasmCtrlFrame) {
-        if self.ctrl_depth < len(self.ctrl_stack) {
-            self.ctrl_stack[self.ctrl_depth] = fr
-        } else {
-            self.ctrl_stack.push(fr)
+    fn push_ctrl(inout self, fr WasmCtrlFrame)
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
+        if self.ctrl_depth < 0 || self.ctrl_depth >= 1048576 {
+            return
         }
+        if self.ctrl_depth < self.ctrl_stack.len() {
+            self.ctrl_stack[self.ctrl_depth] = fr
+            self.ctrl_depth += 1
+            return
+        }
+        self.ctrl_stack.push(fr)
         self.ctrl_depth += 1
     }
 
-    fn resolve_br_target(self, op Operand, line LineNo, mn Text) Result[KirBlockId, P9Error] {
+    fn resolve_br_target(self, op Operand, line LineNo, mn Text) Result[KirBlockId, P9Error]
+        ensures match result {
+        Ok(_) => self.ctrl_depth >= 0 && self.ctrl_depth <= 1048576
+        Err(_) => true
+    }
+    {
+        if self.ctrl_depth < 0 {
+            return Err(P9Error.lower(self.ctx.file_name, line, mn, f"invalid Wasm control depth {self.ctrl_depth}"))
+        }
+        if self.ctrl_depth > 1048576 {
+            return Err(P9Error.lower(self.ctx.file_name, line, mn, f"invalid Wasm control depth {self.ctrl_depth}"))
+        }
         let depth_n = self.ctrl_depth
         if op.kind == OperandKind.Imm {
             let d = op.imm
@@ -203,16 +296,41 @@ impl WasmLower {
                 // Wasm spec: branching to depth == nesting exits the enclosing function block!
                 return Ok(self.func_exit_bb)
             }
-            let idx = depth_n - 1 - d
-            if idx < 0 || idx >= depth_n || idx >= len(self.ctrl_stack) {
+            if depth_n == 0 {
+                return Err(P9Error.lower(self.ctx.file_name, line, mn, f"Wasm branch depth `${d}` exceeds nesting {depth_n}"))
+            }
+            if d < 0 {
+                return Err(P9Error.lower(self.ctx.file_name, line, mn, f"Wasm branch depth `${d}` exceeds nesting {depth_n}"))
+            }
+            if d > depth_n {
+                return Err(P9Error.lower(self.ctx.file_name, line, mn, f"Wasm branch depth `${d}` exceeds nesting {depth_n}"))
+            }
+            let idx = (depth_n - 1) - d
+            if idx < 0 {
+                return Err(P9Error.lower(self.ctx.file_name, line, mn, f"Wasm branch depth `${d}` exceeds nesting {depth_n}"))
+            }
+            if idx >= self.ctrl_stack.len() {
                 return Err(P9Error.lower(self.ctx.file_name, line, mn, f"Wasm branch depth `${d}` exceeds nesting {depth_n}"))
             }
             let fr = self.ctrl_stack[idx]
             return Ok(if fr.kind == 1 { fr.entry_bb } else { fr.exit_bb })
         }
         // Named label branch (`Br loop` / `BrIf done`)
-        var i = depth_n - 1
-        while i >= 0 && i < len(self.ctrl_stack) {
+        if self.ctrl_depth <= 0 {
+            return Err(P9Error.lower(self.ctx.file_name, line, mn, f"undefined Wasm block label `{op.reg}`"))
+        }
+        var scan_n = self.ctrl_depth
+        if scan_n > self.ctrl_stack.len() {
+            scan_n = self.ctrl_stack.len()
+        }
+        if scan_n <= 0 {
+            return Err(P9Error.lower(self.ctx.file_name, line, mn, f"undefined Wasm block label `{op.reg}`"))
+        }
+        var i = scan_n - 1
+        while i >= 0
+            invariant -1 <= i && i < scan_n && scan_n <= self.ctrl_stack.len() && scan_n <= 1048576
+            invariant self.ctrl_depth >= 0 && self.ctrl_depth <= 1048576
+        {
             let fr = self.ctrl_stack[i]
             if fr.label == op.reg {
                 return Ok(if fr.kind == 1 { fr.entry_bb } else { fr.exit_bb })
@@ -226,7 +344,11 @@ impl WasmLower {
     // SIMD128 Dual-i64 Vector Helpers (Exact 16x8 / 4x32 / 2x64 Lane Semantics)
     // =========================================================================
 
-    fn v128_cmpeq_i8x8(inout self, a KirValId, b KirValId) KirValId {
+    fn v128_cmpeq_i8x8(inout self, a KirValId, b KirValId) KirValId
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         let diff = self.fb.xor_i64(a, b)
         let k7f = self.fb.const_i64(9187201950435737471)
         let k80 = self.fb.const_i64(-9187201950435737472)
@@ -240,11 +362,17 @@ impl WasmLower {
         self.fb.mul_i64_imm(v_e3, 255)
     }
 
-    fn v128_bitmask_i8x16(inout self, lo KirValId, hi KirValId) KirValId {
+    fn v128_bitmask_i8x16(inout self, lo KirValId, hi KirValId) KirValId
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         var mask = self.fb.const_i64(0)
         let c1 = self.fb.const_i64(1)
         var k = 0
-        while k < 8 {
+        while k < 8
+            invariant 0 <= k && k <= 8
+        {
             let v_e4 = self.fb.lshr_i64_imm(lo, k * 8 + 7)
             let b = self.fb.and_i64(v_e4, c1)
             let v_e5 = self.fb.shl_i64_imm(b, k)
@@ -252,7 +380,9 @@ impl WasmLower {
             k += 1
         }
         k = 0
-        while k < 8 {
+        while k < 8
+            invariant 0 <= k && k <= 8
+        {
             let v_e6 = self.fb.lshr_i64_imm(hi, k * 8 + 7)
             let b = self.fb.and_i64(v_e6, c1)
             let v_e7 = self.fb.shl_i64_imm(b, k + 8)
@@ -262,11 +392,17 @@ impl WasmLower {
         mask
     }
 
-    fn v128_addsub_i8x8(inout self, a KirValId, b KirValId, is_sub Bool) KirValId {
+    fn v128_addsub_i8x8(inout self, a KirValId, b KirValId, is_sub Bool) KirValId
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         let m8 = self.fb.const_i64(255)
         var out = self.fb.const_i64(0)
         var k = 0
-        while k < 8 {
+        while k < 8
+            invariant 0 <= k && k <= 8
+        {
             let v_e8 = self.fb.lshr_i64_imm(a, k * 8)
             let la = self.fb.and_i64(v_e8, m8)
             let v_e9 = self.fb.lshr_i64_imm(b, k * 8)
@@ -280,7 +416,11 @@ impl WasmLower {
         out
     }
 
-    fn v128_binop_i32x2(inout self, a KirValId, b KirValId, op Int) KirValId {
+    fn v128_binop_i32x2(inout self, a KirValId, b KirValId, op Int) KirValId
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         // op: 0=add, 1=sub, 2=mul, 3=eq, 4=ne
         let a0 = self.fb.zext32_i64(a)
         let a1 = self.fb.lshr_i64_imm(a, 32)
@@ -340,10 +480,14 @@ impl WasmLower {
     // Single Wasm Instruction Lowering
     // =========================================================================
 
-    fn lower_inst(inout self, ins AsmInst, inout mb KirModuleBuilder) Result[Bool, P9Error] {
+    fn lower_inst(inout self, ins AsmInst, inout mb KirModuleBuilder) Result[Bool, P9Error]
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         let mn = ins.mnemonic
         let ops = ins.operands
-        let nops = len(ops)
+        let nops = ops.len()
         let line = ins.line
 
         // ---- 0. Directives & Traps ----
@@ -411,7 +555,7 @@ impl WasmLower {
             return Ok(true)
         }
         if mn == "Else" {
-            if self.ctrl_depth <= 0 || self.ctrl_depth > len(self.ctrl_stack) {
+            if self.ctrl_depth <= 0 || self.ctrl_depth > self.ctrl_stack.len() {
                 return Err(P9Error.lower(self.ctx.file_name, line, mn, "Else without matching If"))
             }
             let top_i = self.ctrl_depth - 1
@@ -422,11 +566,11 @@ impl WasmLower {
             fr.has_else = true
             self.ctrl_stack[top_i] = fr
             self.fb.switch_to(fr.else_bb)
-            self.vsp = fr.base_sp
+            self.vsp = if fr.base_sp >= 0 && fr.base_sp <= WASM_MAX_STACK { fr.base_sp } else { 0 }
             return Ok(true)
         }
         if mn == "End" {
-            if self.ctrl_depth <= 0 || self.ctrl_depth > len(self.ctrl_stack) {
+            if self.ctrl_depth <= 0 || self.ctrl_depth > self.ctrl_stack.len() {
                 return Ok(true) // function-level End
             }
             self.ctrl_depth -= 1
@@ -511,7 +655,7 @@ impl WasmLower {
         }
         if mn == "Set" {
             if nops != 1 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "Set requires 1 operand")) }
-            let top_idx = if self.vsp > 0 && self.vsp - 1 < WASM_MAX_STACK { self.vsp - 1 } else { 0 }
+            let top_idx = if self.vsp > 0 && self.vsp <= WASM_MAX_STACK { self.vsp - 1 } else { 0 }
             let has_hi = self.vsp > 0 && self.stk_hi[top_idx].is_valid()
             if has_hi {
                 let (lo, hi) = self.pop_v128()
@@ -524,7 +668,7 @@ impl WasmLower {
         }
         if mn == "Tee" {
             if nops != 1 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "Tee requires 1 operand")) }
-            let top_idx = if self.vsp > 0 && self.vsp - 1 < WASM_MAX_STACK { self.vsp - 1 } else { 0 }
+            let top_idx = if self.vsp > 0 && self.vsp <= WASM_MAX_STACK { self.vsp - 1 } else { 0 }
             let has_hi = self.vsp > 0 && self.stk_hi[top_idx].is_valid()
             if has_hi {
                 let (lo, hi) = self.pop_v128()
@@ -733,7 +877,7 @@ impl WasmLower {
             self.push_scalar(r)
             return Ok(true)
         }
-        if mn.starts_with("I32") || mn.starts_with("I64") {
+        if (mn.starts_with("I32") || mn.starts_with("I64")) && mn.len() >= 3 {
             let handled = self.lower_int_binop_or_cmp(mn)
             if handled { return Ok(true) }
         }
@@ -764,204 +908,12 @@ impl WasmLower {
         ))
     }
 
-    fn lower_int_binop_or_cmp(inout self, mn Text) Bool {
-        let is32 = mn.starts_with("I32")
-        let op = mn[3..mn.len()]
-        match op {
-            "Add" | "Sub" | "Mul" | "DivS" | "DivU" | "RemS" | "RemU"
-                | "And" | "Or" | "Xor" | "Shl" | "ShrS" | "ShrU" | "Rotl" | "Rotr" => {
-                let b_raw = self.pop_scalar()
-                let a_raw = self.pop_scalar()
-                let a = if is32 { self.fb.zext32_i64(a_raw) } else { a_raw }
-                let b = if is32 { self.fb.zext32_i64(b_raw) } else { b_raw }
-                let r = match op {
-                    "Add" => if is32 {
-                        let v_e36 = self.fb.add_i64(a, b)
-                        self.fb.zext32_i64(v_e36)
-                    } else { self.fb.add_i64(a, b) }
-                    "Sub" => if is32 {
-                        let v_e37 = self.fb.sub_i64(a, b)
-                        self.fb.zext32_i64(v_e37)
-                    } else { self.fb.sub_i64(a, b) }
-                    "Mul" => if is32 {
-                        let v_e38 = self.fb.mul_i64(a, b)
-                        self.fb.zext32_i64(v_e38)
-                    } else { self.fb.mul_i64(a, b) }
-                    "DivS" => if is32 {
-                        let v_e39 = self.fb.sext32_i64(a)
-                        let v_e40 = self.fb.sext32_i64(b)
-                        let v_e41 = self.fb.sdiv_i64(v_e39, v_e40)
-                        self.fb.zext32_i64(v_e41)
-                    } else { self.fb.sdiv_i64(a, b) }
-                    "DivU" => if is32 {
-                        let v_e42 = self.fb.udiv_i64(a, b)
-                        self.fb.zext32_i64(v_e42)
-                    } else { self.fb.udiv_i64(a, b) }
-                    "RemS" => if is32 {
-                        let v_e43 = self.fb.sext32_i64(a)
-                        let v_e44 = self.fb.sext32_i64(b)
-                        let v_e45 = self.fb.srem_i64(v_e43, v_e44)
-                        self.fb.zext32_i64(v_e45)
-                    } else { self.fb.srem_i64(a, b) }
-                    "RemU" => if is32 {
-                        let v_e46 = self.fb.urem_i64(a, b)
-                        self.fb.zext32_i64(v_e46)
-                    } else { self.fb.urem_i64(a, b) }
-                    "And" => self.fb.and_i64(a, b)
-                    "Or" => self.fb.or_i64(a, b)
-                    "Xor" => self.fb.xor_i64(a, b)
-                    "Shl" => if is32 { self.fb.shl32_in_i64(a, b) } else { self.fb.shl_i64(a, b) }
-                    "ShrS" => if is32 { self.fb.ashr32_in_i64(a, b) } else { self.fb.ashr_i64(a, b) }
-                    "ShrU" => if is32 { self.fb.lshr32_in_i64(a, b) } else { self.fb.lshr_i64(a, b) }
-                    "Rotl" => if is32 { self.fb.rotl32_in_i64(a, b) } else { self.fb.rotl64(a, b) }
-                    _ => if is32 { self.fb.rotr32_in_i64(a, b) } else { self.fb.rotr64(a, b) }
-                }
-                self.push_scalar(r)
-                true
-            }
-            "Eq" | "Ne" | "LtS" | "LtU" | "GtS" | "GtU" | "LeS" | "LeU" | "GeS" | "GeU" => {
-                let b_raw = self.pop_scalar()
-                let a_raw = self.pop_scalar()
-                let is_signed = op.ends_with("S")
-                let a = if is32 { if is_signed { self.fb.sext32_i64(a_raw) } else { self.fb.zext32_i64(a_raw) } } else { a_raw }
-                let b = if is32 { if is_signed { self.fb.sext32_i64(b_raw) } else { self.fb.zext32_i64(b_raw) } } else { b_raw }
-                let pred = match op {
-                    "Eq" => "eq", "Ne" => "ne"
-                    "LtS" => "slt", "LtU" => "ult"
-                    "GtS" => "sgt", "GtU" => "ugt"
-                    "LeS" => "sle", "LeU" => "ule"
-                    "GeS" => "sge", _ => "uge"
-                }
-                let v_e47 = self.fb.icmp_i64(pred, a, b)
-                self.push_scalar(v_e47)
-                true
-            }
-            _ => false
-        }
-    }
-
-    fn lower_fp_op(inout self, mn Text) Bool {
-        match mn {
-            "F64Add" | "F64Sub" | "F64Mul" | "F64Div" => {
-                let b = self.pop_scalar()
-                let a = self.pop_scalar()
-                let kop = match mn { "F64Add" => "fadd", "F64Sub" => "fsub", "F64Mul" => "fmul", _ => "fdiv" }
-                let v_e48 = self.fb.fp_binop_f64(kop, a, b)
-                self.push_scalar(v_e48)
-                true
-            }
-            "F32Add" | "F32Sub" | "F32Mul" | "F32Div" => {
-                let b = self.pop_scalar()
-                let a = self.pop_scalar()
-                let kop = match mn { "F32Add" => "fadd", "F32Sub" => "fsub", "F32Mul" => "fmul", _ => "fdiv" }
-                let v_e49 = self.fb.fp_binop_f32(kop, a, b)
-                self.push_scalar(v_e49)
-                true
-            }
-            "F64Min" | "F64Max" | "F64Copysign" => {
-                let b = self.pop_scalar()
-                let a = self.pop_scalar()
-                let nm = match mn { "F64Min" => "fmin", "F64Max" => "fmax", _ => "fcopysign" }
-                let v_e50 = self.fb.fp_intrin2_f64(nm, a, b)
-                self.push_scalar(v_e50)
-                true
-            }
-            "F64Abs" => {
-                let a = self.pop_scalar()
-                let v_e51 = self.fb.fp_abs_f64(a)
-                self.push_scalar(v_e51)
-                true
-            }
-            "F64Neg" => {
-                let a = self.pop_scalar()
-                let v_e52 = self.fb.fp_neg_f64(a)
-                self.push_scalar(v_e52)
-                true
-            }
-            "F64Sqrt" => {
-                let a = self.pop_scalar()
-                let v_e53 = self.fb.fp_sqrt_f64(a)
-                self.push_scalar(v_e53)
-                true
-            }
-            "F32Sqrt" => {
-                let a = self.pop_scalar()
-                let v_e54 = self.fb.fp_sqrt_f32(a)
-                self.push_scalar(v_e54)
-                true
-            }
-            "F64Floor" => {
-                let a = self.pop_scalar()
-                let v_e55 = self.fb.fp_unary_f64("ffloor", a)
-                self.push_scalar(v_e55)
-                true
-            }
-            "F64Ceil" => {
-                let a = self.pop_scalar()
-                let v_e56 = self.fb.fp_unary_f64("fceil", a)
-                self.push_scalar(v_e56)
-                true
-            }
-            "F64Trunc" => {
-                let a = self.pop_scalar()
-                let v_e57 = self.fb.fp_unary_f64("ftrunc", a)
-                self.push_scalar(v_e57)
-                true
-            }
-            "F64Nearest" => {
-                let a = self.pop_scalar()
-                let v_e58 = self.fb.fp_unary_f64("frint", a)
-                self.push_scalar(v_e58)
-                true
-            }
-            "F64Eq" | "F64Ne" | "F64Lt" | "F64Gt" | "F64Le" | "F64Ge" => {
-                let b = self.pop_scalar()
-                let a = self.pop_scalar()
-                if mn == "F64Ne" {
-                    // IEEE-754 `a != b` (true on NaN) == `!(a == b)`
-                    let v_e59 = self.fb.fp_cmp_f64("oeq", a, b)
-                    let eq = self.fb.i1_to_i64(v_e59)
-                    let v_e60 = self.fb.xor_i64_imm(eq, 1)
-                    self.push_scalar(v_e60)
-                } else {
-                    let pred = match mn { "F64Eq" => "oeq", "F64Lt" => "olt", "F64Gt" => "ogt", "F64Le" => "ole", _ => "oge" }
-                    let v_e61 = self.fb.fp_cmp_f64(pred, a, b)
-                    let v_e62 = self.fb.i1_to_i64(v_e61)
-                    self.push_scalar(v_e62)
-                }
-                true
-            }
-            "F64ConvertI64S" => {
-                let a = self.pop_scalar()
-                let v_e63 = self.fb.sitofp_f64(a)
-                self.push_scalar(v_e63)
-                true
-            }
-            "F64ConvertI64U" => {
-                let a = self.pop_scalar()
-                let v_e64 = self.fb.uitofp_f64(a)
-                self.push_scalar(v_e64)
-                true
-            }
-            "I64TruncF64S" => {
-                let a = self.pop_scalar()
-                let v_e65 = self.fb.fptosi_i64(a)
-                self.push_scalar(v_e65)
-                true
-            }
-            "I64TruncF64U" => {
-                let a = self.pop_scalar()
-                let v_e66 = self.fb.fptoui_i64(a)
-                self.push_scalar(v_e66)
-                true
-            }
-            "I64ReinterpretF64" | "F64ReinterpretI64" => true // already bit-represented as i64!
-            _ => false
-        }
-    }
-
     @deny(wildcard_match)
-    fn eval_pseudo_read(inout self, op Operand, w Int, line LineNo, mn Text) Result[KirValId, P9Error] {
+    fn eval_pseudo_read(inout self, op Operand, w Int, line LineNo, mn Text) Result[KirValId, P9Error]
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         match op.kind {
             OperandKind.Imm => Ok(self.fb.const_i64(op.imm))
             OperandKind.Reg => {
@@ -1016,7 +968,11 @@ impl WasmLower {
     }
 
     @deny(wildcard_match)
-    fn eval_pseudo_write(inout self, op Operand, w Int, val KirValId, line LineNo, mn Text) Result[Bool, P9Error] {
+    fn eval_pseudo_write(inout self, op Operand, w Int, val KirValId, line LineNo, mn Text) Result[Bool, P9Error]
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         match op.kind {
             OperandKind.Reg => self.write_local(op.reg, val, KirValId.none(), line, mn)
             OperandKind.FpSlot => {
@@ -1053,26 +1009,36 @@ impl WasmLower {
         }
     }
 
-    fn lower_call(inout self, target Operand, inout mb KirModuleBuilder) Result[Bool, P9Error] {
+    fn lower_call(inout self, target Operand, inout mb KirModuleBuilder) Result[Bool, P9Error]
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         let callee_sym = sanitize_kir_sym(target.reg, target.is_local, self.ctx.pkg_prefix)
         match self.ctx.known_sigs.get(callee_sym) {
             Some(csig) => {
-                let np = len(csig.params)
+                let np = csig.params.len()
                 // Pop arguments in reverse order (top of stack is last arg!)
                 var rev List[KirValId] = []
                 var pi = 0
-                while pi < np {
+                while pi < np
+                    invariant 0 <= pi && pi <= np && rev.len() == pi
+                    invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                    && self.stk_hi.len() == 64
+                {
                     rev.push(self.pop_scalar())
                     pi += 1
                 }
                 var cargs List[KirValId] = []
                 pi = 0
-                while pi < np {
+                while pi < np
+                    invariant 0 <= pi && pi <= np && rev.len() == np
+                {
                     let raw = rev[np - 1 - pi]
                     cargs.push(self.fb.coerce_i64_to_ty(raw, csig.params[pi].ty))
                     pi += 1
                 }
-                let rty = if len(csig.rets) > 0 { csig.rets[0].ty } else { KirTy.Void }
+                let rty = if csig.rets.len() > 0 { csig.rets[0].ty } else { KirTy.Void }
                 let r = self.fb.emit_call(rty, callee_sym, cargs)
                 if r.is_valid() {
                     let v_e67 = self.fb.coerce_ty_to_i64(r, rty)
@@ -1089,15 +1055,23 @@ impl WasmLower {
         }
     }
 
-    fn lower_tailjump(inout self, target Operand, inout mb KirModuleBuilder) Result[Bool, P9Error] {
+    fn lower_tailjump(inout self, target Operand, inout mb KirModuleBuilder) Result[Bool, P9Error]
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         let callee_sym = sanitize_kir_sym(target.reg, target.is_local, self.ctx.pkg_prefix)
         match self.ctx.known_sigs.get(callee_sym) {
             Some(csig) => {
                 var cargs List[KirValId] = []
                 var pi = 0
-                while pi < len(csig.params) {
+                while pi < csig.params.len()
+                    invariant 0 <= pi && pi <= csig.params.len()
+                    invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                    && self.stk_hi.len() == 64
+                {
                     let ps = csig.params[pi]
-                    let raw = if self.sig.abi == GoAbi.Abi0 && pi < len(self.sig.params) {
+                    let raw = if self.sig.abi == GoAbi.Abi0 && pi < self.sig.params.len() {
                         let p = self.fb.fp_ptr_add(self.fp_frame_ptr, ps.offset)
                         self.fb.load_mem_ptr(p, ps.size, false)
                     } else {
@@ -1110,7 +1084,7 @@ impl WasmLower {
                 if abi_slot_tys_match(csig.rets, self.sig.rets) {
                     self.fb.emit_tailcall(callee_sym, cargs)
                 } else {
-                    let rty = if len(csig.rets) > 0 { csig.rets[0].ty } else { KirTy.Void }
+                    let rty = if csig.rets.len() > 0 { csig.rets[0].ty } else { KirTy.Void }
                     let r = self.fb.emit_call(rty, callee_sym, cargs)
                     if r.is_valid() {
                         let v64 = self.fb.coerce_ty_to_i64(r, rty)
@@ -1125,20 +1099,28 @@ impl WasmLower {
                 var rtys List[KirTy] = []
                 var cargs List[KirValId] = []
                 var pi = 0
-                while pi < len(self.sig.params) {
-                    ptys.push(self.sig.params[pi].ty)
+                while pi < self.sig.params.len()
+                    invariant 0 <= pi && pi <= self.sig.params.len()
+                    invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                    && self.stk_hi.len() == 64
+                {
+                    let ps = self.sig.params[pi]
+                    ptys.push(ps.ty)
                     let raw = if self.sig.abi == GoAbi.Abi0 {
-                        let p = self.fb.fp_ptr_add(self.fp_frame_ptr, self.sig.params[pi].offset)
-                        self.fb.load_mem_ptr(p, self.sig.params[pi].size, false)
+                        let p = self.fb.fp_ptr_add(self.fp_frame_ptr, ps.offset)
+                        self.fb.load_mem_ptr(p, ps.size, false)
                     } else {
-                        let slo = self.ensure_local_lo(pi)
+                        let ridx = resolve_wasm_arg_local(ps.reg_idx, pi)
+                        let slo = self.ensure_local_lo(ridx)
                         self.fb.load_slot_i64(slo)
                     }
-                    cargs.push(self.fb.coerce_i64_to_ty(raw, self.sig.params[pi].ty))
+                    cargs.push(self.fb.coerce_i64_to_ty(raw, ps.ty))
                     pi += 1
                 }
                 var ri = 0
-                while ri < len(self.sig.rets) {
+                while ri < self.sig.rets.len()
+                    invariant 0 <= ri && ri <= self.sig.rets.len()
+                {
                     rtys.push(self.sig.rets[ri].ty)
                     ri += 1
                 }
@@ -1157,16 +1139,25 @@ impl WasmLower {
         td TextDecl,
         sig FuncSig,
         inout mb KirModuleBuilder
-    ) Result[Bool, P9Error] {
+    ) Result[Bool, P9Error]
+        ensures match result {
+        Ok(_) => true
+        Err(_) => td.items.len() > 0
+    }
+    {
         var ptys List[KirTy] = []
         var pi = 0
-        while pi < len(sig.params) {
+        while pi < sig.params.len()
+            invariant 0 <= pi && pi <= sig.params.len()
+        {
             ptys.push(sig.params[pi].ty)
             pi += 1
         }
         var rtys List[KirTy] = []
         var ri = 0
-        while ri < len(sig.rets) {
+        while ri < sig.rets.len()
+            invariant 0 <= ri && ri <= sig.rets.len()
+        {
             rtys.push(sig.rets[ri].ty)
             ri += 1
         }
@@ -1179,11 +1170,14 @@ impl WasmLower {
             sig.cc,
             ctx.expand_non_tv,
         )
+        fb.set_target_policy(ctx.target_policy)
 
         var local_lo List[KirSlotId] = []
         var local_hi List[KirSlotId] = []
         var li = 0
-        while li < 41 {
+        while li < 41
+            invariant 0 <= li && li <= 41 && local_lo.len() == li && local_hi.len() == li
+        {
             local_lo.push(KirSlotId.none())
             local_hi.push(KirSlotId.none())
             li += 1
@@ -1191,7 +1185,9 @@ impl WasmLower {
         var stk_lo List[KirSlotId] = []
         var stk_hi List[KirSlotId] = []
         var si = 0
-        while si < WASM_MAX_STACK {
+        while si < WASM_MAX_STACK
+            invariant 0 <= si && si <= WASM_MAX_STACK && stk_lo.len() == si && stk_hi.len() == si
+        {
             stk_lo.push(KirSlotId.none())
             stk_hi.push(KirSlotId.none())
             si += 1
@@ -1202,7 +1198,9 @@ impl WasmLower {
 
         if sig.abi == GoAbi.Abi0 {
             pi = 0
-            while pi < len(sig.params) {
+            while pi < sig.params.len()
+                invariant 0 <= pi && pi <= sig.params.len()
+            {
                 let ps = sig.params[pi]
                 let pval = fb.coerce_ty_to_i64(fb.param_val(pi), ps.ty)
                 let addr_p = fb.fp_ptr_add(fp_frame_ptr, ps.offset)
@@ -1211,10 +1209,12 @@ impl WasmLower {
             }
         } else {
             pi = 0
-            while pi < len(sig.params) {
+            while pi < sig.params.len()
+                invariant 0 <= pi && pi <= sig.params.len() && local_lo.len() == 41
+            {
                 let ps = sig.params[pi]
                 let pval = fb.coerce_ty_to_i64(fb.param_val(pi), ps.ty)
-                let ridx = if ps.reg_idx.is_valid() && ps.reg_idx.raw() < 36 { ps.reg_idx.raw() } else { pi }
+                let ridx = resolve_wasm_arg_local(ps.reg_idx, pi)
                 if !local_lo[ridx].is_valid() {
                     local_lo[ridx] = fb.alloc_slot(8, 8)
                 }
@@ -1243,12 +1243,18 @@ impl WasmLower {
         }
 
         var ii = 0
-        while ii < len(td.items) {
+        while ii < td.items.len()
+            invariant 0 <= ii && ii <= td.items.len()
+            invariant st.local_lo.len() == 41 && st.local_hi.len() == 41 && st.stk_lo.len() == 64 && st.stk_hi.len() == 64
+        {
             let it = td.items[ii]
             if it.kind == AsmItemKind.Label {
                 st.pending_label = it.label
             } else {
-                discard st.lower_inst(it.inst, mb)?
+                match st.lower_inst(it.inst, mb) {
+                    Ok(_) => {}
+                    Err(e) => return Err(e)
+                }
             }
             ii += 1
         }
@@ -1260,7 +1266,9 @@ impl WasmLower {
         st.emit_epilogue_ret(true)
 
         var dri = 0
-        while dri < len(st.data_refs) {
+        while dri < st.data_refs.len()
+            invariant 0 <= dri && dri <= st.data_refs.len()
+        {
             mb.register_data_ref(st.data_refs[dri])
             dri += 1
         }
