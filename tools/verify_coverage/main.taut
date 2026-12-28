@@ -15,6 +15,7 @@
 
 import std.os.args
 import std.os.env
+import std.os.fs
 import std.os.io
 import std.os.process as proc
 import std.text
@@ -97,6 +98,171 @@ pure fn stage3_output_is_100pct(output Text) Bool {
     output.contains("0 NeedsProofOrSpec") && output.contains("PASS: 100% full proof coverage")
 }
 
+record RatchetLock {
+    pkg     Text
+    ffi_max Int
+}
+
+record RatchetManifest {
+    locked    List[RatchetLock]
+    allowlist List[Text]
+}
+
+pure fn parse_nonneg_int(s Text) Int
+    ensures result >= -1
+{
+    let t = s.trim()
+    if t.len() == 0 || t.len() > 9 {
+        return -1
+    }
+    var acc = 0
+    var i = 0
+    while i < t.len()
+        invariant 0 <= i && i <= t.len() && acc >= 0 && acc <= 999999999
+    {
+        let b = t.byte_at(i)
+        if b < 48 || b > 57 {
+            return -1
+        }
+        if acc > 99999999 {
+            return -1
+        }
+        acc = acc * 10 + (b - 48)
+        i += 1
+    }
+    acc
+}
+
+pure fn parse_ffi_max_token(tok Text) Int
+    ensures result >= -1
+{
+    let n = tok.len()
+    if !tok.starts_with("ffi_max=") || n <= 8 {
+        return -1
+    }
+    let rest = tok.slice(8, n)
+    parse_nonneg_int(rest)
+}
+
+pure fn parse_ratchet_manifest(raw Text) Result[RatchetManifest, Text] {
+    let lines = raw.replace_all("\r", "").split("\n")
+    var locked List[RatchetLock] = []
+    var allowlist List[Text] = []
+    var i = 0
+    while i < lines.len()
+        invariant 0 <= i && i <= lines.len()
+    {
+        let ln = lines[i].trim()
+        if ln.len() > 0 && !ln.starts_with("#") {
+            let parts = ln.split(" ")
+            if parts.len() == 3 && parts[0] == "LOCKED_100" {
+                let fmax = parse_ffi_max_token(parts[2])
+                if fmax < 0 || parts[1].len() == 0 {
+                    return Err(f"malformed LOCKED_100 entry: `{ln}`")
+                }
+                locked.push(RatchetLock { pkg = parts[1], ffi_max = fmax })
+            } else if parts.len() == 3 && parts[0] == "ALLOWLIST" {
+                if parts[1].len() == 0 || parts[2].len() == 0 {
+                    return Err(f"malformed ALLOWLIST entry: `{ln}`")
+                }
+                allowlist.push(f"{parts[1]}::{parts[2]}")
+            } else {
+                return Err(f"unknown manifest directive: `{ln}`")
+            }
+        }
+        i += 1
+    }
+    Ok(RatchetManifest { locked = locked, allowlist = allowlist })
+}
+
+pure fn find_locked_ffi_max(locks List[RatchetLock], pkg Text) Int
+    ensures result >= -1
+{
+    var i = 0
+    while i < locks.len()
+        invariant 0 <= i && i <= locks.len()
+    {
+        if locks[i].pkg == pkg {
+            let fm = locks[i].ffi_max
+            if fm >= 0 {
+                return fm
+            }
+            return 0
+        }
+        i += 1
+    }
+    -1
+}
+
+pure fn list_contains_text(xs List[Text], needle Text) Bool {
+    var i = 0
+    while i < xs.len()
+        invariant 0 <= i && i <= xs.len()
+    {
+        if xs[i] == needle {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// A-12 Monotonic Shrink-Only Ratchet Check:
+///   1. Every `LOCKED_100` package in `base` MUST remain `LOCKED_100` in `cur` with `cur.ffi_max <= base.ffi_max`.
+///   2. Every `ALLOWLIST` entry in `cur` MUST already exist in `base` (ZERO new allowlist entries permitted!).
+pure fn check_ratchet_monotonic(base_raw Text, cur_raw Text) Result[Int, Text] {
+    let base = parse_ratchet_manifest(base_raw)?
+    let cur = parse_ratchet_manifest(cur_raw)?
+
+    var bi = 0
+    while bi < base.locked.len()
+        invariant 0 <= bi && bi <= base.locked.len()
+    {
+        let bl = base.locked[bi]
+        let cur_fmax = find_locked_ffi_max(cur.locked, bl.pkg)
+        if cur_fmax < 0 {
+            return Err(f"A-12 RATCHET VIOLATION: LOCKED_100 package `{bl.pkg}` was removed or downgraded")
+        }
+        if cur_fmax > bl.ffi_max {
+            return Err(f"A-12 RATCHET VIOLATION: LOCKED_100 package `{bl.pkg}` raised ffi_max ({bl.ffi_max} -> {cur_fmax})")
+        }
+        bi += 1
+    }
+
+    var ci = 0
+    while ci < cur.allowlist.len()
+        invariant 0 <= ci && ci <= cur.allowlist.len()
+    {
+        let entry = cur.allowlist[ci]
+        if !list_contains_text(base.allowlist, entry) {
+            return Err(f"A-12 RATCHET VIOLATION: new ALLOWLIST entry `{entry}` forbidden (allowlist is shrink-only!)")
+        }
+        ci += 1
+    }
+
+    Ok(cur.locked.len())
+}
+
+/// Verifies `p9ir`'s manifest locks ALL 13 certified packages at `100.0%` with `ffi_max=0` and `0` allowlist entries.
+pure fn check_p9ir_manifest_100pct(cur_raw Text) Result[Int, Text] {
+    let m = parse_ratchet_manifest(cur_raw)?
+    if m.allowlist.len() != 0 {
+        return Err(f"A-12 LOCK VIOLATION: p9ir is 100%-certified and forbids ALLOWLIST entries (found {m.allowlist.len()})")
+    }
+    let pkgs = certified_packages()
+    var i = 0
+    while i < pkgs.len()
+        invariant 0 <= i && i <= pkgs.len()
+    {
+        let fmax = find_locked_ffi_max(m.locked, pkgs[i])
+        if fmax != 0 {
+            return Err(f"A-12 LOCK VIOLATION: certified package `{pkgs[i]}` must be LOCKED_100 ffi_max=0")
+        }
+        i += 1
+    }
+    Ok(pkgs.len())
+}
+
 pure fn run_self_tests() Bool {
     let root = "/repo/p9ir"
     let local_trap = "  /repo/p9ir/arch/arm64/lower_arm64.taut:10:5 [bounds-check] in `f`: oob"
@@ -113,6 +279,17 @@ pure fn run_self_tests() Bool {
     if has_vacuous_contract_warning("PASS  core") { return false }
     if !stage3_output_is_100pct(clean_s3) { return false }
     if stage3_output_is_100pct(fail_s3) { return false }
+
+    // A-12 Ratchet positive & negative self-tests:
+    let base_m = "LOCKED_100 core ffi_max=0\nALLOWLIST arch/arm64 old_fn\n"
+    let shrunk_m = "LOCKED_100 core ffi_max=0\nLOCKED_100 arch/arm64 ffi_max=0\n"
+    let grown_m = "LOCKED_100 core ffi_max=0\nALLOWLIST arch/arm64 old_fn\nALLOWLIST arch/arm64 new_fn\n"
+    let downgraded_m = "ALLOWLIST core regressed_fn\nALLOWLIST arch/arm64 old_fn\n"
+    let raised_ffi_m = "LOCKED_100 core ffi_max=1\nALLOWLIST arch/arm64 old_fn\n"
+    if check_ratchet_monotonic(base_m, shrunk_m).is_err() { return false }
+    if check_ratchet_monotonic(base_m, grown_m).is_ok() { return false }
+    if check_ratchet_monotonic(base_m, downgraded_m).is_ok() { return false }
+    if check_ratchet_monotonic(base_m, raised_ffi_m).is_ok() { return false }
     true
 }
 
@@ -160,16 +337,20 @@ fn check_stage3_pkg(tautc_bin Text, pkg Text) Int
     0
 }
 
-pub fn main() Int {
+pub fn main() Int
+    ensures result >= 0 && result <= 1
+{
     if !run_self_tests() {
         io.eprintln("FAIL: verify_coverage fail-closed self-test failed")
         return 1
     }
-    io.println("PASS [self-test] repo-local trap & vacuous-contract detectors verified")
+    io.println("PASS [self-test] repo-local trap, vacuous-contract & A-12 ratchet detectors verified")
 
     let cwd = env.Env.cwd()
     let taut_bin = env.Env.get("TAUT_BIN") ?? "taut"
     var tautc_bin = env.Env.get("TAUTC_BIN") ?? ""
+    var manifest_path = "verify/proof_coverage_allowlist.txt"
+    var base_manifest_path = ""
     var check_stage0 = true
     var audit_specs = false
     let argv = args.program_args()
@@ -183,6 +364,16 @@ pub fn main() Int {
             ai += 2
             continue
         }
+        if a == "--manifest" && ai + 1 < argv.len() {
+            manifest_path = argv[ai + 1]
+            ai += 2
+            continue
+        }
+        if a == "--base-manifest" && ai + 1 < argv.len() {
+            base_manifest_path = argv[ai + 1]
+            ai += 2
+            continue
+        }
         if a == "--stage3-only" {
             check_stage0 = false
         }
@@ -190,6 +381,43 @@ pub fn main() Int {
             audit_specs = true
         }
         ai += 1
+    }
+
+    if manifest_path.len() > 0 {
+        let cur_txt = match fs.read(manifest_path) {
+            Ok(s) => s
+            Err(e) => {
+                io.eprintln(f"FAIL [A-12]: cannot read manifest `{manifest_path}`: {e.message()}")
+                return 1
+            }
+        }
+        match check_p9ir_manifest_100pct(cur_txt) {
+            Ok(n_locked) => {
+                io.println(f"PASS [A-12 lock] {manifest_path}: {n_locked}/13 packages LOCKED_100 (0 ALLOWLIST, 0 FFI)")
+            }
+            Err(msg) => {
+                io.eprintln(f"FAIL [A-12 lock]: {msg}")
+                return 1
+            }
+        }
+        if base_manifest_path.len() > 0 {
+            let base_txt = match fs.read(base_manifest_path) {
+                Ok(s) => s
+                Err(e) => {
+                    io.eprintln(f"FAIL [A-12]: cannot read base manifest `{base_manifest_path}`: {e.message()}")
+                    return 1
+                }
+            }
+            match check_ratchet_monotonic(base_txt, cur_txt) {
+                Ok(n_ok) => {
+                    io.println(f"PASS [A-12 ratchet] shrink-only monotonicity verified ({n_ok} LOCKED_100)")
+                }
+                Err(msg) => {
+                    io.eprintln(f"FAIL [A-12 ratchet]: {msg}")
+                    return 1
+                }
+            }
+        }
     }
 
     var failed = 0

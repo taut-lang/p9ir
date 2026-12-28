@@ -78,7 +78,7 @@ jobs:
             fi
           done
 
-      - name: Lean 4 Metatheory Verification (`taut-lean verify-file --strict`, 61 Theorems, 0 sorry, 0 axioms)
+      - name: Lean 4 Metatheory Verification (`taut-lean verify-file --strict`, 693 Metatheory + 68 Direct = 761 Theorems, 0 sorry, 0 axioms)
         shell: bash
         run: |
           set -euo pipefail
@@ -87,6 +87,27 @@ jobs:
           echo "$OUT"
           grep -Fq 'mode=strict-zero-axiom' <<< "$OUT"
           grep -Fq 'axioms=0 certified=0 transitive_axioms=[]' <<< "$OUT"
+
+      - name: A-12 Permanent 100.0% Proof-Coverage Lock, Shrink-Only Ratchet & 158/158 SHA-256 Pins Gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          taut build tools/check_pins --backend kova --opt O2 -o build/check_pins
+          ./build/check_pins --self-test
+          taut build tools/verify_coverage --backend kova --opt O2 -o build/verify_coverage
+          RATCHET_ARGS=(--manifest verify/proof_coverage_allowlist.txt)
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git fetch --no-tags --depth=1 origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+            if git cat-file -e "origin/${BASE_REF}:verify/proof_coverage_allowlist.txt" 2>/dev/null; then
+              git show "origin/${BASE_REF}:verify/proof_coverage_allowlist.txt" > build/base_proof_coverage_allowlist.txt
+              RATCHET_ARGS+=(--base-manifest build/base_proof_coverage_allowlist.txt)
+            fi
+          fi
+          ./build/verify_coverage "${RATCHET_ARGS[@]}"
 
       - name: Restore cached `lint_style` (taut-kit@891b6a8f)
         uses: actions/cache@v4

@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# A-12 Local Pre-Commit Proof-Coverage Ratchet Hook (`git config core.hooksPath .githooks`)
+# Blocks any commit that drops a LOCKED_100 package below 100% or adds any ALLOWLIST entry.
+set -euo pipefail
+ROOT=$(git rev-parse --show-toplevel)
+cd "$ROOT"
+MANIFEST="verify/proof_coverage_allowlist.txt"
+if [ ! -f "$MANIFEST" ]; then
+  echo "FAIL [A-12]: missing $MANIFEST" >&2
+  exit 1
+fi
+BASE_TMP=$(mktemp)
+trap 'rm -f "$BASE_TMP"' EXIT
+if git cat-file -e "HEAD:${MANIFEST}" 2>/dev/null; then
+  git show "HEAD:${MANIFEST}" > "$BASE_TMP"
+  RATCHET_ARGS=(--manifest "$MANIFEST" --base-manifest "$BASE_TMP")
+else
+  RATCHET_ARGS=(--manifest "$MANIFEST")
+fi
+mkdir -p build
+taut build tools/verify_coverage --backend kova --opt O2 -o build/verify_coverage >/dev/null
+./build/verify_coverage "${RATCHET_ARGS[@]}"

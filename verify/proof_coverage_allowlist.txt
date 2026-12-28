@@ -1,0 +1,19 @@
+# A-12 Per-Package 100% Proof-Coverage Lock & Shrink-Only Allowlist Ratchet (`p9ir`)
+# Format:
+#   LOCKED_100 <pkg> ffi_max=<N>    — permanently locked at 100.0% safe coverage (0 non-FFI gaps, 0 W0466, 0 repo-local traps)
+#   ALLOWLIST <pkg> <fn_name>       — shrink-only allowlist (NEVER add entries, NEVER downgrade LOCKED_100, NEVER raise ffi_max)
+#
+# ALL 13/13 non-test packages in `p9ir` are 100.0% certified (`0` ALLOWLIST entries, `0` FFI boundaries).
+LOCKED_100 core ffi_max=0
+LOCKED_100 core/kernels ffi_max=0
+LOCKED_100 arch/amd64 ffi_max=0
+LOCKED_100 arch/arm ffi_max=0
+LOCKED_100 arch/arm64 ffi_max=0
+LOCKED_100 arch/riscv64 ffi_max=0
+LOCKED_100 arch/wasm ffi_max=0
+LOCKED_100 . ffi_max=0
+LOCKED_100 cmd/p9ir ffi_max=0
+LOCKED_100 proofs/p9ir_proofs.taut ffi_max=0
+LOCKED_100 tools/check_pins ffi_max=0
+LOCKED_100 tools/verify_lean4 ffi_max=0
+LOCKED_100 tools/verify_coverage ffi_max=0
