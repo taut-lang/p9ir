@@ -509,12 +509,12 @@ impl WasmLocalId {
 
 /// Check whether two `AbiSlot` lists have identical KIR types (used for tailcall eligibility).
 pub pure fn abi_slot_tys_match(a List[AbiSlot], b List[AbiSlot]) Bool
-    ensures !result || len(a) == len(b)
+    ensures !result || a.len() == b.len()
 {
-    if len(a) != len(b) { return false }
+    if a.len() != b.len() { return false }
     var i = 0
-    while i < len(a)
-        invariant 0 <= i && i <= len(a)
+    while i < a.len()
+        invariant 0 <= i && i <= a.len()
     {
         if a[i].ty != b[i].ty { return false }
         i += 1
@@ -785,13 +785,13 @@ impl TextDecl {
         var has_fp = false
 
         var ii = 0
-        while ii < len(self.items)
-            invariant 0 <= ii && ii <= len(self.items)
+        while ii < self.items.len()
+            invariant 0 <= ii && ii <= self.items.len()
         {
             let it = self.items[ii]
             if it.kind == AsmItemKind.Inst {
                 let ins = it.inst
-                let nops = len(ins.operands)
+                let nops = ins.operands.len()
                 let (ty, sz) = infer_access_width(ins.mnemonic, arch)
                 var oi = 0
                 while oi < nops
@@ -855,13 +855,13 @@ impl TextDecl {
         let ret_reg_idx = arch.ret_reg_id()
 
         ii = 0
-        while ii < len(self.items)
-            invariant 0 <= ii && ii <= len(self.items)
+        while ii < self.items.len()
+            invariant 0 <= ii && ii <= self.items.len()
         {
             let it = self.items[ii]
             if it.kind == AsmItemKind.Inst {
                 let ins = it.inst
-                let nops = len(ins.operands)
+                let nops = ins.operands.len()
                 let is_cmp_or_br = ins.mnemonic.starts_with("CMP") || ins.mnemonic.starts_with("TST")
                     || ins.mnemonic.starts_with("TEQ") || ins.mnemonic.starts_with("TEST")
                     || ins.mnemonic.starts_with("CB") || ins.mnemonic.starts_with("TB")
@@ -880,8 +880,8 @@ impl TextDecl {
                     if !is_dst {
                         let rnames = op.collect_regs()
                         var ri = 0
-                        while ri < len(rnames)
-                            invariant 0 <= ri && ri <= len(rnames)
+                        while ri < rnames.len()
+                            invariant 0 <= ri && ri <= rnames.len()
                         {
                             let ridx = AbiRegId.for_arch(rnames[ri], arch)
                             if ridx.is_valid() && !written_regs.contains(ridx) {
@@ -1134,10 +1134,10 @@ impl AsmFile {
     pub pure fn assemble_data_blobs(self, pkg_prefix Text) Result[List[KirDataBlob], P9Error]
         ensures match result {
         Ok(_) => true
-        Err(_) => len(self.globls) > 0 || len(self.datas) > 0
+        Err(_) => self.globls.len() > 0 || self.datas.len() > 0
     }
     {
-        if len(self.globls) == 0 && len(self.datas) == 0 {
+        if self.globls.len() == 0 && self.datas.len() == 0 {
             return Ok([])
         }
         var order List[Text] = []
@@ -1145,8 +1145,8 @@ impl AsmFile {
         var globl_map = collections.Map[Text, GloblDecl].new()
 
         var gi = 0
-        while gi < len(self.globls)
-            invariant 0 <= gi && gi <= len(self.globls)
+        while gi < self.globls.len()
+            invariant 0 <= gi && gi <= self.globls.len()
         {
             let g = self.globls[gi]
             let sym = sanitize_kir_sym(g.raw_sym, g.is_local, pkg_prefix)
@@ -1161,8 +1161,8 @@ impl AsmFile {
         // Group DATA entries by sanitized symbol name
         var data_syms = collections.Set[Text].new()
         var di = 0
-        while di < len(self.datas)
-            invariant 0 <= di && di <= len(self.datas)
+        while di < self.datas.len()
+            invariant 0 <= di && di <= self.datas.len()
         {
             let d = self.datas[di]
             let sym = sanitize_kir_sym(d.raw_sym, d.is_local, pkg_prefix)
@@ -1176,8 +1176,8 @@ impl AsmFile {
 
         var blobs List[KirDataBlob] = []
         var oi = 0
-        while oi < len(order)
-            invariant 0 <= oi && oi <= len(order)
+        while oi < order.len()
+            invariant 0 <= oi && oi <= order.len()
         {
             let sym = order[oi]
             var is_rodata = false
@@ -1212,8 +1212,8 @@ impl AsmFile {
             // Compute required size across all DATA entries for `sym`
             var total_size = decl_size
             di = 0
-            while di < len(self.datas)
-                invariant 0 <= di && di <= len(self.datas)
+            while di < self.datas.len()
+                invariant 0 <= di && di <= self.datas.len()
             {
                 let d = self.datas[di]
                 if sanitize_kir_sym(d.raw_sym, d.is_local, pkg_prefix) == sym {
@@ -1240,8 +1240,8 @@ impl AsmFile {
             var relocs List[KirDataReloc] = []
 
             di = 0
-            while di < len(self.datas)
-                invariant 0 <= di && di <= len(self.datas)
+            while di < self.datas.len()
+                invariant 0 <= di && di <= self.datas.len()
             {
                 let d = self.datas[di]
                 if sanitize_kir_sym(d.raw_sym, d.is_local, pkg_prefix) == sym {

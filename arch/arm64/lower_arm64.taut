@@ -11,42 +11,51 @@
 import std.text
 import core
 
+record Arm64SysSlots {
+    sp_slot      core.KirSlotId // i64 holding virtual RSP pointer
+    tls_slot     core.KirSlotId // i64 holding virtual TLS pointer (`0(TLS)`)
+    fp_frame_ptr core.KirSlotId // ptr<as0> for ABI0 FP frame
+    flag_n       core.KirSlotId // N (sign bit)
+    flag_z       core.KirSlotId // Z (zero)
+    flag_c       core.KirSlotId // C (carry / !borrow)
+    flag_v       core.KirSlotId // V (signed overflow)
+    ffr_slot     core.KirSlotId // lazy SVE First-Fault Register
+}
+
 pub record Arm64Lower {
-    ctx          core.LowerContext
-    td           core.TextDecl
-    sig          core.FuncSig
-    fb           core.KirFuncBuilder
-    gpr_slots    List[core.KirSlotId] // 31 slots (R0..R30)
-    fp_slots     List[core.KirSlotId] // 32 slots (F0..F31)
-    vec_lo       List[core.KirSlotId] // 32 slots (V0..V31 low 64b)
-    vec_hi       List[core.KirSlotId] // 32 slots (V0..V31 high 64b)
-    sp_slot      core.KirSlotId       // i64 holding virtual RSP pointer
-    tls_slot     core.KirSlotId       // i64 holding virtual TLS pointer (`0(TLS)`)
-    fp_frame_ptr core.KirSlotId       // ptr<as0> for ABI0 FP frame
-    flag_n       core.KirSlotId       // N (sign bit)
-    flag_z       core.KirSlotId       // Z (zero)
-    flag_c       core.KirSlotId       // C (carry / !borrow)
-    flag_v       core.KirSlotId       // V (signed overflow)
-    pred_slots   List[core.KirSlotId] // lazy 16 SVE predicate masks (P0..P15)
-    ffr_slot     core.KirSlotId       // lazy SVE First-Fault Register
-    excl         core.ExclusiveTracker
-    cfg          core.BranchCfg
-    data_refs    List[Text]
+    ctx        core.LowerContext
+    td         core.TextDecl
+    sig        core.FuncSig
+    fb         core.KirFuncBuilder
+    gpr_slots  List[core.KirSlotId] // 31 slots (R0..R30)
+    fp_slots   List[core.KirSlotId] // 32 slots (F0..F31)
+    vec_lo     List[core.KirSlotId] // 32 slots (V0..V31 low 64b)
+    vec_hi     List[core.KirSlotId] // 32 slots (V0..V31 high 64b)
+    pred_slots List[core.KirSlotId] // 16 SVE predicate masks (P0..P15)
+    sys        Arm64SysSlots
+    excl       core.ExclusiveTracker
+    cfg        core.BranchCfg
+    data_refs  List[Text]
 }
 
 impl Arm64Lower {
-    fn read_gpr(inout self, name Text) Result[core.KirValId, core.P9Error] {
+    fn read_gpr(inout self, name Text) Result[core.KirValId, core.P9Error]
+        requires self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        ensures self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+    {
         if core.is_arm64_sp(name) {
-            return Ok(self.fb.load_slot_i64(self.sp_slot))
+            return Ok(self.fb.load_slot_i64(self.sys.sp_slot))
         }
         if name == "NZCV" {
-            let v_e0 = self.fb.load_slot_i64(self.flag_n)
+            let v_e0 = self.fb.load_slot_i64(self.sys.flag_n)
             let n = self.fb.shl_i64_imm(v_e0, 31)
-            let v_e1 = self.fb.load_slot_i64(self.flag_z)
+            let v_e1 = self.fb.load_slot_i64(self.sys.flag_z)
             let z = self.fb.shl_i64_imm(v_e1, 30)
-            let v_e2 = self.fb.load_slot_i64(self.flag_c)
+            let v_e2 = self.fb.load_slot_i64(self.sys.flag_c)
             let c = self.fb.shl_i64_imm(v_e2, 29)
-            let v_e3 = self.fb.load_slot_i64(self.flag_v)
+            let v_e3 = self.fb.load_slot_i64(self.sys.flag_v)
             let v = self.fb.shl_i64_imm(v_e3, 28)
             let v_e4 = self.fb.or_i64(n, z)
             let v_e5 = self.fb.or_i64(c, v)
@@ -59,31 +68,37 @@ impl Arm64Lower {
         if idx.is_zr() {
             return Ok(self.fb.const_i64(0))
         }
-        if idx.is_gp() {
-            return Ok(self.fb.load_slot_i64(self.gpr_slots[idx.raw()]))
+        let ri = idx.raw()
+        if ri >= 0 && ri < 31 {
+            return Ok(self.fb.load_slot_i64(self.gpr_slots[ri]))
         }
         Err(core.P9Error.lower(self.ctx.file_name, self.td.line, "", f"unknown ARM64 GPR `{name}`"))
     }
 
-    fn write_gpr(inout self, name Text, val core.KirValId) Result[Bool, core.P9Error] {
+    fn write_gpr(inout self, name Text, val core.KirValId) Result[Bool, core.P9Error]
+        requires self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        ensures self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+    {
         if core.is_arm64_sp(name) {
-            self.fb.store_slot_i64(self.sp_slot, val)
+            self.fb.store_slot_i64(self.sys.sp_slot, val)
             return Ok(true)
         }
         if name == "NZCV" {
             let c1 = self.fb.const_i64(1)
             let v_e6 = self.fb.lshr_i64_imm(val, 31)
             let v_e7 = self.fb.and_i64(v_e6, c1)
-            self.fb.store_slot_i64(self.flag_n, v_e7)
+            self.fb.store_slot_i64(self.sys.flag_n, v_e7)
             let v_e8 = self.fb.lshr_i64_imm(val, 30)
             let v_e9 = self.fb.and_i64(v_e8, c1)
-            self.fb.store_slot_i64(self.flag_z, v_e9)
+            self.fb.store_slot_i64(self.sys.flag_z, v_e9)
             let v_e10 = self.fb.lshr_i64_imm(val, 29)
             let v_e11 = self.fb.and_i64(v_e10, c1)
-            self.fb.store_slot_i64(self.flag_c, v_e11)
+            self.fb.store_slot_i64(self.sys.flag_c, v_e11)
             let v_e12 = self.fb.lshr_i64_imm(val, 28)
             let v_e13 = self.fb.and_i64(v_e12, c1)
-            self.fb.store_slot_i64(self.flag_v, v_e13)
+            self.fb.store_slot_i64(self.sys.flag_v, v_e13)
             return Ok(true)
         }
         if name == "FPSR" || name == "FPCR" {
@@ -93,45 +108,66 @@ impl Arm64Lower {
         if idx.is_zr() {
             return Ok(true) // writes to ZR are discarded
         }
-        if idx.is_gp() {
-            self.fb.store_slot_i64(self.gpr_slots[idx.raw()], val)
+        let ri = idx.raw()
+        if ri >= 0 && ri < 31 {
+            self.fb.store_slot_i64(self.gpr_slots[ri], val)
             return Ok(true)
         }
         Err(core.P9Error.lower(self.ctx.file_name, self.td.line, "", f"unknown ARM64 destination GPR `{name}`"))
     }
 
-    fn read_fp(inout self, name Text) Result[core.KirValId, core.P9Error] {
-        let idx = core.Arm64FpId.parse(name)
-        if idx.is_valid() {
-            return Ok(self.fb.load_slot_i64(self.fp_slots[idx.raw()]))
+    fn read_fp(inout self, name Text) Result[core.KirValId, core.P9Error]
+        requires self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        ensures self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+    {
+        let ri = core.Arm64FpId.parse(name).raw()
+        if ri >= 0 && ri < 32 {
+            return Ok(self.fb.load_slot_i64(self.fp_slots[ri]))
         }
         Err(core.P9Error.lower(self.ctx.file_name, self.td.line, "", f"unknown ARM64 FP reg `{name}`"))
     }
 
-    fn write_fp(inout self, name Text, val core.KirValId) Result[Bool, core.P9Error] {
-        let idx = core.Arm64FpId.parse(name)
-        if idx.is_valid() {
-            self.fb.store_slot_i64(self.fp_slots[idx.raw()], val)
+    fn write_fp(inout self, name Text, val core.KirValId) Result[Bool, core.P9Error]
+        requires self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        ensures self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+    {
+        let ri = core.Arm64FpId.parse(name).raw()
+        if ri >= 0 && ri < 32 {
+            self.fb.store_slot_i64(self.fp_slots[ri], val)
             return Ok(true)
         }
         Err(core.P9Error.lower(self.ctx.file_name, self.td.line, "", f"unknown ARM64 destination FP reg `{name}`"))
     }
 
-    fn read_vec(inout self, name Text) Result[(core.KirValId, core.KirValId), core.P9Error] {
-        let idx = core.Arm64VecId.parse(name)
-        if idx.is_valid() {
-            let lo = self.fb.load_slot_i64(self.vec_lo[idx.raw()])
-            let hi = self.fb.load_slot_i64(self.vec_hi[idx.raw()])
+    fn read_vec(inout self, name Text) Result[(core.KirValId, core.KirValId), core.P9Error]
+        requires self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        ensures self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+    {
+        let ri = core.Arm64VecId.parse(name).raw()
+        if ri >= 0 && ri < 32 {
+            let lo = self.fb.load_slot_i64(self.vec_lo[ri])
+            let hi = self.fb.load_slot_i64(self.vec_hi[ri])
             return Ok((lo, hi))
         }
         Err(core.P9Error.lower(self.ctx.file_name, self.td.line, "", f"unknown ARM64 vector reg `{name}`"))
     }
 
-    fn write_vec(inout self, name Text, lo core.KirValId, hi core.KirValId) Result[Bool, core.P9Error] {
-        let idx = core.Arm64VecId.parse(name)
-        if idx.is_valid() {
-            self.fb.store_slot_i64(self.vec_lo[idx.raw()], lo)
-            self.fb.store_slot_i64(self.vec_hi[idx.raw()], hi)
+    fn write_vec(inout self, name Text, lo core.KirValId, hi core.KirValId) Result[Bool, core.P9Error]
+        requires self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        ensures self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+    {
+        let ri = core.Arm64VecId.parse(name).raw()
+        if ri >= 0 && ri < 32 {
+            self.fb.store_slot_i64(self.vec_lo[ri], lo)
+            self.fb.store_slot_i64(self.vec_hi[ri], hi)
             return Ok(true)
         }
         Err(core.P9Error.lower(self.ctx.file_name, self.td.line, "", f"unknown ARM64 destination vector reg `{name}`"))
@@ -145,7 +181,12 @@ impl Arm64Lower {
         pre_inc Bool,
         line core.LineNo,
         mn Text
-    ) Result[core.KirValId, core.P9Error] {
+    ) Result[core.KirValId, core.P9Error]
+        requires self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        ensures self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+    {
         match op.kind {
             core.OperandKind.Mem => {
                 let base = self.read_gpr(op.reg)?
@@ -183,14 +224,14 @@ impl Arm64Lower {
                 Ok(addr)
             }
             core.OperandKind.FpSlot => {
-                if !self.fp_frame_ptr.is_valid() {
+                if !self.sys.fp_frame_ptr.is_valid() {
                     return Err(core.P9Error.lower(self.ctx.file_name, line, mn, f"FP slot `{op.reg}+{op.imm}(FP)` used in ABIInternal function without FP frame"))
                 }
-                let p = self.fb.ptr_add_imm(self.fp_frame_ptr, op.imm)
+                let p = self.fb.ptr_add_imm(self.sys.fp_frame_ptr, op.imm)
                 Ok(self.fb.bitcast("i64", p))
             }
             core.OperandKind.SpSlot => {
-                let sp = self.fb.load_slot_i64(self.sp_slot)
+                let sp = self.fb.load_slot_i64(self.sys.sp_slot)
                 if op.imm != 0 {
                     let k = self.fb.const_i64(op.imm)
                     Ok(self.fb.add_i64(sp, k))
@@ -199,7 +240,7 @@ impl Arm64Lower {
                 }
             }
             core.OperandKind.TlsMem => {
-                let tls = self.fb.load_slot_i64(self.tls_slot)
+                let tls = self.fb.load_slot_i64(self.sys.tls_slot)
                 if op.imm != 0 {
                     Ok(self.fb.add_i64_imm(tls, op.imm))
                 } else {
@@ -228,7 +269,12 @@ impl Arm64Lower {
     }
 
     @deny(wildcard_match)
-    fn eval_scalar_op(inout self, op core.Operand, line core.LineNo, mn Text) Result[core.KirValId, core.P9Error] {
+    fn eval_scalar_op(inout self, op core.Operand, line core.LineNo, mn Text) Result[core.KirValId, core.P9Error]
+        requires self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        ensures self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+    {
         match op.kind {
             core.OperandKind.Imm => Ok(self.fb.const_i64(op.imm))
             core.OperandKind.Reg => self.read_gpr(op.reg)
@@ -297,14 +343,14 @@ impl Arm64Lower {
                 }
             }
             core.OperandKind.FpAddr => {
-                if !self.fp_frame_ptr.is_valid() {
+                if !self.sys.fp_frame_ptr.is_valid() {
                     return Err(core.P9Error.lower(self.ctx.file_name, line, mn, f"FP addr `{op.reg}+{op.imm}(FP)` used without ABI0 frame"))
                 }
-                let p = self.fb.ptr_add_imm(self.fp_frame_ptr, op.imm)
+                let p = self.fb.ptr_add_imm(self.sys.fp_frame_ptr, op.imm)
                 Ok(self.fb.bitcast("i64", p))
             }
             core.OperandKind.SpAddr => {
-                let sp = self.fb.load_slot_i64(self.sp_slot)
+                let sp = self.fb.load_slot_i64(self.sys.sp_slot)
                 if op.imm != 0 {
                     Ok(self.fb.add_i64_imm(sp, op.imm))
                 } else {
@@ -339,13 +385,20 @@ impl Arm64Lower {
         }
     }
 
-    fn emit_epilogue_ret(inout self) {
+    fn emit_epilogue_ret(inout self)
+        requires self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        ensures self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+    {
         var rvals List[core.KirValId] = []
         if self.sig.abi == core.GoAbi.Abi0 {
             var ri = 0
-            while ri < len(self.sig.rets) {
+            while ri < self.sig.rets.len()
+                invariant 0 <= ri && ri <= self.sig.rets.len()
+            {
                 let rs = self.sig.rets[ri]
-                let p = self.fb.fp_ptr_add(self.fp_frame_ptr, rs.offset)
+                let p = self.fb.fp_ptr_add(self.sys.fp_frame_ptr, rs.offset)
                 if rs.ty == core.KirTy.F64 {
                     let bits = self.fb.load_mem_ptr(p, 8, false)
                     rvals.push(self.fb.bitcast("f64", bits))
@@ -365,17 +418,21 @@ impl Arm64Lower {
             }
         } else {
             var ri = 0
-            while ri < len(self.sig.rets) {
+            while ri < self.sig.rets.len()
+                invariant 0 <= ri && ri <= self.sig.rets.len()
+            {
                 let rs = self.sig.rets[ri]
                 if rs.ty == core.KirTy.F64 {
-                    let bits = self.fb.load_slot_i64(self.fp_slots[ri])
+                    let fidx = resolve_arm64_arg_fp(ri)
+                    let bits = self.fb.load_slot_i64(self.fp_slots[fidx])
                     rvals.push(self.fb.bitcast("f64", bits))
                 } else if rs.ty == core.KirTy.F32 {
-                    let bits = self.fb.load_slot_i64(self.fp_slots[ri])
+                    let fidx = resolve_arm64_arg_fp(ri)
+                    let bits = self.fb.load_slot_i64(self.fp_slots[fidx])
                     let t32 = self.fb.trunc("i32", bits)
                     rvals.push(self.fb.bitcast("f32", t32))
                 } else {
-                    let ridx = if rs.reg_idx.is_valid() && rs.reg_idx.raw() < 31 { rs.reg_idx.raw() } else { ri }
+                    let ridx = resolve_arm64_arg_gpr(rs.reg_idx, ri)
                     let raw = self.fb.load_slot_i64(self.gpr_slots[ridx])
                     rvals.push(self.fb.coerce_i64_to_ty(raw, rs.ty))
                 }
@@ -394,20 +451,23 @@ impl Arm64Lower {
         idx core.InstrIdx,
         ins core.AsmInst,
         inout mb core.KirModuleBuilder
-    ) Result[Bool, core.P9Error] {
+    ) Result[Bool, core.P9Error]
+        requires self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+        ensures self.gpr_slots.len() == 31 && self.fp_slots.len() == 32 && self.vec_lo.len() == 32
+        && self.vec_hi.len() == 32 && self.pred_slots.len() == 16
+    {
         // Decode `WORD $imm32` inline once (provably non-recursive: eliminates self-SCC frame blowup
         // under Kova Gate P2 `E_RECURSIVE_STACK_FRAME_LIMIT`).
         var cur_ins = ins
         if cur_ins.mnemonic == "WORD" {
-            if len(cur_ins.operands) == 1 && cur_ins.operands[0].kind == core.OperandKind.Imm {
-                match decode_arm64_raw_word(cur_ins.operands[0].imm, cur_ins.line) {
-                    Some(decoded) => {
-                        cur_ins = decoded
-                    }
-                    None => {
-                        self.fb.emit_asm_word(cur_ins.operands[0].imm)
-                        return Ok(true)
-                    }
+            if cur_ins.operands.len() == 1 && cur_ins.operands[0].kind == core.OperandKind.Imm {
+                let dec = decode_arm64_raw_word(cur_ins.operands[0].imm, cur_ins.line)
+                if dec.ok {
+                    cur_ins = dec.inst
+                } else {
+                    self.fb.emit_asm_word(cur_ins.operands[0].imm)
+                    return Ok(true)
                 }
             } else {
                 return Err(core.P9Error.lower(self.ctx.file_name, cur_ins.line, cur_ins.mnemonic, "WORD requires $imm32"))
@@ -415,7 +475,7 @@ impl Arm64Lower {
         }
         let mn = cur_ins.mnemonic
         let ops = cur_ins.operands
-        let nops = len(ops)
+        let nops = ops.len()
         let line = cur_ins.line
 
         // Directives / Hardware hints / No-ops / Barriers / System
@@ -579,12 +639,12 @@ impl Arm64Lower {
                 "ADDS" => self.set_flags_add(lhs, rhs, core.KirValId.none(), false)
                 "ADDSW" => self.set_flags_add(lhs, rhs, core.KirValId.none(), true)
                 "ADC" => {
-                    let cin = self.fb.load_slot_i64(self.flag_c)
+                    let cin = self.fb.load_slot_i64(self.sys.flag_c)
                     let v_e32 = self.fb.add_i64(lhs, rhs)
                     self.fb.add_i64(v_e32, cin)
                 }
                 "ADCS" => {
-                    let cin = self.fb.load_slot_i64(self.flag_c)
+                    let cin = self.fb.load_slot_i64(self.sys.flag_c)
                     self.set_flags_add(lhs, rhs, cin, false)
                 }
                 "SUB" => self.fb.sub_i64(lhs, rhs)
@@ -595,7 +655,7 @@ impl Arm64Lower {
                 "SUBS" => self.set_flags_sub(lhs, rhs, false, false)
                 "SUBSW" => self.set_flags_sub(lhs, rhs, false, true)
                 "SBC" => {
-                    let cin = self.fb.load_slot_i64(self.flag_c)
+                    let cin = self.fb.load_slot_i64(self.sys.flag_c)
                     let c1 = self.fb.const_i64(1)
                     let borrow = self.fb.sub_i64(c1, cin)
                     let v_e34 = self.fb.sub_i64(lhs, rhs)
@@ -806,8 +866,9 @@ impl Arm64Lower {
             let bits = if is_w { 32 } else { 64 }
             let lsb = ops[0].imm & (bits - 1)
             let rn = self.eval_scalar_op(ops[1], line, mn)?
-            let w = ops[2].imm
-            let shl_amt = core.ShiftAmt64.clamp(64 - lsb - w).raw()
+            let w_raw = ops[2].imm
+            let w = if w_raw <= 0 { 1 } else if w_raw > bits { bits } else { w_raw }
+            let shl_amt = core.ShiftAmt64.clamp((64 - lsb) - w).raw()
             let shr_amt = core.ShiftAmt64.clamp(64 - w).raw()
             let top = self.fb.shl_i64_imm(rn, shl_amt)
             let raw = if is_s { self.fb.ashr_i64_imm(top, shr_amt) } else { self.fb.lshr_i64_imm(top, shr_amt) }
@@ -1070,16 +1131,25 @@ impl Arm64Lower {
         td core.TextDecl,
         sig core.FuncSig,
         inout mb core.KirModuleBuilder
-    ) Result[Bool, core.P9Error] {
+    ) Result[Bool, core.P9Error]
+        ensures match result {
+        Ok(_) => true
+        Err(_) => td.items.len() > 0
+    }
+    {
         var ptys List[core.KirTy] = []
         var pi = 0
-        while pi < len(sig.params) {
+        while pi < sig.params.len()
+            invariant 0 <= pi && pi <= sig.params.len()
+        {
             ptys.push(sig.params[pi].ty)
             pi += 1
         }
         var rtys List[core.KirTy] = []
         var ri = 0
-        while ri < len(sig.rets) {
+        while ri < sig.rets.len()
+            invariant 0 <= ri && ri <= sig.rets.len()
+        {
             rtys.push(sig.rets[ri].ty)
             ri += 1
         }
@@ -1097,26 +1167,33 @@ impl Arm64Lower {
         // Hoist register, FP, vector, flag, SP, TLS, exclusive & ABI0 FP frame slots into `bb0`
         var gpr_slots List[core.KirSlotId] = []
         var g = 0
-        while g < 31 {
+        while g < 31
+            invariant 0 <= g && g <= 31 && gpr_slots.len() == g
+        {
             gpr_slots.push(fb.alloc_slot(8, 8))
             g += 1
         }
         var fp_slots List[core.KirSlotId] = []
         var f = 0
-        while f < 32 {
+        while f < 32
+            invariant 0 <= f && f <= 32 && fp_slots.len() == f
+        {
             fp_slots.push(fb.alloc_slot(8, 8))
             f += 1
         }
         var vec_lo List[core.KirSlotId] = []
         var vec_hi List[core.KirSlotId] = []
         var v = 0
-        while v < 32 {
+        while v < 32
+            invariant 0 <= v && v <= 32 && vec_lo.len() == v && vec_hi.len() == v
+        {
             vec_lo.push(fb.alloc_slot(8, 8))
             vec_hi.push(fb.alloc_slot(8, 8))
             v += 1
         }
 
-        let local_sz = if td.frame_size > 0 { td.frame_size + 128 } else { 256 }
+        let clamped_fs = if td.frame_size > 1048576 { 1048576 } else if td.frame_size > 0 { td.frame_size } else { 0 }
+        let local_sz = if clamped_fs > 0 { clamped_fs + 128 } else { 256 }
         let raw_sp_buf = fb.alloc_slot(local_sz, 16)
         let raw_tls_buf = fb.alloc_slot(64, 8)
         let sp_slot = fb.alloc_slot(8, 8)
@@ -1143,7 +1220,9 @@ impl Arm64Lower {
         fb.store_slot_i64(flag_v, z0)
         var uses_vec = false
         var vi_chk = 0
-        while vi_chk < len(td.items) && !uses_vec {
+        while vi_chk < td.items.len() && !uses_vec
+            invariant 0 <= vi_chk && vi_chk <= td.items.len()
+        {
             if td.items[vi_chk].kind == core.AsmItemKind.Inst {
                 let imn = td.items[vi_chk].inst.mnemonic
                 if imn.starts_with("V") || imn.starts_with("AES") || imn.starts_with("SHA")
@@ -1155,7 +1234,9 @@ impl Arm64Lower {
         }
         if uses_vec {
             var vz = 0
-            while vz < 32 {
+            while vz < 32
+                invariant 0 <= vz && vz <= 32
+            {
                 fb.store_slot_i64(vec_lo[vz], z0)
                 fb.store_slot_i64(vec_hi[vz], z0)
                 vz += 1
@@ -1164,7 +1245,9 @@ impl Arm64Lower {
 
         if sig.abi == core.GoAbi.Abi0 {
             pi = 0
-            while pi < len(sig.params) {
+            while pi < sig.params.len()
+                invariant 0 <= pi && pi <= sig.params.len()
+            {
                 let ps = sig.params[pi]
                 let pval = fb.coerce_ty_to_i64(fb.param_val(pi), ps.ty)
                 let addr_p = fb.fp_ptr_add(fp_frame_ptr, ps.offset)
@@ -1173,13 +1256,16 @@ impl Arm64Lower {
             }
         } else {
             pi = 0
-            while pi < len(sig.params) {
+            while pi < sig.params.len()
+                invariant 0 <= pi && pi <= sig.params.len()
+            {
                 let ps = sig.params[pi]
                 let pval = fb.coerce_ty_to_i64(fb.param_val(pi), ps.ty)
                 if ps.ty == core.KirTy.F64 || ps.ty == core.KirTy.F32 {
-                    fb.store_slot_i64(fp_slots[pi], pval)
+                    let fidx = resolve_arm64_arg_fp(pi)
+                    fb.store_slot_i64(fp_slots[fidx], pval)
                 } else {
-                    let ridx = if ps.reg_idx.is_valid() && ps.reg_idx.raw() < 31 { ps.reg_idx.raw() } else { pi }
+                    let ridx = resolve_arm64_arg_gpr(ps.reg_idx, pi)
                     fb.store_slot_i64(gpr_slots[ridx], pval)
                 }
                 pi += 1
@@ -1189,7 +1275,9 @@ impl Arm64Lower {
         // Flatten instructions and map labels + PC-relative targets to basic blocks via shared `BranchCfg`
         var plan = core.BranchCfgPlan.flatten(td.items)
         var k = 0
-        while k < plan.len() {
+        while k < plan.insts.len()
+            invariant 0 <= k && k <= plan.insts.len()
+        {
             let mn = plan.insts[k].mnemonic
             let is_br = mn.match("B" | "JMP" | "RET" | "CBZ" | "CBZW" | "CBNZ" | "CBNZW" | "TBZ" | "TBNZ")
                 || (mn.starts_with("B") && mn.len() == 3 && is_arm64_cond_name(mn[1..3]))
@@ -1199,7 +1287,29 @@ impl Arm64Lower {
             k += 1
         }
         let cfg = plan.build(fb)
+        fb.switch_to(cfg.first_bb)
+        if td.items.len() == 0 {
+            cfg.enter_end_block(fb)
+        }
 
+        var pred_slots List[core.KirSlotId] = []
+        var ps_i = 0
+        while ps_i < 16
+            invariant 0 <= ps_i && ps_i <= 16 && pred_slots.len() == ps_i
+        {
+            pred_slots.push(core.KirSlotId.none())
+            ps_i += 1
+        }
+        let sys = Arm64SysSlots {
+            sp_slot,
+            tls_slot,
+            fp_frame_ptr,
+            flag_n,
+            flag_z,
+            flag_c,
+            flag_v,
+            ffr_slot = core.KirSlotId.none(),
+        }
         var st = Arm64Lower {
             ctx,
             td,
@@ -1209,28 +1319,33 @@ impl Arm64Lower {
             fp_slots,
             vec_lo,
             vec_hi,
-            sp_slot,
-            tls_slot,
-            fp_frame_ptr,
-            flag_n,
-            flag_z,
-            flag_c,
-            flag_v,
-            pred_slots = [],
-            ffr_slot = core.KirSlotId.none(),
+            pred_slots,
+            sys,
             excl,
             cfg,
             data_refs = [],
         }
 
-        let ninst = st.cfg.len()
-        st.fb.switch_to(st.cfg.first_bb)
+        if td.items.len() == 0 {
+            if !st.fb.cur_terminated() {
+                st.emit_epilogue_ret()
+            }
+            mb.add_func_builder(st.fb)
+            return Ok(true)
+        }
         k = 0
-        while k < ninst {
+        while k < st.cfg.insts.len()
+            invariant 0 <= k && k <= st.cfg.insts.len()
+            invariant st.gpr_slots.len() == 31 && st.fp_slots.len() == 32 && st.vec_lo.len() == 32 && st.vec_hi.len() == 32
+            && st.pred_slots.len() == 16
+        {
             let ki = core.InstrIdx.from(k)
             st.cfg.enter_inst_block(ki, st.fb)
             let ins_k = st.cfg.insts[k]
-            discard st.lower_inst(ki, ins_k, mb)?
+            match st.lower_inst(ki, ins_k, mb) {
+                Ok(_) => {}
+                Err(e) => return Err(e)
+            }
             k += 1
         }
 
@@ -1240,7 +1355,9 @@ impl Arm64Lower {
         }
 
         var dri = 0
-        while dri < len(st.data_refs) {
+        while dri < st.data_refs.len()
+            invariant 0 <= dri && dri <= st.data_refs.len()
+        {
             mb.register_data_ref(st.data_refs[dri])
             dri += 1
         }

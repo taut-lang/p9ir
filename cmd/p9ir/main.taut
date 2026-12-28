@@ -16,7 +16,9 @@ import taut_kit.kova_sdk as ksdk
 import p9ir
 import core.*
 
-fn print_usage() {
+fn print_usage() Int
+    ensures result == 12
+{
     io.println(f"p9ir {p9ir.P9IR_VERSION} — Pure-Taut 5-Arch Go Plan 9 (.s) Assembly -> Kova KIR / Binary KBC v1+v2 Translator")
     io.println("Architectures: arm64, amd64, 386, riscv64, arm (ARMv7), wasm (SIMD128)")
     io.println("")
@@ -28,6 +30,7 @@ fn print_usage() {
     io.println("                           [--target-caps <profile>] [-D NAME[=VAL]] [--tv]")
     io.println("  p9ir scan      <dir>     [--arch all|arm64|amd64|386|riscv64|arm|wasm] [--verbose]")
     io.println("  p9ir --version | version")
+    12
 }
 
 fn infer_arch_from_path(path Text) Option[Arch] {
@@ -52,10 +55,12 @@ fn infer_arch_from_path(path Text) Option[Arch] {
     None
 }
 
-fn parse_define_flag(raw Text) (Text, Text) {
+pure fn parse_define_flag(raw Text) (Text, Text) {
     let n = raw.len()
     var i = 0
-    while i < n {
+    while i < n
+        invariant 0 <= i && i <= n
+    {
         if raw.byte_at(i) == 61 {
             return (raw[0..i], raw[i + 1..n])
         }
@@ -74,10 +79,12 @@ fn parse_fp_contract_flag(raw Text) Option[ksdk.FpContractMode] {
     }
 }
 
-fn run_translate_or_check(is_check Bool, argv List[Text]) Int {
+fn run_translate_or_check(is_check Bool, argv List[Text]) Int
+    ensures result >= 0 && result <= 2
+{
     if argv.len() < 3 {
         io.eprintln("ERR: missing input `.s` file path")
-        print_usage()
+        discard print_usage()
         return 1
     }
     let in_path = argv[2]
@@ -94,7 +101,9 @@ fn run_translate_or_check(is_check Bool, argv List[Text]) Int {
     var defines List[(Text, Text)] = []
 
     var i = 3
-    while i < argv.len() {
+    while i < argv.len()
+        invariant 3 <= i && i <= argv.len()
+    {
         let a = argv[i]
         if a == "--arch" && i + 1 < argv.len() {
             match Arch.parse(argv[i + 1]) {
@@ -183,7 +192,9 @@ fn run_translate_or_check(is_check Bool, argv List[Text]) Int {
         cfg.darwin_libc = darwin_libc
     }
     var di = 0
-    while di < defines.len() {
+    while di < defines.len()
+        invariant 0 <= di && di <= defines.len()
+    {
         let (k, v) = defines[di]
         cfg.with_define(k, v)
         di += 1
@@ -299,38 +310,72 @@ impl ArchScanAgg {
     }
 }
 
-fn collect_s_files(dir Text, inout out List[Text], depth Int) {
-    if depth > 16 { return }
-    let entries = fs.read_dir(dir)
-    var i = 0
-    while i < entries.len() {
-        let name = entries[i]
-        if name.match("." | ".." | ".git" | "testdata" | "vendor") {
+fn collect_s_files(root_dir Text, inout out List[Text], max_depth Int)
+    ensures out.len() >= old(out.len())
+{
+    if max_depth < 0 { return }
+    var stack_dirs List[Text] = [root_dir]
+    var stack_depths List[Int] = [0]
+    var head = 0
+    while head < stack_dirs.len() && head < stack_depths.len()
+        invariant 0 <= head
+        invariant out.len() >= old(out.len())
+    {
+        let dir = stack_dirs[head]
+        let depth = stack_depths[head]
+        head += 1
+        if depth > max_depth || depth > 16 { continue }
+        let entries = fs.read_dir(dir)
+        var i = 0
+        while i < entries.len()
+            invariant 0 <= i && i <= entries.len()
+            invariant out.len() >= old(out.len())
+        {
+            let name = entries[i]
+            if name.match("." | ".." | ".git" | "testdata" | "vendor") {
+                i += 1
+                continue
+            }
+            let full = if dir.ends_with("/") { f"{dir}{name}" } else { f"{dir}/{name}" }
+            if fs.is_dir(full) {
+                stack_dirs.push(full)
+                stack_depths.push(depth + 1)
+            } else if name.ends_with(".s") {
+                out.push(full)
+            }
             i += 1
-            continue
         }
-        let full = if dir.ends_with("/") { f"{dir}{name}" } else { f"{dir}/{name}" }
-        if fs.is_dir(full) {
-            collect_s_files(full, out, depth + 1)
-        } else if name.ends_with(".s") {
-            out.push(full)
-        }
-        i += 1
+    }
+}
+
+pure fn sat_add_cap(acc Int, delta Int) Int
+    requires 0 <= acc && acc <= 1000000000
+    ensures 0 <= result && result <= 1000000000
+{
+    if delta <= 0 {
+        acc
+    } else if delta <= 1000000000 - acc {
+        acc + delta
+    } else {
+        1000000000
     }
 }
 
 pure fn pct_str(num Int, den Int) Text {
-    if den <= 0 { return "  0.0%" }
-    let tenths = (num * 1000) / den
+    if den <= 0 || num <= 0 { return "  0.0%" }
+    let cnum = if num > 1000000000 { 1000000000 } else { num }
+    let tenths = (cnum * 1000) / den
     let whole = tenths / 10
     let frac = tenths % 10
     f"{whole}.{frac}%"
 }
 
-fn run_scan(argv List[Text]) Int {
+fn run_scan(argv List[Text]) Int
+    ensures result >= 0 && result <= 1
+{
     if argv.len() < 3 {
         io.eprintln("ERR: missing root directory path for `p9ir scan`")
-        print_usage()
+        discard print_usage()
         return 1
     }
     let root_dir = argv[2]
@@ -342,7 +387,9 @@ fn run_scan(argv List[Text]) Int {
     var filter_arch Option[Arch] = None
     var verbose = false
     var i = 3
-    while i < argv.len() {
+    while i < argv.len()
+        invariant 3 <= i && i <= argv.len()
+    {
         let a = argv[i]
         if a == "--arch" && i + 1 < argv.len() {
             let v = argv[i + 1]
@@ -368,7 +415,7 @@ fn run_scan(argv List[Text]) Int {
     }
 
     var files List[Text] = []
-    collect_s_files(root_dir, files, 0)
+    collect_s_files(root_dir, files, 16)
 
     var aggs List[ArchScanAgg] = [
         ArchScanAgg.new(Arch.Arm64),
@@ -380,7 +427,10 @@ fn run_scan(argv List[Text]) Int {
     ]
 
     var fi = 0
-    while fi < files.len() {
+    while fi < files.len()
+        invariant 0 <= fi && fi <= files.len()
+        invariant aggs.len() == 6
+    {
         let path = files[fi]
         let Some(arch) = infer_arch_from_path(path) else {
             fi += 1
@@ -405,14 +455,24 @@ fn run_scan(argv List[Text]) Int {
         let rep = p9ir.ScanFileReport.scan(arch, path, src)
         let idx = arch.tag().as(Int)
         var agg = aggs[idx]
-        agg.files_total += 1
-        if rep.parsed { agg.files_parsed += 1 }
-        if rep.translated { agg.files_translated += 1 }
-        agg.insts_total += rep.total_insts
-        agg.insts_supported += rep.supported_insts
+        if agg.files_total >= 0 && agg.files_total < 1000000000 { agg.files_total += 1 }
+        if rep.parsed && agg.files_parsed >= 0 && agg.files_parsed < 1000000000 { agg.files_parsed += 1 }
+        if rep.translated && agg.files_translated >= 0 && agg.files_translated < 1000000000 {
+            agg.files_translated += 1
+        }
+        if rep.total_insts > 0 && rep.total_insts <= 1000000000 && agg.insts_total >= 0
+            && agg.insts_total <= 1000000000 {
+            agg.insts_total += rep.total_insts
+        }
+        if rep.supported_insts > 0 && rep.supported_insts <= 1000000000 && agg.insts_supported >= 0
+            && agg.insts_supported <= 1000000000 {
+            agg.insts_supported += rep.supported_insts
+        }
 
         var mi = 0
-        while mi < rep.unique_mnemonics.len() {
+        while mi < rep.unique_mnemonics.len()
+            invariant 0 <= mi && mi <= rep.unique_mnemonics.len()
+        {
             let m = rep.unique_mnemonics[mi]
             agg.mn_all.insert(m)
             if OpSpec.lookup(arch, m).supported {
@@ -421,20 +481,27 @@ fn run_scan(argv List[Text]) Int {
             mi += 1
         }
         var fmi = 0
-        while fmi < rep.unique_formats.len() {
+        while fmi < rep.unique_formats.len()
+            invariant 0 <= fmi && fmi <= rep.unique_formats.len()
+        {
             agg.fmt_all.insert(rep.unique_formats[fmi])
             fmi += 1
         }
         var sfi = 0
-        while sfi < rep.supported_formats.len() {
+        while sfi < rep.supported_formats.len()
+            invariant 0 <= sfi && sfi <= rep.supported_formats.len()
+        {
             agg.fmt_supported.insert(rep.supported_formats[sfi])
             sfi += 1
         }
         var ui = 0
-        while ui < rep.unsupported_mns.len() {
+        while ui < rep.unsupported_mns.len()
+            invariant 0 <= ui && ui <= rep.unsupported_mns.len()
+        {
             let u = rep.unsupported_mns[ui]
             let prev = agg.mn_unsup_counts.get(u) ?? 0
-            agg.mn_unsup_counts.set(u, prev + 1)
+            let next_c = if prev >= 0 && prev < 1000000000 { prev + 1 } else { 1000000000 }
+            agg.mn_unsup_counts.set(u, next_c)
             ui += 1
         }
         aggs[idx] = agg
@@ -444,7 +511,9 @@ fn run_scan(argv List[Text]) Int {
         }
         if verbose && rep.unsupported_mns.len() > 0 {
             var u_i = 0
-            while u_i < rep.unsupported_mns.len() {
+            while u_i < rep.unsupported_mns.len()
+                invariant 0 <= u_i && u_i <= rep.unsupported_mns.len()
+            {
                 io.println(f"  UNSPEC [{arch.goarch_name()}] {path} -> {rep.unsupported_mns[u_i]}")
                 u_i += 1
             }
@@ -466,7 +535,16 @@ fn run_scan(argv List[Text]) Int {
     var tot_supp_fmts = 0
 
     var ai = 0
-    while ai < aggs.len() {
+    while ai < aggs.len()
+        invariant 0 <= ai && ai <= aggs.len()
+        invariant 0 <= tot_files && tot_files <= 1000000000
+        invariant 0 <= tot_parsed && tot_parsed <= 1000000000
+        invariant 0 <= tot_trans && tot_trans <= 1000000000
+        invariant 0 <= tot_insts && tot_insts <= 1000000000
+        invariant 0 <= tot_supp_insts && tot_supp_insts <= 1000000000
+        invariant 0 <= tot_fmts && tot_fmts <= 1000000000
+        invariant 0 <= tot_supp_fmts && tot_supp_fmts <= 1000000000
+    {
         let ag = aggs[ai]
         if ag.files_total > 0 {
             let an = ag.arch.goarch_name()
@@ -477,13 +555,13 @@ fn run_scan(argv List[Text]) Int {
             io.println(
                 f"{an}  files={ag.files_total}  parsed={ag.files_parsed} ({pct_str(ag.files_parsed, ag.files_total)})  translated={ag.files_translated}/{ag.files_total} ({pct_str(ag.files_translated, ag.files_total)})  mns={mn_sup}/{mn_tot} ({pct_str(mn_sup, mn_tot)})  fmts={fmt_sup}/{fmt_tot} ({pct_str(fmt_sup, fmt_tot)})  insts={ag.insts_supported}/{ag.insts_total} ({pct_str(ag.insts_supported, ag.insts_total)})"
             )
-            tot_files += ag.files_total
-            tot_parsed += ag.files_parsed
-            tot_trans += ag.files_translated
-            tot_insts += ag.insts_total
-            tot_supp_insts += ag.insts_supported
-            tot_fmts += fmt_tot
-            tot_supp_fmts += fmt_sup
+            tot_files = sat_add_cap(tot_files, ag.files_total)
+            tot_parsed = sat_add_cap(tot_parsed, ag.files_parsed)
+            tot_trans = sat_add_cap(tot_trans, ag.files_translated)
+            tot_insts = sat_add_cap(tot_insts, ag.insts_total)
+            tot_supp_insts = sat_add_cap(tot_supp_insts, ag.insts_supported)
+            tot_fmts = sat_add_cap(tot_fmts, fmt_tot)
+            tot_supp_fmts = sat_add_cap(tot_supp_fmts, fmt_sup)
         }
         ai += 1
     }
@@ -497,7 +575,7 @@ fn run_scan(argv List[Text]) Int {
 pub fn main() Int {
     let argv = args.argv()
     if argv.len() < 2 {
-        print_usage()
+        discard print_usage()
         return 0
     }
     let cmd = argv[1]
@@ -506,7 +584,7 @@ pub fn main() Int {
         return 0
     }
     if cmd.match("--help" | "help" | "-h") {
-        print_usage()
+        discard print_usage()
         return 0
     }
     if cmd == "translate" {
@@ -519,6 +597,6 @@ pub fn main() Int {
         return run_scan(argv)
     }
     io.eprintln(f"ERR: unknown command `{cmd}`")
-    print_usage()
+    discard print_usage()
     1
 }

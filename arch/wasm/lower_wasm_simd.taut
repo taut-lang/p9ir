@@ -18,13 +18,20 @@ impl WasmLower {
     // Generic Dual-i64 V128 Lane Helpers (16x8b, 8x16b, 4x32b, 2x64b)
     // =========================================================================
 
-    fn v128_get_lane(inout self, lo KirValId, hi KirValId, lane_bits Int, idx Int, is_signed Bool) KirValId {
+    fn v128_get_lane(inout self, lo KirValId, hi KirValId, lane_bits Int, idx Int, is_signed Bool) KirValId
+        requires 8 <= lane_bits && lane_bits <= 64
+        requires 0 <= idx && idx < 16
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         if lane_bits == 64 {
             return if idx == 0 { lo } else { hi }
         }
         let per_word = if lane_bits == 8 { 8 } else if lane_bits == 16 { 4 } else { 2 }
         let word = if idx < per_word { lo } else { hi }
-        let sh = (idx & (per_word - 1)) * lane_bits
+        let sub = if per_word == 8 { idx & 7 } else if per_word == 4 { idx & 3 } else { idx & 1 }
+        let sh = sub * lane_bits
         let raw = if sh > 0 { self.fb.lshr_i64_imm(word, sh) } else { word }
         match lane_bits {
             8 => if is_signed { self.fb.sext8_i64(raw) } else { self.fb.zext8_i64(raw) }
@@ -33,8 +40,14 @@ impl WasmLower {
         }
     }
 
-    fn v128_pack_lanes(inout self, vals List[KirValId], lane_bits Int) (KirValId, KirValId) {
-        let n = len(vals)
+    fn v128_pack_lanes(inout self, vals List[KirValId], lane_bits Int) (KirValId, KirValId)
+        requires 8 <= lane_bits && lane_bits <= 64
+        requires vals.len() <= 16
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
+        let n = vals.len()
         if lane_bits == 64 && n >= 2 {
             return (vals[0], vals[1])
         }
@@ -42,13 +55,16 @@ impl WasmLower {
         var lo = self.fb.const_i64(0)
         var hi = self.fb.const_i64(0)
         var i = 0
-        while i < n {
+        while i < n
+            invariant 0 <= i && i <= n
+        {
             let masked = match lane_bits {
                 8 => self.fb.zext8_i64(vals[i])
                 16 => self.fb.zext16_i64(vals[i])
                 _ => self.fb.zext32_i64(vals[i])
             }
-            let sh = (i & (per_word - 1)) * lane_bits
+            let sub = if per_word == 8 { i & 7 } else if per_word == 4 { i & 3 } else { i & 1 }
+            let sh = sub * lane_bits
             let placed = if sh > 0 { self.fb.shl_i64_imm(masked, sh) } else { masked }
             if i < per_word {
                 lo = self.fb.or_i64(lo, placed)
@@ -60,7 +76,11 @@ impl WasmLower {
         (lo, hi)
     }
 
-    fn v128_sat_clip(inout self, v KirValId, lane_bits Int, is_signed Bool) KirValId {
+    fn v128_sat_clip(inout self, v KirValId, lane_bits Int, is_signed Bool) KirValId
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         var min_v = 0
         var max_v = 4294967295
         if lane_bits == 8 {
@@ -91,7 +111,11 @@ impl WasmLower {
         self.fb.select_i64(lt_min, cmin, hi_c)
     }
 
-    fn v128_f32_unary(inout self, op Text, a32 KirValId) KirValId {
+    fn v128_f32_unary(inout self, op Text, a32 KirValId) KirValId
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         if op == "Abs" { return self.fb.and_i64_imm(a32, 2147483647) }
         if op == "Neg" { return self.fb.xor_i64_imm(a32, 2147483648) }
         if op == "Sqrt" { return self.fb.fp_sqrt_f32(a32) }
@@ -105,7 +129,11 @@ impl WasmLower {
         self.fb.f64_to_f32_bits(r64)
     }
 
-    fn v128_f64_unary(inout self, op Text, a64 KirValId) KirValId {
+    fn v128_f64_unary(inout self, op Text, a64 KirValId) KirValId
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         match op {
             "Abs" => self.fb.fp_abs_f64(a64)
             "Neg" => self.fb.fp_neg_f64(a64)
@@ -117,7 +145,11 @@ impl WasmLower {
         }
     }
 
-    fn v128_fp_binop(inout self, op Text, is_f32 Bool, a KirValId, b KirValId) KirValId {
+    fn v128_fp_binop(inout self, op Text, is_f32 Bool, a KirValId, b KirValId) KirValId
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         match op {
             "Add" => if is_f32 { self.fb.fp_binop_f32("fadd", a, b) } else { self.fb.fp_binop_f64("fadd", a, b) }
             "Sub" => if is_f32 { self.fb.fp_binop_f32("fsub", a, b) } else { self.fb.fp_binop_f64("fsub", a, b) }
@@ -134,7 +166,11 @@ impl WasmLower {
         }
     }
 
-    fn v128_fp_cmp(inout self, op Text, is_f32 Bool, a KirValId, b KirValId) KirValId {
+    fn v128_fp_cmp(inout self, op Text, is_f32 Bool, a KirValId, b KirValId) KirValId
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         let m1 = self.fb.const_i64(-1)
         let z0 = self.fb.const_i64(0)
         if op == "Ne" {
@@ -148,7 +184,11 @@ impl WasmLower {
         self.fb.select_i64(c, m1, z0)
     }
 
-    fn v128_trunc_sat_lane(inout self, f_bits KirValId, is_f32 Bool, is_signed Bool) KirValId {
+    fn v128_trunc_sat_lane(inout self, f_bits KirValId, is_f32 Bool, is_signed Bool) KirValId
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         let f64_v = if is_f32 { self.fb.f32_to_f64_bits(f_bits) } else { f_bits }
         let z0 = self.fb.const_i64(0)
         let is_ord = self.fb.fp_cmp_f64("oeq", f64_v, f64_v)
@@ -171,7 +211,14 @@ impl WasmLower {
     // 1. Extended Scalar F32 / Extend / Convert / TruncSat / Memory Ops
     // =========================================================================
 
-    fn lower_wasm_scalar_ext(inout self, mn Text) Bool {
+    fn lower_wasm_scalar_ext(inout self, mn Text) Bool
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
+        if mn.len() < 3 {
+            return false
+        }
         match mn {
             "I32Extend8S" => {
                 let v_e6 = self.pop_scalar()
@@ -343,19 +390,26 @@ impl WasmLower {
     // 2. Full 14-Shape WebAssembly SIMD128 & Relaxed-SIMD Lowerer
     // =========================================================================
 
-    fn lower_simd128(inout self, ins AsmInst) Result[Bool, P9Error] {
+    fn lower_simd128(inout self, ins AsmInst) Result[Bool, P9Error]
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         let mn = ins.mnemonic
         let ops = ins.operands
-        let nops = len(ops)
+        let nops = ops.len()
 
         // ---- 2a. V128 Memory Loads / Stores / Const / Bitwise / AnyTrue ----
         if mn.starts_with("V128") {
-            return self.lower_v128_core(mn, ops, nops)
+            return self.lower_v128_core(mn, ops)
+        }
+        if mn.len() < 5 {
+            return Ok(false)
         }
 
         // ---- 2b. Identify Lane Shape (`I8x16`, `I16x8`, `I32x4`, `I64x2`, `F32x4`, `F64x2`) ----
-        var lane_bits = 0
-        var nlanes = 0
+        var lane_bits = 8
+        var nlanes = 16
         var is_float = false
         var suf = ""
         if mn.starts_with("I8x16") {
@@ -392,12 +446,20 @@ impl WasmLower {
         }
         else { return Ok(false) }
 
+        if lane_bits < 8 || lane_bits > 64 || nlanes < 2 || nlanes > 16 {
+            return Ok(false)
+        }
+
         // ---- 2c. Splat / ExtractLane / ReplaceLane ----
         if suf == "Splat" {
             let v = self.pop_scalar()
             var out List[KirValId] = []
             var i = 0
-            while i < nlanes {
+            while i < nlanes
+                invariant 0 <= i && i <= nlanes && out.len() == i
+                invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                && self.stk_hi.len() == 64
+            {
                 out.push(v)
                 i += 1
             }
@@ -407,7 +469,8 @@ impl WasmLower {
         }
         if suf.match("ExtractLane" | "ExtractLaneS" | "ExtractLaneU") {
             let (lo, hi) = self.pop_v128()
-            let lane = if nops >= 1 { ops[0].imm & (nlanes - 1) } else { 0 }
+            let lane_raw = if nops >= 1 { ops[0].imm & (nlanes - 1) } else { 0 }
+            let lane = if lane_raw >= 0 && lane_raw < nlanes { lane_raw } else { 0 }
             let raw = self.v128_get_lane(lo, hi, lane_bits, lane, suf == "ExtractLaneS")
             let res = if suf == "ExtractLaneS" && lane_bits < 32 { self.fb.zext32_i64(raw) } else { raw }
             self.push_scalar(res)
@@ -416,10 +479,15 @@ impl WasmLower {
         if suf == "ReplaceLane" {
             let nv = self.pop_scalar()
             let (lo, hi) = self.pop_v128()
-            let lane = if nops >= 1 { ops[0].imm & (nlanes - 1) } else { 0 }
+            let lane_raw = if nops >= 1 { ops[0].imm & (nlanes - 1) } else { 0 }
+            let lane = if lane_raw >= 0 && lane_raw < nlanes { lane_raw } else { 0 }
             var out List[KirValId] = []
             var i = 0
-            while i < nlanes {
+            while i < nlanes
+                invariant 0 <= i && i <= nlanes && out.len() == i
+                invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                && self.stk_hi.len() == 64
+            {
                 out.push(if i == lane { nv } else { self.v128_get_lane(lo, hi, lane_bits, i, false) })
                 i += 1
             }
@@ -451,7 +519,11 @@ impl WasmLower {
             let c16 = self.fb.const_i64(16)
             var out List[KirValId] = []
             var i = 0
-            while i < 16 {
+            while i < 16
+                invariant 0 <= i && i <= 16 && out.len() == i
+                invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                && self.stk_hi.len() == 64
+            {
                 let s_idx = self.v128_get_lane(idx_lo, idx_hi, 8, i, false)
                 let in_b = self.fb.icmp("ult", s_idx, c16)
                 let v_e64 = self.fb.const_i64(8)
@@ -473,8 +545,13 @@ impl WasmLower {
             let (a_lo, a_hi) = self.pop_v128()
             var out List[KirValId] = []
             var i = 0
-            while i < 16 {
-                let sel = if i < nops { ops[i].imm & 31 } else { i }
+            while i < 16
+                invariant 0 <= i && i <= 16 && out.len() == i
+                invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                && self.stk_hi.len() == 64
+            {
+                let sel_raw = if i < nops { ops[i].imm & 31 } else { i }
+                let sel = if sel_raw >= 0 && sel_raw < 32 { sel_raw } else { i }
                 let bv = if sel < 16 {
                     self.v128_get_lane(a_lo, a_hi, 8, sel, false)
                 } else {
@@ -490,6 +567,9 @@ impl WasmLower {
 
         // ---- 2e. Float SIMD128 Ops (`F32x4*`, `F64x2*`) ----
         if is_float {
+            if lane_bits < 32 || lane_bits > 64 || nlanes < 2 || nlanes > 4 {
+                return Ok(false)
+            }
             return self.lower_v128_float(suf, lane_bits, nlanes)
         }
 
@@ -497,7 +577,12 @@ impl WasmLower {
         self.lower_v128_int(suf, lane_bits, nlanes)
     }
 
-    fn lower_v128_core(inout self, mn Text, ops List[Operand], nops Int) Result[Bool, P9Error] {
+    fn lower_v128_core(inout self, mn Text, ops List[Operand]) Result[Bool, P9Error]
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
+        let nops = ops.len()
         let off = if nops >= 1 { ops[0].imm } else { 0 }
         match mn {
             "V128Load" => {
@@ -545,13 +630,16 @@ impl WasmLower {
                     nlanes = 4
                 }
                 let v = self.fb.load_mem_i64(addr, w, false)
+                let lbits = if w == 1 { 8 } else if w == 2 { 16 } else if w == 4 { 32 } else { 64 }
                 var out List[KirValId] = []
                 var i = 0
-                while i < nlanes {
+                while i < nlanes
+                    invariant 0 <= i && i <= nlanes && out.len() == i
+                {
                     out.push(v)
                     i += 1
                 }
-                let (lo, hi) = self.v128_pack_lanes(out, w * 8)
+                let (lo, hi) = self.v128_pack_lanes(out, lbits)
                 self.push_v128(lo, hi)
                 Ok(true)
             }
@@ -575,7 +663,9 @@ impl WasmLower {
                 }
                 var out List[KirValId] = []
                 var i = 0
-                while i < nlanes {
+                while i < nlanes
+                    invariant 0 <= i && i <= nlanes && out.len() == i
+                {
                     let a = if i == 0 { addr } else { self.fb.add_i64_imm(addr, i * sw) }
                     out.push(self.fb.load_mem_i64(a, sw, is_s))
                     i += 1
@@ -589,28 +679,37 @@ impl WasmLower {
                 let base = self.pop_scalar()
                 let addr = if off != 0 { self.fb.add_i64_imm(base, off) } else { base }
                 var w = 8
+                var lbits = 64
                 var nlanes = 2
                 if mn == "V128Load8Lane" {
                     w = 1
+                    lbits = 8
                     nlanes = 16
                 }
                 else if mn == "V128Load16Lane" {
                     w = 2
+                    lbits = 16
                     nlanes = 8
                 }
                 else if mn == "V128Load32Lane" {
                     w = 4
+                    lbits = 32
                     nlanes = 4
                 }
-                let lane = if nops >= 2 { ops[1].imm & (nlanes - 1) } else { 0 }
+                let lane_raw = if nops >= 2 { ops[1].imm & (nlanes - 1) } else { 0 }
+                let lane = if lane_raw >= 0 && lane_raw < nlanes { lane_raw } else { 0 }
                 let lv = self.fb.load_mem_i64(addr, w, false)
                 var out List[KirValId] = []
                 var i = 0
-                while i < nlanes {
-                    out.push(if i == lane { lv } else { self.v128_get_lane(lo, hi, w * 8, i, false) })
+                while i < nlanes
+                    invariant 0 <= i && i <= nlanes && out.len() == i
+                    invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                    && self.stk_hi.len() == 64
+                {
+                    out.push(if i == lane { lv } else { self.v128_get_lane(lo, hi, lbits, i, false) })
                     i += 1
                 }
-                let (rlo, rhi) = self.v128_pack_lanes(out, w * 8)
+                let (rlo, rhi) = self.v128_pack_lanes(out, lbits)
                 self.push_v128(rlo, rhi)
                 Ok(true)
             }
@@ -619,21 +718,26 @@ impl WasmLower {
                 let base = self.pop_scalar()
                 let addr = if off != 0 { self.fb.add_i64_imm(base, off) } else { base }
                 var w = 8
+                var lbits = 64
                 var nlanes = 2
                 if mn == "V128Store8Lane" {
                     w = 1
+                    lbits = 8
                     nlanes = 16
                 }
                 else if mn == "V128Store16Lane" {
                     w = 2
+                    lbits = 16
                     nlanes = 8
                 }
                 else if mn == "V128Store32Lane" {
                     w = 4
+                    lbits = 32
                     nlanes = 4
                 }
-                let lane = if nops >= 2 { ops[1].imm & (nlanes - 1) } else { 0 }
-                let lv = self.v128_get_lane(lo, hi, w * 8, lane, false)
+                let lane_raw = if nops >= 2 { ops[1].imm & (nlanes - 1) } else { 0 }
+                let lane = if lane_raw >= 0 && lane_raw < nlanes { lane_raw } else { 0 }
+                let lv = self.v128_get_lane(lo, hi, lbits, lane, false)
                 self.fb.store_mem_i64(addr, lv, w)
                 Ok(true)
             }
@@ -701,14 +805,24 @@ impl WasmLower {
         }
     }
 
-    fn lower_v128_float(inout self, suf Text, lane_bits Int, nlanes Int) Result[Bool, P9Error] {
+    fn lower_v128_float(inout self, suf Text, lane_bits Int, nlanes Int) Result[Bool, P9Error]
+        requires 32 <= lane_bits && lane_bits <= 64
+        requires 2 <= nlanes && nlanes <= 4
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         let is_f32 = lane_bits == 32
         match suf {
             "Abs" | "Neg" | "Sqrt" | "Ceil" | "Floor" | "Trunc" | "Nearest" => {
                 let (lo, hi) = self.pop_v128()
                 var out List[KirValId] = []
                 var i = 0
-                while i < nlanes {
+                while i < nlanes
+                    invariant 0 <= i && i <= nlanes && out.len() == i
+                    invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                    && self.stk_hi.len() == 64
+                {
                     let a = self.v128_get_lane(lo, hi, lane_bits, i, false)
                     out.push(if is_f32 { self.v128_f32_unary(suf, a) } else { self.v128_f64_unary(suf, a) })
                     i += 1
@@ -722,7 +836,11 @@ impl WasmLower {
                 let (a_lo, a_hi) = self.pop_v128()
                 var out List[KirValId] = []
                 var i = 0
-                while i < nlanes {
+                while i < nlanes
+                    invariant 0 <= i && i <= nlanes && out.len() == i
+                    invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                    && self.stk_hi.len() == 64
+                {
                     let a = self.v128_get_lane(a_lo, a_hi, lane_bits, i, false)
                     let b = self.v128_get_lane(b_lo, b_hi, lane_bits, i, false)
                     out.push(self.v128_fp_binop(suf, is_f32, a, b))
@@ -739,7 +857,11 @@ impl WasmLower {
                 let is_sub = suf == "RelaxedNmadd"
                 var out List[KirValId] = []
                 var i = 0
-                while i < nlanes {
+                while i < nlanes
+                    invariant 0 <= i && i <= nlanes && out.len() == i
+                    invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                    && self.stk_hi.len() == 64
+                {
                     let a = self.v128_get_lane(a_lo, a_hi, lane_bits, i, false)
                     let b = self.v128_get_lane(b_lo, b_hi, lane_bits, i, false)
                     let c = self.v128_get_lane(c_lo, c_hi, lane_bits, i, false)
@@ -761,7 +883,11 @@ impl WasmLower {
                 let (a_lo, a_hi) = self.pop_v128()
                 var out List[KirValId] = []
                 var i = 0
-                while i < nlanes {
+                while i < nlanes
+                    invariant 0 <= i && i <= nlanes && out.len() == i
+                    invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                    && self.stk_hi.len() == 64
+                {
                     let a = self.v128_get_lane(a_lo, a_hi, lane_bits, i, false)
                     let b = self.v128_get_lane(b_lo, b_hi, lane_bits, i, false)
                     out.push(self.v128_fp_cmp(suf, is_f32, a, b))
@@ -776,7 +902,11 @@ impl WasmLower {
                 let is_s = suf.ends_with("S")
                 var out List[KirValId] = []
                 var i = 0
-                while i < 4 {
+                while i < 4
+                    invariant 0 <= i && i <= 4 && out.len() == i
+                    invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                    && self.stk_hi.len() == 64
+                {
                     let iv = self.v128_get_lane(lo, hi, 32, i, is_s)
                     let fv = if is_s { self.fb.sitofp_f64(iv) } else { self.fb.uitofp_f64(iv) }
                     out.push(self.fb.f64_to_f32_bits(fv))
@@ -821,7 +951,13 @@ impl WasmLower {
         }
     }
 
-    fn lower_v128_int(inout self, suf Text, lane_bits Int, nlanes Int) Result[Bool, P9Error] {
+    fn lower_v128_int(inout self, suf Text, lane_bits Int, nlanes Int) Result[Bool, P9Error]
+        requires 8 <= lane_bits && lane_bits <= 64
+        requires nlanes >= 2 && nlanes <= 16
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
         let z0 = self.fb.const_i64(0)
         let c1 = self.fb.const_i64(1)
         let m1 = self.fb.const_i64(-1)
@@ -831,7 +967,11 @@ impl WasmLower {
             let (lo, hi) = self.pop_v128()
             var acc = c1
             var i = 0
-            while i < nlanes {
+            while i < nlanes
+                invariant 0 <= i && i <= nlanes
+                invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                && self.stk_hi.len() == 64
+            {
                 let lv = self.v128_get_lane(lo, hi, lane_bits, i, false)
                 let v_e90 = self.fb.icmp_i64("ne", lv, z0)
                 acc = self.fb.and_i64(acc, v_e90)
@@ -844,7 +984,11 @@ impl WasmLower {
             let (lo, hi) = self.pop_v128()
             var acc = z0
             var i = 0
-            while i < nlanes {
+            while i < nlanes
+                invariant 0 <= i && i <= nlanes
+                invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                && self.stk_hi.len() == 64
+            {
                 let lv = self.v128_get_lane(lo, hi, lane_bits, i, false)
                 let v_e91 = self.fb.lshr_i64_imm(lv, lane_bits - 1)
                 let msb = self.fb.and_i64(v_e91, c1)
@@ -861,7 +1005,11 @@ impl WasmLower {
             let (lo, hi) = self.pop_v128()
             var out List[KirValId] = []
             var i = 0
-            while i < nlanes {
+            while i < nlanes
+                invariant 0 <= i && i <= nlanes && out.len() == i
+                invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                && self.stk_hi.len() == 64
+            {
                 let lv = self.v128_get_lane(lo, hi, lane_bits, i, suf != "Popcnt")
                 let r = if suf == "Neg" {
                     self.fb.sub_i64(z0, lv)
@@ -887,7 +1035,11 @@ impl WasmLower {
             let sh = self.fb.and_i64_imm(cnt, lane_bits - 1)
             var out List[KirValId] = []
             var i = 0
-            while i < nlanes {
+            while i < nlanes
+                invariant 0 <= i && i <= nlanes && out.len() == i
+                invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                && self.stk_hi.len() == 64
+            {
                 let lv = self.v128_get_lane(lo, hi, lane_bits, i, suf == "ShrS")
                 let r = match suf {
                     "Shl" => self.fb.shl_i64(lv, sh)
@@ -912,7 +1064,11 @@ impl WasmLower {
             let is_s = suf.ends_with("S")
             var out List[KirValId] = []
             var i = 0
-            while i < nlanes {
+            while i < nlanes
+                invariant 0 <= i && i <= nlanes && out.len() == i
+                invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                && self.stk_hi.len() == 64
+            {
                 let a = self.v128_get_lane(a_lo, a_hi, lane_bits, i, is_s)
                 let b = self.v128_get_lane(b_lo, b_hi, lane_bits, i, is_s)
                 let r = match suf {
@@ -975,7 +1131,11 @@ impl WasmLower {
             }
             var out List[KirValId] = []
             var i = 0
-            while i < nlanes {
+            while i < nlanes
+                invariant 0 <= i && i <= nlanes && out.len() == i
+                invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                && self.stk_hi.len() == 64
+            {
                 let a = self.v128_get_lane(a_lo, a_hi, lane_bits, i, is_s)
                 let b = self.v128_get_lane(b_lo, b_hi, lane_bits, i, is_s)
                 let v_e104 = self.fb.icmp(pred, a, b)
@@ -989,6 +1149,7 @@ impl WasmLower {
 
         // ---- Narrow / Extend / ExtAddPairwise / ExtMul / Dot / TruncSat ----
         if suf.starts_with("Narrow") {
+            if lane_bits > 32 { return Ok(false) }
             let (b_lo, b_hi) = self.pop_v128()
             let (a_lo, a_hi) = self.pop_v128()
             let is_s = suf.ends_with("S")
@@ -996,13 +1157,21 @@ impl WasmLower {
             let half = nlanes / 2
             var out List[KirValId] = []
             var i = 0
-            while i < half {
+            while i < half
+                invariant 0 <= i && i <= half && out.len() == i
+                invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                && self.stk_hi.len() == 64
+            {
                 let v_e105 = self.v128_get_lane(a_lo, a_hi, src_bits, i, true)
                 out.push(self.v128_sat_clip(v_e105, lane_bits, is_s))
                 i += 1
             }
             i = 0
-            while i < half {
+            while i < half
+                invariant 0 <= i && i <= half && out.len() == half + i
+                invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                && self.stk_hi.len() == 64
+            {
                 let v_e106 = self.v128_get_lane(b_lo, b_hi, src_bits, i, true)
                 out.push(self.v128_sat_clip(v_e106, lane_bits, is_s))
                 i += 1
@@ -1012,6 +1181,7 @@ impl WasmLower {
             return Ok(true)
         }
         if suf.starts_with("ExtendLow") || suf.starts_with("ExtendHigh") {
+            if lane_bits < 16 || nlanes > 8 { return Ok(false) }
             let (lo, hi) = self.pop_v128()
             let is_s = suf.ends_with("S")
             let is_hi = suf.starts_with("ExtendHigh")
@@ -1019,7 +1189,11 @@ impl WasmLower {
             let base_i = if is_hi { nlanes } else { 0 }
             var out List[KirValId] = []
             var i = 0
-            while i < nlanes {
+            while i < nlanes
+                invariant 0 <= i && i <= nlanes && out.len() == i
+                invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                && self.stk_hi.len() == 64
+            {
                 out.push(self.v128_get_lane(lo, hi, src_bits, base_i + i, is_s))
                 i += 1
             }
@@ -1028,12 +1202,17 @@ impl WasmLower {
             return Ok(true)
         }
         if suf.starts_with("ExtAddPairwise") {
+            if lane_bits < 16 || nlanes > 8 { return Ok(false) }
             let (lo, hi) = self.pop_v128()
             let is_s = suf.ends_with("S")
             let src_bits = lane_bits / 2
             var out List[KirValId] = []
             var i = 0
-            while i < nlanes {
+            while i < nlanes
+                invariant 0 <= i && i <= nlanes && out.len() == i
+                invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                && self.stk_hi.len() == 64
+            {
                 let a = self.v128_get_lane(lo, hi, src_bits, i * 2, is_s)
                 let b = self.v128_get_lane(lo, hi, src_bits, i * 2 + 1, is_s)
                 out.push(self.fb.add_i64(a, b))
@@ -1044,6 +1223,7 @@ impl WasmLower {
             return Ok(true)
         }
         if suf.starts_with("ExtMulLow") || suf.starts_with("ExtMulHigh") {
+            if lane_bits < 16 || nlanes > 8 { return Ok(false) }
             let (b_lo, b_hi) = self.pop_v128()
             let (a_lo, a_hi) = self.pop_v128()
             let is_s = suf.ends_with("S")
@@ -1052,7 +1232,11 @@ impl WasmLower {
             let base_i = if is_hi { nlanes } else { 0 }
             var out List[KirValId] = []
             var i = 0
-            while i < nlanes {
+            while i < nlanes
+                invariant 0 <= i && i <= nlanes && out.len() == i
+                invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                && self.stk_hi.len() == 64
+            {
                 let a = self.v128_get_lane(a_lo, a_hi, src_bits, base_i + i, is_s)
                 let b = self.v128_get_lane(b_lo, b_hi, src_bits, base_i + i, is_s)
                 out.push(self.fb.mul_i64(a, b))
@@ -1067,7 +1251,11 @@ impl WasmLower {
             let (a_lo, a_hi) = self.pop_v128()
             var out List[KirValId] = []
             var i = 0
-            while i < 4 {
+            while i < 4
+                invariant 0 <= i && i <= 4 && out.len() == i
+                invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                && self.stk_hi.len() == 64
+            {
                 let a0 = self.v128_get_lane(a_lo, a_hi, 16, i * 2, true)
                 let b0 = self.v128_get_lane(b_lo, b_hi, 16, i * 2, true)
                 let a1 = self.v128_get_lane(a_lo, a_hi, 16, i * 2 + 1, true)
@@ -1095,10 +1283,18 @@ impl WasmLower {
             var out List[KirValId] = []
             if is_add {
                 var i = 0
-                while i < 4 {
+                while i < 4
+                    invariant 0 <= i && i <= 4 && out.len() == i
+                    invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                    && self.stk_hi.len() == 64
+                {
                     var sum = self.v128_get_lane(c_lo, c_hi, 32, i, true)
                     var j = 0
-                    while j < 4 {
+                    while j < 4
+                        invariant 0 <= j && j <= 4
+                        invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                        && self.stk_hi.len() == 64
+                    {
                         let a = self.v128_get_lane(a_lo, a_hi, 8, i * 4 + j, true)
                         let b = self.v128_get_lane(b_lo, b_hi, 8, i * 4 + j, true)
                         let v_e109 = self.fb.mul_i64(a, b)
@@ -1112,7 +1308,11 @@ impl WasmLower {
                 self.push_v128(rlo, rhi)
             } else {
                 var i = 0
-                while i < 8 {
+                while i < 8
+                    invariant 0 <= i && i <= 8 && out.len() == i
+                    invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                    && self.stk_hi.len() == 64
+                {
                     let a0 = self.v128_get_lane(a_lo, a_hi, 8, i * 2, true)
                     let b0 = self.v128_get_lane(b_lo, b_hi, 8, i * 2, true)
                     let a1 = self.v128_get_lane(a_lo, a_hi, 8, i * 2 + 1, true)
@@ -1142,7 +1342,11 @@ impl WasmLower {
             } else {
                 var out List[KirValId] = []
                 var i = 0
-                while i < 4 {
+                while i < 4
+                    invariant 0 <= i && i <= 4 && out.len() == i
+                    invariant self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+                    && self.stk_hi.len() == 64
+                {
                     let v_e115 = self.v128_get_lane(lo, hi, 32, i, false)
                     out.push(self.v128_trunc_sat_lane(v_e115, true, is_s))
                     i += 1

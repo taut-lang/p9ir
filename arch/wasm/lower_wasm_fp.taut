@@ -1,0 +1,212 @@
+// arch/wasm/lower_wasm_fp.taut — WebAssembly Scalar Integer ALU/Compare & IEEE-754 FP Lowerer
+//
+// Domain-cohesive scalar integer arithmetic/comparison & IEEE-754 f32/f64 lowering split from `lower_wasm.taut`.
+
+import core.*
+
+impl WasmLower {
+    fn lower_int_binop_or_cmp(inout self, mn Text) Bool
+        requires mn.len() >= 3
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
+        let is32 = mn.starts_with("I32")
+        let op = mn[3..mn.len()]
+        match op {
+            "Add" | "Sub" | "Mul" | "DivS" | "DivU" | "RemS" | "RemU"
+                | "And" | "Or" | "Xor" | "Shl" | "ShrS" | "ShrU" | "Rotl" | "Rotr" => {
+                let b_raw = self.pop_scalar()
+                let a_raw = self.pop_scalar()
+                let a = if is32 { self.fb.zext32_i64(a_raw) } else { a_raw }
+                let b = if is32 { self.fb.zext32_i64(b_raw) } else { b_raw }
+                let r = match op {
+                    "Add" => if is32 {
+                        let v_e36 = self.fb.add_i64(a, b)
+                        self.fb.zext32_i64(v_e36)
+                    } else { self.fb.add_i64(a, b) }
+                    "Sub" => if is32 {
+                        let v_e37 = self.fb.sub_i64(a, b)
+                        self.fb.zext32_i64(v_e37)
+                    } else { self.fb.sub_i64(a, b) }
+                    "Mul" => if is32 {
+                        let v_e38 = self.fb.mul_i64(a, b)
+                        self.fb.zext32_i64(v_e38)
+                    } else { self.fb.mul_i64(a, b) }
+                    "DivS" => if is32 {
+                        let v_e39 = self.fb.sext32_i64(a)
+                        let v_e40 = self.fb.sext32_i64(b)
+                        let v_e41 = self.fb.sdiv_i64(v_e39, v_e40)
+                        self.fb.zext32_i64(v_e41)
+                    } else { self.fb.sdiv_i64(a, b) }
+                    "DivU" => if is32 {
+                        let v_e42 = self.fb.udiv_i64(a, b)
+                        self.fb.zext32_i64(v_e42)
+                    } else { self.fb.udiv_i64(a, b) }
+                    "RemS" => if is32 {
+                        let v_e43 = self.fb.sext32_i64(a)
+                        let v_e44 = self.fb.sext32_i64(b)
+                        let v_e45 = self.fb.srem_i64(v_e43, v_e44)
+                        self.fb.zext32_i64(v_e45)
+                    } else { self.fb.srem_i64(a, b) }
+                    "RemU" => if is32 {
+                        let v_e46 = self.fb.urem_i64(a, b)
+                        self.fb.zext32_i64(v_e46)
+                    } else { self.fb.urem_i64(a, b) }
+                    "And" => self.fb.and_i64(a, b)
+                    "Or" => self.fb.or_i64(a, b)
+                    "Xor" => self.fb.xor_i64(a, b)
+                    "Shl" => if is32 { self.fb.shl32_in_i64(a, b) } else { self.fb.shl_i64(a, b) }
+                    "ShrS" => if is32 { self.fb.ashr32_in_i64(a, b) } else { self.fb.ashr_i64(a, b) }
+                    "ShrU" => if is32 { self.fb.lshr32_in_i64(a, b) } else { self.fb.lshr_i64(a, b) }
+                    "Rotl" => if is32 { self.fb.rotl32_in_i64(a, b) } else { self.fb.rotl64(a, b) }
+                    _ => if is32 { self.fb.rotr32_in_i64(a, b) } else { self.fb.rotr64(a, b) }
+                }
+                self.push_scalar(r)
+                true
+            }
+            "Eq" | "Ne" | "LtS" | "LtU" | "GtS" | "GtU" | "LeS" | "LeU" | "GeS" | "GeU" => {
+                let b_raw = self.pop_scalar()
+                let a_raw = self.pop_scalar()
+                let is_signed = op.ends_with("S")
+                let a = if is32 { if is_signed { self.fb.sext32_i64(a_raw) } else { self.fb.zext32_i64(a_raw) } } else { a_raw }
+                let b = if is32 { if is_signed { self.fb.sext32_i64(b_raw) } else { self.fb.zext32_i64(b_raw) } } else { b_raw }
+                let pred = match op {
+                    "Eq" => "eq", "Ne" => "ne"
+                    "LtS" => "slt", "LtU" => "ult"
+                    "GtS" => "sgt", "GtU" => "ugt"
+                    "LeS" => "sle", "LeU" => "ule"
+                    "GeS" => "sge", _ => "uge"
+                }
+                let v_e47 = self.fb.icmp_i64(pred, a, b)
+                self.push_scalar(v_e47)
+                true
+            }
+            _ => false
+        }
+    }
+
+    fn lower_fp_op(inout self, mn Text) Bool
+        requires self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64
+        && self.stk_hi.len() == 64
+        ensures self.local_lo.len() == 41 && self.local_hi.len() == 41 && self.stk_lo.len() == 64 && self.stk_hi.len() == 64
+    {
+        match mn {
+            "F64Add" | "F64Sub" | "F64Mul" | "F64Div" => {
+                let b = self.pop_scalar()
+                let a = self.pop_scalar()
+                let kop = match mn { "F64Add" => "fadd", "F64Sub" => "fsub", "F64Mul" => "fmul", _ => "fdiv" }
+                let v_e48 = self.fb.fp_binop_f64(kop, a, b)
+                self.push_scalar(v_e48)
+                true
+            }
+            "F32Add" | "F32Sub" | "F32Mul" | "F32Div" => {
+                let b = self.pop_scalar()
+                let a = self.pop_scalar()
+                let kop = match mn { "F32Add" => "fadd", "F32Sub" => "fsub", "F32Mul" => "fmul", _ => "fdiv" }
+                let v_e49 = self.fb.fp_binop_f32(kop, a, b)
+                self.push_scalar(v_e49)
+                true
+            }
+            "F64Min" | "F64Max" | "F64Copysign" => {
+                let b = self.pop_scalar()
+                let a = self.pop_scalar()
+                let nm = match mn { "F64Min" => "fmin", "F64Max" => "fmax", _ => "fcopysign" }
+                let v_e50 = self.fb.fp_intrin2_f64(nm, a, b)
+                self.push_scalar(v_e50)
+                true
+            }
+            "F64Abs" => {
+                let a = self.pop_scalar()
+                let v_e51 = self.fb.fp_abs_f64(a)
+                self.push_scalar(v_e51)
+                true
+            }
+            "F64Neg" => {
+                let a = self.pop_scalar()
+                let v_e52 = self.fb.fp_neg_f64(a)
+                self.push_scalar(v_e52)
+                true
+            }
+            "F64Sqrt" => {
+                let a = self.pop_scalar()
+                let v_e53 = self.fb.fp_sqrt_f64(a)
+                self.push_scalar(v_e53)
+                true
+            }
+            "F32Sqrt" => {
+                let a = self.pop_scalar()
+                let v_e54 = self.fb.fp_sqrt_f32(a)
+                self.push_scalar(v_e54)
+                true
+            }
+            "F64Floor" => {
+                let a = self.pop_scalar()
+                let v_e55 = self.fb.fp_unary_f64("ffloor", a)
+                self.push_scalar(v_e55)
+                true
+            }
+            "F64Ceil" => {
+                let a = self.pop_scalar()
+                let v_e56 = self.fb.fp_unary_f64("fceil", a)
+                self.push_scalar(v_e56)
+                true
+            }
+            "F64Trunc" => {
+                let a = self.pop_scalar()
+                let v_e57 = self.fb.fp_unary_f64("ftrunc", a)
+                self.push_scalar(v_e57)
+                true
+            }
+            "F64Nearest" => {
+                let a = self.pop_scalar()
+                let v_e58 = self.fb.fp_unary_f64("frint", a)
+                self.push_scalar(v_e58)
+                true
+            }
+            "F64Eq" | "F64Ne" | "F64Lt" | "F64Gt" | "F64Le" | "F64Ge" => {
+                let b = self.pop_scalar()
+                let a = self.pop_scalar()
+                if mn == "F64Ne" {
+                    // IEEE-754 `a != b` (true on NaN) == `!(a == b)`
+                    let v_e59 = self.fb.fp_cmp_f64("oeq", a, b)
+                    let eq = self.fb.i1_to_i64(v_e59)
+                    let v_e60 = self.fb.xor_i64_imm(eq, 1)
+                    self.push_scalar(v_e60)
+                } else {
+                    let pred = match mn { "F64Eq" => "oeq", "F64Lt" => "olt", "F64Gt" => "ogt", "F64Le" => "ole", _ => "oge" }
+                    let v_e61 = self.fb.fp_cmp_f64(pred, a, b)
+                    let v_e62 = self.fb.i1_to_i64(v_e61)
+                    self.push_scalar(v_e62)
+                }
+                true
+            }
+            "F64ConvertI64S" => {
+                let a = self.pop_scalar()
+                let v_e63 = self.fb.sitofp_f64(a)
+                self.push_scalar(v_e63)
+                true
+            }
+            "F64ConvertI64U" => {
+                let a = self.pop_scalar()
+                let v_e64 = self.fb.uitofp_f64(a)
+                self.push_scalar(v_e64)
+                true
+            }
+            "I64TruncF64S" => {
+                let a = self.pop_scalar()
+                let v_e65 = self.fb.fptosi_i64(a)
+                self.push_scalar(v_e65)
+                true
+            }
+            "I64TruncF64U" => {
+                let a = self.pop_scalar()
+                let v_e66 = self.fb.fptoui_i64(a)
+                self.push_scalar(v_e66)
+                true
+            }
+            "I64ReinterpretF64" | "F64ReinterpretI64" => true // already bit-represented as i64!
+            _ => false
+        }
+    }
+}

@@ -88,25 +88,25 @@ impl KirFuncBuilder {
     // =========================================================================
 
     pub fn emit_barrier(inout self)
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         self.intrin_void0("asm_barrier")
     }
 
     pub fn emit_nop(inout self)
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         self.intrin_void0("asm_nop")
     }
 
     pub fn emit_pause(inout self)
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         self.intrin_void0("pause")
     }
 
     pub fn emit_asm_word(inout self, word32 Int)
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         let masked = word32 & 4294967295
         let c = self.const_i64(masked)
@@ -120,7 +120,7 @@ impl KirFuncBuilder {
     }
 
     pub fn emit_memcpy(inout self, dst_i64 KirValId, src_i64 KirValId, len_i64 KirValId)
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         let dp = self.alloc_val()
         var dins = KirInst.base(KirInstKind.Bitcast, dp, KirTy.Ptr)
@@ -134,7 +134,7 @@ impl KirFuncBuilder {
     }
 
     pub fn emit_memset(inout self, dst_i64 KirValId, byte_i64 KirValId, len_i64 KirValId)
-        ensures len(self.blocks) == old(len(self.blocks))
+        ensures self.blocks.len() == old(self.blocks.len())
     {
         let dp = self.alloc_val()
         var dins = KirInst.base(KirInstKind.Bitcast, dp, KirTy.Ptr)

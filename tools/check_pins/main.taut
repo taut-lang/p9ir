@@ -7,6 +7,12 @@ import std.os.args
 import std.os.env
 import taut_kit.verifykit as vk
 
+pure fn min_required_pins() Int
+    ensures result >= 150
+{
+    155
+}
+
 pub fn main() Int {
     var manifest = vk.PinManifest.new("verify/pins.txt")
 
@@ -341,6 +347,234 @@ pub fn main() Int {
     manifest.add("core/kir_builder_math.taut", "safe_sdiv_i64", "Lean4:P9IrMetatheory.safeSdivDenom_trap_free")
     manifest.add("core/exclusive.taut", "emit_sc_store", "Lean4:P9IrMetatheory.llsc_step_success_iff_match")
     manifest.add("core/kir_builder.taut", "alloc_val", "Lean4:P9IrMetatheory.allocVal_strict_mono")
+
+    // 13. Extended Raw Decode, Frame, Relocation & IEEE-754 Direct-Export Kernels (`core/kernels/opt_kernels.taut`)
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_arm64_reg5_valid",
+        "Lean4:DirectExport+P9IrMetatheory.arm64_rd_lt_32"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_arm64_imm12_valid",
+        "Lean4:DirectExport+P9IrMetatheory.arm64_imm12_field_lt_4096"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_x86_modrm_reg",
+        "Lean4:DirectExport+P9IrMetatheory.x86_modrm_reg_idx_roundtrip"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_x86_evex_reg",
+        "Lean4:DirectExport+P9IrMetatheory.x86_evex_reg_idx_roundtrip"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_raw_byte_stream_len_valid",
+        "Lean4:DirectExport+P9IrMetatheory.raw_byte_stream_len_valid_iff"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_arm32_reg4_valid",
+        "Lean4:DirectExport+P9IrMetatheory.arm32_unpack_fields_lt_16"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_clamped_local_frame_bytes",
+        "Lean4:DirectExport+P9IrMetatheory.p9_clamped_frame_upper_bound"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_arch_gpr_slot_count",
+        "Lean4:DirectExport+P9IrMetatheory.p9_arch_gpr_slots_exact_table"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_wasm_ctrl_depth_valid",
+        "Lean4:DirectExport+P9IrMetatheory.wasm_br_target_idx_lt_depth"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_wasm_vsp_push_safe",
+        "Lean4:DirectExport+P9IrMetatheory.wasm_vsp_push_safe_iff"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_x87_stack_idx_valid",
+        "Lean4:DirectExport+P9IrMetatheory.x87_circ_idx_lt_8"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_sve_pred_slot_valid",
+        "Lean4:DirectExport+P9IrMetatheory.sve_vl128_lanes_le_16"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_vec8_lane_idx_valid",
+        "Lean4:DirectExport+P9IrMetatheory.vec8_with_get_same"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_reloc_within_blob",
+        "Lean4:DirectExport+P9IrMetatheory.p9_reloc_within_blob_iff"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_relocs_disjoint",
+        "Lean4:DirectExport+P9IrMetatheory.p9_relocs_disjoint_symm"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_sysv_arg_count_valid",
+        "Lean4:DirectExport+P9IrMetatheory.p9_sysv_arg_count_valid_iff"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_f64_exp_is_finite",
+        "Lean4:DirectExport+P9IrMetatheory.f64_classification_exhaustive"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_f64_is_nan_fields",
+        "Lean4:DirectExport+P9IrMetatheory.f64_qnan_classification"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_f64_is_inf_fields",
+        "Lean4:DirectExport+P9IrMetatheory.f64_pos_inf_classification"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_f32_exp_is_finite",
+        "Lean4:DirectExport+P9IrMetatheory.f32_pack_roundtrip"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_f64_cmp_flags_valid",
+        "Lean4:DirectExport+P9IrMetatheory.arm64_fcmp_code_injective_and_lt_16"
+    )
+
+    // 14. Multi-Arch Raw Machine-Code Decoders (`arch/arm64/raw_arm64.taut`, `arch/amd64/raw_x86.taut`)
+    manifest.add("arch/arm64/raw_arm64.taut", "raw_matches", "Lean4:P9IrMetatheory.arm64_add_imm12_pack_roundtrip")
+    manifest.add("arch/arm64/raw_arm64.taut", "raw_sext", "Lean4:P9IrMetatheory.sext32_bounds")
+    manifest.add("arch/arm64/raw_arm64.taut", "raw_xreg", "Lean4:P9IrMetatheory.arm64_rd_lt_32")
+    manifest.add("arch/arm64/raw_arm64.taut", "raw_zreg", "Lean4:P9IrMetatheory.arm64_rd_lt_32")
+    manifest.add("arch/arm64/raw_arm64.taut", "raw_vreg", "Lean4:P9IrMetatheory.arm64_rd_lt_32")
+    manifest.add("arch/arm64/raw_arm64.taut", "raw_preg", "Lean4:P9IrMetatheory.sve_vl128_lanes_le_16")
+    manifest.add("arch/arm64/raw_arm64.taut", "raw_elem_char", "Lean4:P9IrMetatheory.sve_vl128_lanes_mul_ew_eq_16")
+    manifest.add("arch/arm64/raw_arm64.taut", "raw_ctz5", "Lean4:P9IrMetatheory.arm64_rd_lt_32")
+    manifest.add("arch/arm64/raw_arm64.taut", "raw_bitlen7", "Lean4:P9IrMetatheory.arm64_imm12_field_lt_4096")
+    manifest.add(
+        "arch/arm64/raw_arm64.taut",
+        "decode_arm64_raw_word",
+        "Lean4:P9IrMetatheory.arm64_word_decode_never_rawWord"
+    )
+    manifest.add(
+        "arch/amd64/raw_x86.taut",
+        "is_x86_raw_directive",
+        "Lean4:P9IrMetatheory.raw_byte_stream_len_valid_iff"
+    )
+    manifest.add(
+        "arch/amd64/raw_x86.taut",
+        "append_x86_raw_bytes",
+        "Lean4:P9IrMetatheory.raw_byte_stream_len_valid_iff"
+    )
+    manifest.add("arch/amd64/raw_x86.taut", "x86_gpr_name", "Lean4:P9IrMetatheory.x86_modrm_reg_idx_lt_16")
+    manifest.add("arch/amd64/raw_x86.taut", "x86_vec_name", "Lean4:P9IrMetatheory.x86_evex_reg_idx_lt_32")
+    manifest.add(
+        "arch/amd64/raw_x86.taut",
+        "decode_modrm_reg_only",
+        "Lean4:P9IrMetatheory.x86_decode_reg_only_bounds"
+    )
+    manifest.add(
+        "arch/amd64/raw_x86.taut",
+        "decode_x86_raw_bytes",
+        "Lean4:P9IrMetatheory.x86_modrm_pack_roundtrip"
+    )
+
+    // 15. 5-Arch ABI Argument Resolvers, Flags, `Vec8` & Driver Tailjump (`arch/*`, `driver.taut`)
+    manifest.add(
+        "arch/amd64/lower_amd64_flags.taut",
+        "amd64_op_width",
+        "Lean4:P9IrMetatheory.amd64_write32_clears_upper32"
+    )
+    manifest.add(
+        "arch/amd64/lower_amd64_flags.taut",
+        "is_amd64_cond_name",
+        "Lean4:P9IrMetatheory.evalAmd64Jump_invert_exact"
+    )
+    manifest.add(
+        "arch/amd64/lower_amd64_flags.taut",
+        "resolve_amd64_arg_gpr",
+        "Lean4:P9IrMetatheory.amd64AbiReg_in_bounds"
+    )
+    manifest.add(
+        "arch/amd64/lower_amd64_flags.taut",
+        "resolve_amd64_arg_xmm",
+        "Lean4:P9IrMetatheory.amd64_rex_reg_lt_16"
+    )
+    manifest.add(
+        "arch/amd64/lower_amd64_flags.taut",
+        "resolve_sysv_arg_gpr",
+        "Lean4:P9IrMetatheory.sysv_amd64_arg_gpr_injective"
+    )
+    manifest.add(
+        "arch/amd64/lower_amd64_avx.taut",
+        "amd64_op_vec_qwords",
+        "Lean4:P9IrMetatheory.p9_vec_lane_count_le_64"
+    )
+    manifest.add(
+        "arch/amd64/lower_amd64_avx.taut",
+        "amd64_pair_vec_qwords",
+        "Lean4:P9IrMetatheory.p9_vec_lane_count_le_64"
+    )
+    manifest.add(
+        "arch/amd64/lower_amd64_avx.taut",
+        "amd64_vec_qwords_or_2",
+        "Lean4:P9IrMetatheory.p9_vec_lane_count_le_64"
+    )
+    manifest.add("arch/amd64/lower_amd64_avx.taut", "zero", "Lean4:P9IrMetatheory.vec8_zero_get_all")
+    manifest.add("arch/amd64/lower_amd64_avx.taut", "get", "Lean4:P9IrMetatheory.vec8_with_get_same")
+    manifest.add("arch/amd64/lower_amd64_avx.taut", "with", "Lean4:P9IrMetatheory.vec8_with_get_other")
+    manifest.add(
+        "arch/arm64/lower_arm64_flags.taut",
+        "is_arm64_cond_name",
+        "Lean4:P9IrMetatheory.evalCond_invert_exact"
+    )
+    manifest.add(
+        "arch/arm64/lower_arm64_flags.taut",
+        "arm64_atomic_width",
+        "Lean4:P9IrMetatheory.atomic_cas_returns_old"
+    )
+    manifest.add(
+        "arch/arm64/lower_arm64_flags.taut",
+        "resolve_arm64_arg_gpr",
+        "Lean4:P9IrMetatheory.darwin_arm64_arg_gpr_lt_31"
+    )
+    manifest.add("arch/arm64/lower_arm64_flags.taut", "resolve_arm64_arg_fp", "Lean4:P9IrMetatheory.arm64_rd_lt_32")
+    manifest.add("arch/arm/lower_arm_flags.taut", "is_arm32_cond", "Lean4:P9IrMetatheory.evalCond_invert_exact")
+    manifest.add(
+        "arch/arm/lower_arm_flags.taut",
+        "resolve_arm32_arg_reg",
+        "Lean4:P9IrMetatheory.arm32_unpack_fields_lt_16"
+    )
+    manifest.add(
+        "arch/arm/lower_arm_flags.taut",
+        "resolve_arm32_fp_arg",
+        "Lean4:P9IrMetatheory.arm32_unpack_fields_lt_16"
+    )
+    manifest.add(
+        "arch/riscv64/lower_riscv64.taut",
+        "resolve_rv64_arg_reg",
+        "Lean4:P9IrMetatheory.arch_abi_reg_in_bounds"
+    )
+    manifest.add(
+        "arch/wasm/lower_wasm.taut",
+        "resolve_wasm_arg_local",
+        "Lean4:P9IrMetatheory.p9_arch_gpr_slots_exact_table"
+    )
+    manifest.add("driver.taut", "single_tailjump_target", "Lean4:P9IrMetatheory.tailjmp_preserves_sp_depth_retstack")
 
     var update_mode = (env.Env.get("P9IR_PINS_UPDATE") ?? "0") == "1"
     var self_test = true

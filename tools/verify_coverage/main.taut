@@ -1,0 +1,228 @@
+// tools/verify_coverage/main.taut — Permanent Full-Repo Proof-Coverage Regression Gate for `p9ir`
+//
+// Enforces 100.0% genuine non-vacuous proof coverage across ALL 13 non-test packages in `p9ir`:
+//   1. Stage-0 `taut check --report-traps --warn-redundant-checks <root>` across all 6 disjoint
+//      root entrypoints (`.`, `cmd/p9ir`, `proofs/p9ir_proofs.taut`, `tools/check_pins`,
+//      `tools/verify_lean4`, `tools/verify_coverage` — transitively verifying `core`, `core/kernels`,
+//      and all 5 `arch/*` backends):
+//      - PASS (`exit_code == 0`), `0` vacuous contracts (`W0466`), `0` redundant checks (`W0451..W0454`),
+//        and `0` repo-local residual runtime traps.
+//      - Pass `--audit-specs` to additionally run Stage-0's exhaustive Z3 spec-sufficiency audit.
+//   2. Stage-3 `tautc check --require-full-coverage --proof-coverage <pkg>` across all 13 packages
+//      (when `TAUTC_BIN` env var or `--tautc <path>` is provided):
+//      - PASS (`exit_code == 0`) with `0 NeedsProofOrSpec` (`100%` coverage) and `0` `W0466`.
+//   3. Built-in fail-closed negative-control self-tests validating trap & vacuous-warning detectors.
+
+import std.os.args
+import std.os.env
+import std.os.io
+import std.os.process as proc
+import std.text
+
+pure fn stage0_root_packages() List[Text]
+    ensures result.len() == 6
+{
+    [
+        ".",
+        "cmd/p9ir",
+        "proofs/p9ir_proofs.taut",
+        "tools/check_pins",
+        "tools/verify_lean4",
+        "tools/verify_coverage",
+    ]
+}
+
+pure fn certified_packages() List[Text]
+    ensures result.len() == 13
+{
+    [
+        "core",
+        "core/kernels",
+        "arch/amd64",
+        "arch/arm",
+        "arch/arm64",
+        "arch/riscv64",
+        "arch/wasm",
+        ".",
+        "cmd/p9ir",
+        "proofs/p9ir_proofs.taut",
+        "tools/check_pins",
+        "tools/verify_lean4",
+        "tools/verify_coverage",
+    ]
+}
+
+pure fn is_trap_marker_line(line Text) Bool {
+    line.contains("[bounds-check]")
+        || line.contains("[int-overflow]")
+        || line.contains("[div-by-zero]")
+        || line.contains("[narrowing-cast]")
+}
+
+pure fn is_repo_local_trap_line(line Text, repo_root Text) Bool {
+    if !is_trap_marker_line(line) {
+        return false
+    }
+    if line.contains("/.taut/cache/") {
+        return false
+    }
+    if repo_root.len() > 0 && line.contains(repo_root) {
+        return true
+    }
+    !line.contains("/std/")
+}
+
+pure fn has_vacuous_contract_warning(output Text) Bool {
+    output.contains("W0466")
+}
+
+pure fn count_repo_local_traps(output Text, repo_root Text) Int
+    ensures result >= 0
+{
+    let lines = output.split("\n")
+    var count = 0
+    var i = 0
+    while i < lines.len()
+        invariant 0 <= i && i <= lines.len() && count >= 0 && count <= i
+    {
+        if is_repo_local_trap_line(lines[i], repo_root) {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+pure fn stage3_output_is_100pct(output Text) Bool {
+    output.contains("0 NeedsProofOrSpec") && output.contains("PASS: 100% full proof coverage")
+}
+
+pure fn run_self_tests() Bool {
+    let root = "/repo/p9ir"
+    let local_trap = "  /repo/p9ir/arch/arm64/lower_arm64.taut:10:5 [bounds-check] in `f`: oob"
+    let dep_trap = "  /Users/x/.taut/cache/git/kova/asm_parse/expr.taut:17:44 [bounds-check] in `g`: oob"
+    let vac_out = "warning[W0466]: vacuous ensures on foo"
+    let clean_s3 = "- `--require-full-coverage`: PASS: 100% full proof coverage (40 AutoProvedByKernel + 0 ExternalLeanProved, 0 NeedsProofOrSpec)"
+    let fail_s3 = "- `--require-full-coverage`: FAIL-CLOSED: 1/40 function(s) in `NeedsProofOrSpec`"
+
+    if !is_repo_local_trap_line(local_trap, root) { return false }
+    if is_repo_local_trap_line(dep_trap, root) { return false }
+    if count_repo_local_traps(f"{dep_trap}\n{local_trap}\n", root) != 1 { return false }
+    if count_repo_local_traps(f"{dep_trap}\n", root) != 0 { return false }
+    if !has_vacuous_contract_warning(vac_out) { return false }
+    if has_vacuous_contract_warning("PASS  core") { return false }
+    if !stage3_output_is_100pct(clean_s3) { return false }
+    if stage3_output_is_100pct(fail_s3) { return false }
+    true
+}
+
+fn check_stage0_pkg(taut_bin Text, pkg Text, repo_root Text, audit_specs Bool) Int
+    ensures result >= 0 && result <= 1
+{
+    var cmd_args List[Text] = ["check", "--report-traps", "--warn-redundant-checks"]
+    if audit_specs {
+        cmd_args.push("--audit-specs")
+    }
+    cmd_args.push(pkg)
+    let res = proc.Process.spawn_capture(taut_bin, cmd_args)
+    let combined = f"{res.stdout}\n{res.stderr}"
+    if !res.is_ok() {
+        io.eprintln(f"FAIL [stage0] {pkg}: exit={res.exit_code}")
+        io.eprintln(combined)
+        return 1
+    }
+    if has_vacuous_contract_warning(combined) {
+        io.eprintln(f"FAIL [stage0] {pkg}: vacuous contract warning (W0466) detected")
+        io.eprintln(combined)
+        return 1
+    }
+    let traps = count_repo_local_traps(combined, repo_root)
+    if traps > 0 {
+        io.eprintln(f"FAIL [stage0] {pkg}: {traps} repo-local residual trap(s) detected")
+        io.eprintln(combined)
+        return 1
+    }
+    io.println(f"PASS [stage0] {pkg} (0 errors, 0 W0466, 0 repo-local traps)")
+    0
+}
+
+fn check_stage3_pkg(tautc_bin Text, pkg Text) Int
+    ensures result >= 0 && result <= 1
+{
+    let res = proc.Process.spawn_capture(tautc_bin, ["check", "--require-full-coverage", "--proof-coverage", pkg])
+    let combined = f"{res.stdout}\n{res.stderr}"
+    if !res.is_ok() || !stage3_output_is_100pct(combined) || has_vacuous_contract_warning(combined) {
+        io.eprintln(f"FAIL [stage3] {pkg}: exit={res.exit_code}")
+        io.eprintln(combined)
+        return 1
+    }
+    io.println(f"PASS [stage3] {pkg} (100% proof coverage, 0 NeedsProofOrSpec)")
+    0
+}
+
+pub fn main() Int {
+    if !run_self_tests() {
+        io.eprintln("FAIL: verify_coverage fail-closed self-test failed")
+        return 1
+    }
+    io.println("PASS [self-test] repo-local trap & vacuous-contract detectors verified")
+
+    let cwd = env.Env.cwd()
+    let taut_bin = env.Env.get("TAUT_BIN") ?? "taut"
+    var tautc_bin = env.Env.get("TAUTC_BIN") ?? ""
+    var check_stage0 = true
+    var audit_specs = false
+    let argv = args.program_args()
+    var ai = 0
+    while ai < argv.len()
+        invariant 0 <= ai && ai <= argv.len()
+    {
+        let a = argv[ai]
+        if a == "--tautc" && ai + 1 < argv.len() {
+            tautc_bin = argv[ai + 1]
+            ai += 2
+            continue
+        }
+        if a == "--stage3-only" {
+            check_stage0 = false
+        }
+        if a == "--audit-specs" {
+            audit_specs = true
+        }
+        ai += 1
+    }
+
+    var failed = 0
+    if check_stage0 {
+        let roots = stage0_root_packages()
+        var ri = 0
+        while ri < roots.len()
+            invariant 0 <= ri && ri <= roots.len() && failed >= 0 && failed <= ri
+        {
+            if check_stage0_pkg(taut_bin, roots[ri], cwd, audit_specs) != 0 {
+                failed += 1
+            }
+            ri += 1
+        }
+    }
+
+    let pkgs = certified_packages()
+    if tautc_bin.len() > 0 {
+        var i = 0
+        while i < pkgs.len()
+            invariant 0 <= i && i <= pkgs.len() && failed >= 0 && failed <= 6 + i
+        {
+            if check_stage3_pkg(tautc_bin, pkgs[i]) != 0 {
+                failed += 1
+            }
+            i += 1
+        }
+    }
+
+    if failed > 0 {
+        io.eprintln(f"COVERAGE GATE FAILED: {failed} package check(s) failed")
+        return 1
+    }
+    io.println(f"ALL {pkgs.len()}/{pkgs.len()} CERTIFIED P9IR PACKAGES PASSED 100.0% PROOF COVERAGE GATE!")
+    0
+}

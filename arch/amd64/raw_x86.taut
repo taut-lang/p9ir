@@ -27,19 +27,28 @@ pub pure fn is_x86_raw_directive(mn Text) Bool {
 }
 
 /// Append the little-endian bytes of a Plan 9 `BYTE`/`WORD`/`LONG`/`QUAD` directive into `out`.
-pub fn append_x86_raw_bytes(ins AsmInst, inout out List[Int]) Bool {
-    if len(ins.operands) != 1 || ins.operands[0].kind != OperandKind.Imm {
+pub fn append_x86_raw_bytes(ins AsmInst, inout out List[Int]) Bool
+    ensures out.len() >= old(out.len())
+{
+    let ops = ins.operands
+    if ops.len() != 1 {
         return false
     }
-    let v = ins.operands[0].imm
+    if ops[0].kind != OperandKind.Imm {
+        return false
+    }
+    let v = ops[0].imm
     let nbytes = match ins.mnemonic {
         "BYTE" => 1
         "WORD" => 2
         "LONG" => 4
         _ => 8
     }
+    let base_len = out.len()
     var i = 0
-    while i < nbytes {
+    while i < nbytes
+        invariant 0 <= i && i <= nbytes && out.len() == base_len + i
+    {
         out.push((v >> (i * 8)) & 255)
         i += 1
     }
@@ -71,24 +80,56 @@ pure fn mk_x86_inst(mn Text, ops List[Operand], line LineNo, has_lock Bool) AsmI
     AsmInst { mnemonic = mn, operands = ops, line, has_lock }
 }
 
-// Decode a register-register ModRM byte (mod == 3); returns `(ok, reg_field, rm_field)`.
-pure fn decode_modrm_reg_only(bytes List[Int], pos Int, rex_r Int, rex_b Int) (Bool, Int, Int) {
-    if pos >= len(bytes) { return (false, 0, 0) }
+record RawModrm {
+    ok  Bool
+    reg Int
+    rm  Int
+}
+
+// Decode a register-register ModRM byte (mod == 3); returns `RawModrm`.
+pure fn decode_modrm_reg_only(bytes List[Int], pos Int, rex_r Int, rex_b Int) RawModrm
+    ensures !result.ok || (0 <= pos && pos < bytes.len())
+    ensures 0 <= result.reg && result.reg < 16 && 0 <= result.rm && result.rm < 16
+{
+    if pos < 0 || pos >= bytes.len() { return RawModrm { ok = false, reg = 0, rm = 0 } }
     let modrm = bytes[pos]
-    if ((modrm >> 6) & 3) != 3 { return (false, 0, 0) }
-    let reg = ((modrm >> 3) & 7) | (rex_r << 3)
-    let rm = (modrm & 7) | (rex_b << 3)
-    (true, reg, rm)
+    if ((modrm >> 6) & 3) != 3 { return RawModrm { ok = false, reg = 0, rm = 0 } }
+    let reg_lo = (modrm >> 3) & 7
+    let rm_lo = modrm & 7
+    if reg_lo < 0 || reg_lo > 7 { return RawModrm { ok = false, reg = 0, rm = 0 } }
+    if rm_lo < 0 || rm_lo > 7 { return RawModrm { ok = false, reg = 0, rm = 0 } }
+    let reg = reg_lo + (if (rex_r & 1) != 0 { 8 } else { 0 })
+    let rm = rm_lo + (if (rex_b & 1) != 0 { 8 } else { 0 })
+    RawModrm { ok = true, reg, rm }
+}
+
+pub record RawX86Decoded {
+    pub ok    Bool
+    pub insts List[AsmInst]
+}
+
+pure fn mk_raw_x86_fail() RawX86Decoded
+    ensures !result.ok
+{
+    RawX86Decoded { ok = false, insts = [] }
 }
 
 /// Decode a coalesced byte stream into a list of canonical Plan 9 `AsmInst` nodes.
-/// Returns `None` if any instruction in the byte stream is unrecognized (fail-closed -> `asm_word`).
-pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Option[List[AsmInst]] {
+/// Returns `ok = false` if any instruction in the byte stream is unrecognized (fail-closed -> `asm_word`).
+pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) RawX86Decoded
+    ensures !result.ok || bytes.len() <= 1048576
+    ensures result.ok || bytes.len() > 0
+{
     var out List[AsmInst] = []
-    let n = len(bytes)
+    let n = bytes.len()
+    if n > 1048576 {
+        return mk_raw_x86_fail()
+    }
     var pos = 0
 
-    while pos < n {
+    while pos < n
+        invariant 0 <= pos && pos <= n
+    {
         var has_66 = false
         var has_f2 = false
         var has_f3 = false
@@ -99,7 +140,9 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
         var rex_b = 0
 
         // 1. Legacy prefixes
-        while pos < n {
+        while pos < n
+            invariant 0 <= pos && pos <= n
+        {
             let b = bytes[pos]
             if b == 102 { // 0x66
                 has_66 = true
@@ -119,7 +162,7 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
             }
             else { break }
         }
-        if pos >= n { return None }
+        if pos >= n { return mk_raw_x86_fail() }
 
         // 2. REX prefix (64-bit mode only: 0x40..0x4F)
         if !is_32bit && bytes[pos] >= 64 && bytes[pos] <= 79 {
@@ -130,7 +173,7 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
             rex_b = rex & 1
             pos += 1
         }
-        if pos >= n { return None }
+        if pos >= n { return mk_raw_x86_fail() }
         let op = bytes[pos]
         discard rex_x
 
@@ -144,7 +187,7 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
             var vb = 0
             var vw = false
             if op == 197 { // VEX2: C5 [R vvvv L pp] opcode
-                if pos + 2 >= n { return None }
+                if pos + 2 >= n { return mk_raw_x86_fail() }
                 let b1 = bytes[pos + 1]
                 vr = ((b1 >> 7) & 1) ^ 1
                 vvvv = ((b1 >> 3) & 15) ^ 15
@@ -152,7 +195,7 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
                 pp = b1 & 3
                 pos += 2
             } else if op == 196 { // VEX3: C4 [R X B mmmmm] [W vvvv L pp] opcode
-                if pos + 3 >= n { return None }
+                if pos + 3 >= n { return mk_raw_x86_fail() }
                 let b1 = bytes[pos + 1]
                 let b2 = bytes[pos + 2]
                 vr = ((b1 >> 7) & 1) ^ 1
@@ -164,7 +207,7 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
                 pp = b2 & 3
                 pos += 3
             } else { // EVEX: 62 [R X B R' 0 m m m] [W vvvv 1 pp] [z L' L b V' aaa] opcode
-                if pos + 4 >= n { return None }
+                if pos + 4 >= n { return mk_raw_x86_fail() }
                 let b1 = bytes[pos + 1]
                 let b2 = bytes[pos + 2]
                 let b3 = bytes[pos + 3]
@@ -179,7 +222,7 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
                 pp = b2 & 3
                 pos += 4
             }
-            if pos >= n { return None }
+            if pos >= n { return mk_raw_x86_fail() }
             let vop = bytes[pos]
             pos += 1
             // VZEROUPPER / VZEROALL (`0F 77`)
@@ -187,8 +230,10 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
                 out.push(mk_x86_inst(if v_len == 256 { "VZEROALL" } else { "VZEROUPPER" }, [], line, false))
                 continue
             }
-            let (ok_rm, reg_i, rm_i) = decode_modrm_reg_only(bytes, pos, vr & 1, vb & 1)
-            if !ok_rm { return None }
+            let mrm = decode_modrm_reg_only(bytes, pos, vr & 1, vb & 1)
+            if !mrm.ok { return mk_raw_x86_fail() }
+            let reg_i = mrm.reg
+            let rm_i = mrm.rm
             pos += 1
             let sfx = if vw { "Q" } else { "L" }
             let reg_g = Operand.make_reg(x86_gpr_name(reg_i, vw))
@@ -224,7 +269,7 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
                 continue
             }
             if map_id == 3 && pp == 3 && vop == 240 { // RORX (F2 0F 3A F0 ib)
-                if pos >= n { return None }
+                if pos >= n { return mk_raw_x86_fail() }
                 let ib = bytes[pos]
                 pos += 1
                 out.push(mk_x86_inst(f"RORX{sfx}", [Operand.make_imm(ib), rm_g, reg_g], line, false))
@@ -252,7 +297,7 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
                 continue
             }
             if map_id == 3 && pp == 1 && vop == 37 { // VPTERNLOGD/Q (66 0F 3A 25 ib)
-                if pos >= n { return None }
+                if pos >= n { return mk_raw_x86_fail() }
                 let ib = bytes[pos]
                 pos += 1
                 let vmn = if vw { "VPTERNLOGQ" } else { "VPTERNLOGD" }
@@ -260,20 +305,20 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
                 continue
             }
             if map_id == 3 && pp == 1 && vop == 15 { // VPALIGNR (66 0F 3A 0F ib)
-                if pos >= n { return None }
+                if pos >= n { return mk_raw_x86_fail() }
                 let ib = bytes[pos]
                 pos += 1
                 out.push(mk_x86_inst("VPALIGNR", [Operand.make_imm(ib), rm_v, vvvv_v, reg_v], line, false))
                 continue
             }
             if map_id == 3 && pp == 1 && vop == 68 { // VPCLMULQDQ (66 0F 3A 44 ib)
-                if pos >= n { return None }
+                if pos >= n { return mk_raw_x86_fail() }
                 let ib = bytes[pos]
                 pos += 1
                 out.push(mk_x86_inst("VPCLMULQDQ", [Operand.make_imm(ib), rm_v, vvvv_v, reg_v], line, false))
                 continue
             }
-            return None
+            return mk_raw_x86_fail()
         }
 
         // 4. Single-byte legacy opcodes
@@ -333,7 +378,7 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
             continue
         }
         if op == 205 { // CD ib -> INT $ib
-            if pos >= n { return None }
+            if pos >= n { return mk_raw_x86_fail() }
             let iv = bytes[pos]
             pos += 1
             out.push(mk_x86_inst("INT", [Operand.make_imm(iv)], line, false))
@@ -356,8 +401,10 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
         }
         // 1-byte ALU/MOV reg, reg: ADD(01), OR(09), AND(21), SUB(29), XOR(31), CMP(39), MOV(89)
         if op.match(1 | 9 | 33 | 41 | 49 | 57 | 137) {
-            let (ok_rm, reg_i, rm_i) = decode_modrm_reg_only(bytes, pos, rex_r, rex_b)
-            if !ok_rm { return None }
+            let mrm = decode_modrm_reg_only(bytes, pos, rex_r, rex_b)
+            if !mrm.ok { return mk_raw_x86_fail() }
+            let reg_i = mrm.reg
+            let rm_i = mrm.rm
             pos += 1
             let sfx = if rex_w { "Q" } else if has_66 { "W" } else { "L" }
             let base_mn = match op {
@@ -376,7 +423,7 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
 
         // 5. Two-byte (`0F`) and Three-byte (`0F 38` / `0F 3A`) opcodes
         if op == 15 {
-            if pos >= n { return None }
+            if pos >= n { return mk_raw_x86_fail() }
             let op2 = bytes[pos]
             pos += 1
             if op2 == 5 { // 0F 05
@@ -400,7 +447,7 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
                 continue
             }
             if op2 == 1 { // 0F 01 D0 (XGETBV), 0F 01 F9 (RDTSCP)
-                if pos >= n { return None }
+                if pos >= n { return mk_raw_x86_fail() }
                 let b3 = bytes[pos]
                 pos += 1
                 if b3 == 208 {
@@ -411,10 +458,10 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
                     out.push(mk_x86_inst("RDTSCP", [], line, false))
                     continue
                 }
-                return None
+                return mk_raw_x86_fail()
             }
             if op2 == 174 { // 0F AE E8/F0/F8 -> LFENCE/MFENCE/SFENCE
-                if pos >= n { return None }
+                if pos >= n { return mk_raw_x86_fail() }
                 let b3 = bytes[pos]
                 pos += 1
                 if b3 == 232 {
@@ -429,7 +476,7 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
                     out.push(mk_x86_inst("SFENCE", [], line, false))
                     continue
                 }
-                return None
+                return mk_raw_x86_fail()
             }
             if op2 >= 200 && op2 <= 207 { // 0F C8..CF -> BSWAP r
                 let r = Operand.make_reg(x86_gpr_name((op2 & 7) | (rex_b << 3), rex_w))
@@ -438,8 +485,10 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
             }
             // Bit scan / POPCNT / LZCNT / TZCNT (0F B8 / 0F BC / 0F BD)
             if op2.match(184 | 188 | 189) {
-                let (ok_rm, reg_i, rm_i) = decode_modrm_reg_only(bytes, pos, rex_r, rex_b)
-                if !ok_rm { return None }
+                let mrm = decode_modrm_reg_only(bytes, pos, rex_r, rex_b)
+                if !mrm.ok { return mk_raw_x86_fail() }
+                let reg_i = mrm.reg
+                let rm_i = mrm.rm
                 pos += 1
                 let sfx = if rex_w { "Q" } else { "L" }
                 let mn = if op2 == 184 { f"POPCNT{sfx}" }
@@ -450,8 +499,10 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
             }
             // SSE2 PXOR(EF)/PAND(DB)/POR(EB)
             if has_66 && op2.match(239 | 219 | 235) {
-                let (ok_rm, reg_i, rm_i) = decode_modrm_reg_only(bytes, pos, rex_r, rex_b)
-                if !ok_rm { return None }
+                let mrm = decode_modrm_reg_only(bytes, pos, rex_r, rex_b)
+                if !mrm.ok { return mk_raw_x86_fail() }
+                let reg_i = mrm.reg
+                let rm_i = mrm.rm
                 pos += 1
                 let mn = if op2 == 239 { "PXOR" } else if op2 == 219 { "PAND" } else { "POR" }
                 out.push(mk_x86_inst(mn, [Operand.make_reg(x86_vec_name(rm_i, 128)), Operand.make_reg(x86_vec_name(reg_i, 128))], line, false))
@@ -459,11 +510,13 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
             }
             // 3-byte `0F 38` (56)
             if op2 == 56 {
-                if pos >= n { return None }
+                if pos >= n { return mk_raw_x86_fail() }
                 let op3 = bytes[pos]
                 pos += 1
-                let (ok_rm, reg_i, rm_i) = decode_modrm_reg_only(bytes, pos, rex_r, rex_b)
-                if !ok_rm { return None }
+                let mrm = decode_modrm_reg_only(bytes, pos, rex_r, rex_b)
+                if !mrm.ok { return mk_raw_x86_fail() }
+                let reg_i = mrm.reg
+                let rm_i = mrm.rm
                 pos += 1
                 if has_f2 && (op3 == 240 || op3 == 241) { // CRC32
                     let mn = if op3 == 240 { "CRC32B" } else if rex_w { "CRC32Q" } else if has_66 { "CRC32W" } else { "CRC32L" }
@@ -491,17 +544,19 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
                     out.push(mk_x86_inst(vmn, [src_v, dst_v], line, false))
                     continue
                 }
-                return None
+                return mk_raw_x86_fail()
             }
             // 3-byte `0F 3A` (58)
             if op2 == 58 {
-                if pos >= n { return None }
+                if pos >= n { return mk_raw_x86_fail() }
                 let op3 = bytes[pos]
                 pos += 1
-                let (ok_rm, reg_i, rm_i) = decode_modrm_reg_only(bytes, pos, rex_r, rex_b)
-                if !ok_rm { return None }
+                let mrm = decode_modrm_reg_only(bytes, pos, rex_r, rex_b)
+                if !mrm.ok { return mk_raw_x86_fail() }
+                let reg_i = mrm.reg
+                let rm_i = mrm.rm
                 pos += 1
-                if pos >= n { return None }
+                if pos >= n { return mk_raw_x86_fail() }
                 let ib = bytes[pos]
                 pos += 1
                 let src_v = Operand.make_reg(x86_vec_name(rm_i, 128))
@@ -530,12 +585,12 @@ pub pure fn decode_x86_raw_bytes(bytes List[Int], is_32bit Bool, line LineNo) Op
                     out.push(mk_x86_inst("PINSRQ", [Operand.make_imm(ib), Operand.make_reg(x86_gpr_name(rm_i, true)), dst_v], line, false))
                     continue
                 }
-                return None
+                return mk_raw_x86_fail()
             }
-            return None
+            return mk_raw_x86_fail()
         }
 
-        return None
+        return mk_raw_x86_fail()
     }
-    Some(out)
+    RawX86Decoded { ok = true, insts = out }
 }

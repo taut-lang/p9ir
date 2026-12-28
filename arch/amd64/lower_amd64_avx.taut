@@ -24,22 +24,112 @@
 
 import core.*
 
+pure fn amd64_op_vec_qwords(op Operand) Int
+    ensures 2 <= result && result <= 8
+{
+    if op.kind == OperandKind.Reg && Amd64VecId.parse(op.reg).is_valid() {
+        return amd64_vec_qwords(op.reg)
+    }
+    2
+}
+
+pure fn amd64_pair_vec_qwords(src Operand, dst Operand) Int
+    ensures 2 <= result && result <= 8
+{
+    if src.kind == OperandKind.Reg && Amd64VecId.parse(src.reg).is_valid() {
+        return amd64_vec_qwords(src.reg)
+    }
+    if dst.kind == OperandKind.Reg && Amd64VecId.parse(dst.reg).is_valid() {
+        return amd64_vec_qwords(dst.reg)
+    }
+    2
+}
+
+pure fn amd64_vec_qwords_or_2(use_vec Bool, reg Text) Int
+    ensures 2 <= result && result <= 8
+{
+    if use_vec {
+        return amd64_vec_qwords(reg)
+    }
+    2
+}
+
+record Vec8 {
+    q0 KirValId
+    q1 KirValId
+    q2 KirValId
+    q3 KirValId
+    q4 KirValId
+    q5 KirValId
+    q6 KirValId
+    q7 KirValId
+}
+
+impl Vec8 {
+    pure fn zero(z KirValId) Vec8 {
+        Vec8 { q0 = z, q1 = z, q2 = z, q3 = z, q4 = z, q5 = z, q6 = z, q7 = z }
+    }
+
+    pure fn get(self, idx Int) KirValId {
+        match idx {
+            0 => self.q0
+            1 => self.q1
+            2 => self.q2
+            3 => self.q3
+            4 => self.q4
+            5 => self.q5
+            6 => self.q6
+            _ => self.q7
+        }
+    }
+
+    pure fn with(self, idx Int, val KirValId) Vec8 {
+        var r = self
+        match idx {
+            0 => { r.q0 = val }
+            1 => { r.q1 = val }
+            2 => { r.q2 = val }
+            3 => { r.q3 = val }
+            4 => { r.q4 = val }
+            5 => { r.q5 = val }
+            6 => { r.q6 = val }
+            _ => { r.q7 = val }
+        }
+        r
+    }
+
+    pure fn to_list(self, nq Int) List[KirValId]
+        requires 1 <= nq && nq <= 8
+        ensures result.len() == nq
+    {
+        var out List[KirValId] = []
+        var q = 0
+        while q < nq
+            invariant 0 <= q && q <= nq && out.len() == q
+        {
+            out.push(self.get(q))
+            q += 1
+        }
+        out
+    }
+}
+
 impl Amd64Lower {
     // Lazily allocate a 64-bit lane slot for vector register `ridx` (0..31), qword `q` (0..7)
     // Lanes 0..1 of ridx 0..15 alias directly to `self.xmm_lo[ridx]` / `self.xmm_hi[ridx]`!
-    fn ensure_vec_lane_slot(inout self, ridx Int, q Int) KirSlotId {
+    fn ensure_vec_lane_slot(inout self, ridx Int, q Int) KirSlotId
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
         if ridx >= 0 && ridx < 16 {
             if q == 0 { return self.xmm_lo[ridx] }
             if q == 1 { return self.xmm_hi[ridx] }
         }
-        if len(self.ext_vec_slots) == 0 {
-            var i = 0
-            while i < 256 {
-                self.ext_vec_slots.push(KirSlotId.none())
-                i += 1
-            }
-        }
-        let flat = (ridx & 31) * 8 + (q & 7)
+        let r5 = ridx & 31
+        let q3 = q & 7
+        let flat = if r5 >= 0 && r5 < 32 && q3 >= 0 && q3 < 8 { r5 * 8 + q3 } else { 0 }
         if !self.ext_vec_slots[flat].is_valid() {
             let sl = self.fb.alloc_slot(8, 8)
             self.fb.store_slot_const(sl, 0)
@@ -48,34 +138,52 @@ impl Amd64Lower {
         self.ext_vec_slots[flat]
     }
 
-    fn read_vec_qwords(inout self, op Operand, nq Int, line LineNo, mn Text) Result[List[KirValId], P9Error] {
-        var out List[KirValId] = []
+    fn read_vec_qwords(inout self, op Operand, nq Int, line LineNo, mn Text) Result[Vec8, P9Error]
+        requires 1 <= nq && nq <= 8
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
+        var out = Vec8.zero(KirValId.none())
         if op.kind == OperandKind.Reg {
             let ridx = Amd64VecId.parse(op.reg)
             if ridx.is_valid() {
                 let ri = ridx.raw()
                 var q = 0
-                while q < nq {
+                while q < nq
+                    invariant 0 <= q && q <= nq
+                    invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                    && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+                {
                     let sl = self.ensure_vec_lane_slot(ri, q)
-                    out.push(self.fb.load_slot_i64(sl))
+                    out = out.with(q, self.fb.load_slot_i64(sl))
                     q += 1
                 }
                 return Ok(out)
             }
             let v = self.read_gpr(op.reg, 8, line, mn)?
-            out.push(v)
+            out = out.with(0, v)
             var q = 1
-            while q < nq {
-                out.push(self.fb.const_i64(0))
+            while q < nq
+                invariant 1 <= q && q <= nq
+                invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+            {
+                out = out.with(q, self.fb.const_i64(0))
                 q += 1
             }
             return Ok(out)
         }
         let base = self.eval_mem_addr(op, line, mn)?
         var q = 0
-        while q < nq {
+        while q < nq
+            invariant 0 <= q && q <= nq
+            invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+            && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        {
             let addr = if q == 0 { base } else { self.fb.add_i64_imm(base, q * 8) }
-            out.push(self.fb.load_mem_i64(addr, 8, false))
+            out = out.with(q, self.fb.load_mem_i64(addr, 8, false))
             q += 1
         }
         Ok(out)
@@ -88,27 +196,43 @@ impl Amd64Lower {
         zero_upper Bool,
         line LineNo,
         mn Text
-    ) Result[Bool, P9Error] {
+    ) Result[Bool, P9Error]
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
         if op.kind == OperandKind.Reg {
             let ridx = Amd64VecId.parse(op.reg)
             if !ridx.is_valid() {
-                if len(vals) > 0 {
+                if vals.len() > 0 {
                     return self.write_gpr(op.reg, 8, vals[0], line, mn)
                 }
                 return Ok(true)
             }
             let ri = ridx.raw()
             var q = 0
-            while q < len(vals) && q < 8 {
+            while q < vals.len() && q < 8
+                invariant 0 <= q && q <= vals.len() && q <= 8
+                invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+            {
                 let sl = self.ensure_vec_lane_slot(ri, q)
                 self.fb.store_slot_i64(sl, vals[q])
                 q += 1
             }
-            if zero_upper && len(self.ext_vec_slots) > 0 {
-                while q < 8 {
-                    let flat = (ri & 31) * 8 + q
-                    if self.ext_vec_slots[flat].is_valid() {
-                        self.fb.store_slot_const(self.ext_vec_slots[flat], 0)
+            if zero_upper {
+                let r5 = ri & 31
+                while q < 8
+                    invariant 0 <= q && q <= 8
+                    invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                    && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+                {
+                    if r5 >= 0 && r5 < 32 {
+                        let flat = r5 * 8 + q
+                        if self.ext_vec_slots[flat].is_valid() {
+                            self.fb.store_slot_const(self.ext_vec_slots[flat], 0)
+                        }
                     }
                     q += 1
                 }
@@ -117,7 +241,11 @@ impl Amd64Lower {
         }
         let base = self.eval_mem_addr(op, line, mn)?
         var q = 0
-        while q < len(vals) {
+        while q < vals.len() && q < 8
+            invariant 0 <= q && q <= vals.len() && q <= 8
+            invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+            && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        {
             let addr = if q == 0 { base } else { self.fb.add_i64_imm(base, q * 8) }
             self.fb.store_mem_i64(addr, vals[q], 8)
             q += 1
@@ -125,27 +253,46 @@ impl Amd64Lower {
         Ok(true)
     }
 
-    fn ensure_k_slot(inout self, kidx Int) KirSlotId {
-        if len(self.k_slots) == 0 {
+    fn ensure_k_slot(inout self, kidx Int) KirSlotId
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
+        if !self.k_slots[0].is_valid() {
             var i = 0
-            while i < 8 {
+            while i < 8
+                invariant 0 <= i && i <= 8
+                invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+            {
                 let sl = self.fb.alloc_slot(8, 8)
                 self.fb.store_slot_const(sl, -1)
-                self.k_slots.push(sl)
+                self.k_slots[i] = sl
                 i += 1
             }
         }
         self.k_slots[kidx & 7]
     }
 
-    fn read_k_reg(inout self, name Text) KirValId {
+    fn read_k_reg(inout self, name Text) KirValId
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
         let idx = Amd64KRegId.parse(name)
         if !idx.is_valid() || idx.raw() == 0 { return self.fb.const_i64(-1) }
         let v_e0 = self.ensure_k_slot(idx.raw())
         self.fb.load_slot_i64(v_e0)
     }
 
-    fn write_k_reg(inout self, name Text, val KirValId) {
+    fn write_k_reg(inout self, name Text, val KirValId)
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
         let idx = Amd64KRegId.parse(name)
         if idx.is_valid() && idx.raw() < 8 {
             let v_e1 = self.ensure_k_slot(idx.raw())
@@ -153,31 +300,13 @@ impl Amd64Lower {
         }
     }
 
-    // Exact 3-input Boolean truth-table evaluation for `VPTERNLOGD`/`VPTERNLOGQ`!
-    fn vpternlog64(inout self, a KirValId, b KirValId, c KirValId, imm8 Int) KirValId {
-        let na = self.fb.not_i64(a)
-        let nb = self.fb.not_i64(b)
-        let nc = self.fb.not_i64(c)
-        var acc = self.fb.const_i64(0)
-        var has_any = false
-        var k = 0
-        while k < 8 {
-            if ((imm8 >> k) & 1) != 0 {
-                let ta = if (k & 4) != 0 { a } else { na }
-                let tb = if (k & 2) != 0 { b } else { nb }
-                let tc = if (k & 1) != 0 { c } else { nc }
-                let v_e2 = self.fb.and_i64(ta, tb)
-                let term = self.fb.and_i64(v_e2, tc)
-                acc = if has_any { self.fb.or_i64(acc, term) } else { term }
-                has_any = true
-            }
-            k += 1
-        }
-        acc
-    }
-
     // Exact 32-bit packed lane arithmetic (`op`: 0=add, 1=sub, 2=cmpeq, 3=shl, 4=lshr, 5=ashr)
-    fn lane32_pair_op(inout self, a KirValId, b KirValId, op Int) KirValId {
+    fn lane32_pair_op(inout self, a KirValId, b KirValId, op Int) KirValId
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
         let a0 = self.fb.zext32_i64(a)
         let a1 = self.fb.lshr_i64_imm(a, 32)
         let b0 = self.fb.zext32_i64(b)
@@ -212,7 +341,12 @@ impl Amd64Lower {
     }
 
     // Exact 16-byte SSSE3/AVX2 `PSHUFB` on a single 128-bit lane `(lo, hi)` with control `(clo, chi)`
-    fn pshufb128(inout self, lo KirValId, hi KirValId, clo KirValId, chi KirValId) (KirValId, KirValId) {
+    fn pshufb128(inout self, lo KirValId, hi KirValId, clo KirValId, chi KirValId) (KirValId, KirValId)
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
         let m8 = self.fb.const_i64(255)
         let c15 = self.fb.const_i64(15)
         let c7 = self.fb.const_i64(7)
@@ -222,7 +356,11 @@ impl Amd64Lower {
         var olo = z0
         var ohi = z0
         var k = 0
-        while k < 8 {
+        while k < 8
+            invariant 0 <= k && k <= 8
+            invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+            && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        {
             let v_e10 = self.fb.lshr_i64_imm(clo, k * 8)
             let cb0 = self.fb.and_i64(v_e10, m8)
             let v_e11 = self.fb.and_i64(cb0, c128)
@@ -258,7 +396,12 @@ impl Amd64Lower {
     }
 
     // Exact 128-bit byte right/left shift (`PSRLDQ`/`PSLLDQ`) and `PALIGNR`
-    fn palignr128(inout self, lo0 KirValId, hi0 KirValId, lo1 KirValId, hi1 KirValId, cnt Int) (KirValId, KirValId) {
+    fn palignr128(inout self, lo0 KirValId, hi0 KirValId, lo1 KirValId, hi1 KirValId, cnt Int) (KirValId, KirValId)
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
         let k = cnt & 31
         let z0 = self.fb.const_i64(0)
         if k == 0 { return (lo0, hi0) }
@@ -303,64 +446,36 @@ impl Amd64Lower {
         (self.fb.lshr_i64_imm(hi1, sh), z0)
     }
 
-    // Compact 128-bit crypto helper call: `sym(dst_ptr, args...) -> void`
-    fn emit_x86_crypto_call(
-        inout self,
-        sym Text,
-        args List[KirValId],
-        dst Operand,
-        nq Int,
-        inout mb KirModuleBuilder,
-        line LineNo,
-        mn Text
-    ) Result[Bool, P9Error] {
-        let scratch = self.fb.alloc_slot(nq * 8, 8)
-        let dst_i64 = self.fb.slot_to_i64(scratch)
-        var cargs List[KirValId] = [dst_i64]
-        var ptys List[KirTy] = [KirTy.I64]
-        var i = 0
-        while i < len(args) {
-            cargs.push(args[i])
-            ptys.push(KirTy.I64)
-            i += 1
-        }
-        mb.add_extern(KirExternDecl { name = sym, param_tys = ptys, ret_tys = [], cc = "c", is_variadic = false })
-        discard self.fb.emit_call(KirTy.Void, sym, cargs)
-        var res List[KirValId] = []
-        var q = 0
-        while q < nq {
-            let p = self.fb.ptr_add_imm(scratch, q * 8)
-            res.push(self.fb.load_mem_ptr(p, 8, false))
-            q += 1
-        }
-        self.write_vec_qwords(dst, res, true, line, mn)
-    }
-
     // =========================================================================
-    // Extended Scalar, String, Stack, Bit, System, SSE/AVX2/AVX-512 & Crypto Lowerer
+    // Extended Scalar, String, Stack, Bit, System, SSE/AVX2/AVX-512 Lowerer
     // =========================================================================
 
-    fn lower_amd64_ext(inout self, ins AsmInst, inout mb KirModuleBuilder) Result[Bool, P9Error] {
+    fn lower_amd64_ext(inout self, ins AsmInst, inout mb KirModuleBuilder) Result[Bool, P9Error]
+        requires self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+        ensures self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+        && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+    {
         let mn = ins.mnemonic
         let ops = ins.operands
-        let nops = len(ops)
+        let nops = ops.len()
         let line = ins.line
 
         // ---- 1. Extended Scalar, Bit, String, Flags & System ----
         if mn == "CLD" {
-            self.df_is_neg = false
+            self.sys.df_is_neg = false
             return Ok(true)
         }
         if mn == "STD" {
-            self.df_is_neg = true
+            self.sys.df_is_neg = true
             return Ok(true)
         }
         if mn == "REP" || mn == "REPE" {
-            self.pending_rep = 1
+            self.sys.pending_rep = 1
             return Ok(true)
         }
         if mn == "REPN" || mn == "REPNE" {
-            self.pending_rep = 2
+            self.sys.pending_rep = 2
             return Ok(true)
         }
         if mn.match("VZEROUPPER" | "VZEROALL" | "EMMS" | "STMXCSR" | "LDMXCSR") {
@@ -393,12 +508,12 @@ impl Amd64Lower {
         }
         if mn == "PUSHFQ" || mn == "PUSHFL" {
             let w = if mn == "PUSHFL" { 4 } else { 8 }
-            let cf = self.fb.load_slot_i64(self.flag_cf)
-            let v_e37 = self.fb.load_slot_i64(self.flag_zf)
+            let cf = self.fb.load_slot_i64(self.sys.flag_cf)
+            let v_e37 = self.fb.load_slot_i64(self.sys.flag_zf)
             let zf = self.fb.shl_i64_imm(v_e37, 6)
-            let v_e38 = self.fb.load_slot_i64(self.flag_sf)
+            let v_e38 = self.fb.load_slot_i64(self.sys.flag_sf)
             let sf = self.fb.shl_i64_imm(v_e38, 7)
-            let v_e39 = self.fb.load_slot_i64(self.flag_of)
+            let v_e39 = self.fb.load_slot_i64(self.sys.flag_of)
             let of = self.fb.shl_i64_imm(v_e39, 11)
             let v_e40 = self.fb.or_i64(cf, zf)
             let v_e41 = self.fb.or_i64(sf, of)
@@ -417,16 +532,16 @@ impl Amd64Lower {
             self.fb.store_slot_i64(self.gpr_slots[4], v_e43)
             let c1 = self.fb.const_i64(1)
             let v_e44 = self.fb.and_i64(fl, c1)
-            self.fb.store_slot_i64(self.flag_cf, v_e44)
+            self.fb.store_slot_i64(self.sys.flag_cf, v_e44)
             let v_e45 = self.fb.lshr_i64_imm(fl, 6)
             let v_e46 = self.fb.and_i64(v_e45, c1)
-            self.fb.store_slot_i64(self.flag_zf, v_e46)
+            self.fb.store_slot_i64(self.sys.flag_zf, v_e46)
             let v_e47 = self.fb.lshr_i64_imm(fl, 7)
             let v_e48 = self.fb.and_i64(v_e47, c1)
-            self.fb.store_slot_i64(self.flag_sf, v_e48)
+            self.fb.store_slot_i64(self.sys.flag_sf, v_e48)
             let v_e49 = self.fb.lshr_i64_imm(fl, 11)
             let v_e50 = self.fb.and_i64(v_e49, c1)
-            self.fb.store_slot_i64(self.flag_of, v_e50)
+            self.fb.store_slot_i64(self.sys.flag_of, v_e50)
             return Ok(true)
         }
         if mn == "PUSHAL" || mn == "POPAL" {
@@ -435,7 +550,11 @@ impl Amd64Lower {
                 let sp = self.fb.sub_i64_imm(v_e51, 32)
                 self.fb.store_slot_i64(self.gpr_slots[4], sp)
                 var ri = 0
-                while ri < 8 {
+                while ri < 8
+                    invariant 0 <= ri && ri <= 8
+                    invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                    && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+                {
                     let v = self.fb.load_slot_i64(self.gpr_slots[ri])
                     let v_e52 = self.fb.add_i64_imm(sp, (7 - ri) * 4)
                     self.fb.store_mem_i64(v_e52, v, 4)
@@ -444,7 +563,11 @@ impl Amd64Lower {
             } else {
                 let sp = self.fb.load_slot_i64(self.gpr_slots[4])
                 var ri = 0
-                while ri < 8 {
+                while ri < 8
+                    invariant 0 <= ri && ri <= 8
+                    invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                    && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+                {
                     if ri != 4 {
                         let v_e53 = self.fb.add_i64_imm(sp, (7 - ri) * 4)
                         let v = self.fb.load_mem_i64(v_e53, 4, false)
@@ -540,7 +663,7 @@ impl Amd64Lower {
             let dst = self.read_op(ops[1], w, line, mn)?
             let v_e65 = self.fb.lshr_i64(dst, bit_idx)
             let tested = self.fb.and_i64_imm(v_e65, 1)
-            self.fb.store_slot_i64(self.flag_cf, tested)
+            self.fb.store_slot_i64(self.sys.flag_cf, tested)
             if mn.starts_with("BTS") || mn.starts_with("BTR") || mn.starts_with("BTC") {
                 let v_e66 = self.fb.const_i64(1)
                 let bit_m = self.fb.shl_i64(v_e66, bit_idx)
@@ -571,7 +694,7 @@ impl Amd64Lower {
             let prev = self.fb.atomic_cas_i64(addr, exp, des, 8, "acq_rel")
             let eq = self.fb.icmp("eq", prev, exp)
             let v_e71 = self.fb.i1_to_i64(eq)
-            self.fb.store_slot_i64(self.flag_zf, v_e71)
+            self.fb.store_slot_i64(self.sys.flag_zf, v_e71)
             let v_e72 = self.fb.zext32_i64(prev)
             self.write_gpr_idx(0, 4, false, v_e72)
             let v_e73 = self.fb.lshr_i64_imm(prev, 32)
@@ -579,15 +702,15 @@ impl Amd64Lower {
             return Ok(true)
         }
         if mn.match("MOVSB" | "MOVSW" | "MOVSL" | "MOVSQ" | "STOSB" | "STOSW" | "STOSL" | "STOSQ" | "SCASB") {
-            let rep_mode = self.pending_rep
-            self.pending_rep = 0
+            let rep_mode = self.sys.pending_rep
+            self.sys.pending_rep = 0
             let ew = match mn {
                 "MOVSB" | "STOSB" | "SCASB" => 1
                 "MOVSW" | "STOSW" => 2
                 "MOVSL" | "STOSL" => 4
                 _ => 8
             }
-            let step = if self.df_is_neg { self.fb.const_i64(0 - ew) } else { self.fb.const_i64(ew) }
+            let step = if self.sys.df_is_neg { self.fb.const_i64(0 - ew) } else { self.fb.const_i64(ew) }
             if rep_mode == 0 {
                 let di = self.fb.load_slot_i64(self.gpr_slots[7])
                 if mn.starts_with("MOVS") {
@@ -639,7 +762,7 @@ impl Amd64Lower {
             let v_e79 = self.fb.sub_i64_imm(cx, 1)
             self.fb.store_slot_i64(self.gpr_slots[1], v_e79)
             if mn == "SCASB" {
-                let zf = self.fb.load_slot_i64(self.flag_zf)
+                let zf = self.fb.load_slot_i64(self.sys.flag_zf)
                 let keep_going = if rep_mode == 2 { self.fb.icmp("eq", zf, z0) } else { self.fb.icmp("ne", zf, z0) }
                 self.fb.emit_br(keep_going, hdr, done)
             } else {
@@ -686,15 +809,9 @@ impl Amd64Lower {
             // Optional AVX-512 mask operand `VMOVDQU64 src, K1, dst`
             let src = ops[0]
             let dst = ops[nops - 1]
-            let nq = if src.kind == OperandKind.Reg && Amd64VecId.parse(src.reg).is_valid() {
-                amd64_vec_qwords(src.reg)
-            } else if dst.kind == OperandKind.Reg && Amd64VecId.parse(dst.reg).is_valid() {
-                amd64_vec_qwords(dst.reg)
-            } else {
-                2
-            }
+            let nq = amd64_pair_vec_qwords(src, dst)
             let vals = self.read_vec_qwords(src, nq, line, mn)?
-            return self.write_vec_qwords(dst, vals, mn.starts_with("V"), line, mn)
+            return self.write_vec_qwords(dst, vals.to_list(nq), mn.starts_with("V"), line, mn)
         }
 
         // ---- 4. Scalar AVX FP & Conversions (`VADDSD`/`VFMADD213SD`/`VFNMADD231SD`/`CVT*`/`CMPSD`) ----
@@ -703,8 +820,8 @@ impl Amd64Lower {
             let s0 = self.read_vec_qwords(ops[0], 2, line, mn)?
             let s1 = self.read_vec_qwords(ops[1], 2, line, mn)?
             let kop = match mn { "VADDSD" => "fadd", "VSUBSD" => "fsub", "VMULSD" => "fmul", _ => "fdiv" }
-            let r = self.fb.fp_binop_f64(kop, s1[0], s0[0])
-            return self.write_vec_qwords(ops[2], [r, s1[1]], true, line, mn)
+            let r = self.fb.fp_binop_f64(kop, s1.q0, s0.q0)
+            return self.write_vec_qwords(ops[2], [r, s1.q1], true, line, mn)
         }
         if mn == "VFMADD213SD" || mn == "VFNMADD231SD" {
             // Plan 9 FMA3:
@@ -715,17 +832,17 @@ impl Amd64Lower {
             let s2 = self.read_vec_qwords(ops[1], 2, line, mn)?
             let d = self.read_vec_qwords(ops[2], 2, line, mn)?
             let res = if mn == "VFMADD213SD" {
-                self.fb.fp_fma_f64(d[0], s2[0], s3[0])
+                self.fb.fp_fma_f64(d.q0, s2.q0, s3.q0)
             } else {
-                let v_e80 = self.fb.fp_neg_f64(s2[0])
-                self.fb.fp_fma_f64(v_e80, s3[0], d[0])
+                let v_e80 = self.fb.fp_neg_f64(s2.q0)
+                self.fb.fp_fma_f64(v_e80, s3.q0, d.q0)
             }
-            return self.write_vec_qwords(ops[2], [res, d[1]], true, line, mn)
+            return self.write_vec_qwords(ops[2], [res, d.q1], true, line, mn)
         }
         if mn == "CVTTSD2SQ" || mn == "CVTSD2SL" {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "CVTSD2S* requires 2 ops")) }
             let s = self.read_vec_qwords(ops[0], 2, line, mn)?
-            let iv = self.fb.fptosi_i64(s[0])
+            let iv = self.fb.fptosi_i64(s.q0)
             let w = if mn == "CVTSD2SL" { 4 } else { 8 }
             let v_e81 = self.mask_width(iv, w)
             discard self.write_op(ops[1], w, v_e81, line, mn)?
@@ -738,7 +855,7 @@ impl Amd64Lower {
             if w == 4 { iv = self.fb.sext32_i64(iv) }
             let fv = self.fb.sitofp_f64(iv)
             let d = self.read_vec_qwords(ops[1], 2, line, mn)?
-            return self.write_vec_qwords(ops[1], [fv, d[1]], false, line, mn)
+            return self.write_vec_qwords(ops[1], [fv, d.q1], false, line, mn)
         }
         if mn == "CMPSD" {
             if nops != 3 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "CMPSD requires src, dst, $pred")) }
@@ -748,44 +865,44 @@ impl Amd64Lower {
             let c1 = self.fb.const_i64(1)
             let cond_b = match ops[2].imm & 7 {
                 0 => {
-                    let v_e82 = self.fb.fp_cmp_f64("oeq", d[0], s[0])
+                    let v_e82 = self.fb.fp_cmp_f64("oeq", d.q0, s.q0)
                     self.fb.i1_to_i64(v_e82)
                 }
                 1 => {
-                    let v_e83 = self.fb.fp_cmp_f64("olt", d[0], s[0])
+                    let v_e83 = self.fb.fp_cmp_f64("olt", d.q0, s.q0)
                     self.fb.i1_to_i64(v_e83)
                 }
                 2 => {
-                    let v_e84 = self.fb.fp_cmp_f64("ole", d[0], s[0])
+                    let v_e84 = self.fb.fp_cmp_f64("ole", d.q0, s.q0)
                     self.fb.i1_to_i64(v_e84)
                 }
                 3 => {
-                    let v_e85 = self.fb.fp_cmp_f64("oeq", d[0], d[0])
+                    let v_e85 = self.fb.fp_cmp_f64("oeq", d.q0, d.q0)
                     let o1 = self.fb.i1_to_i64(v_e85)
-                    let v_e86 = self.fb.fp_cmp_f64("oeq", s[0], s[0])
+                    let v_e86 = self.fb.fp_cmp_f64("oeq", s.q0, s.q0)
                     let o2 = self.fb.i1_to_i64(v_e86)
                     let v_e87 = self.fb.and_i64(o1, o2)
                     self.fb.xor_i64(v_e87, c1)
                 }
                 4 => {
-                    let v_e88 = self.fb.fp_cmp_f64("oeq", d[0], s[0])
+                    let v_e88 = self.fb.fp_cmp_f64("oeq", d.q0, s.q0)
                     let v_e89 = self.fb.i1_to_i64(v_e88)
                     self.fb.xor_i64(v_e89, c1)
                 }
                 5 => {
-                    let v_e90 = self.fb.fp_cmp_f64("olt", d[0], s[0])
+                    let v_e90 = self.fb.fp_cmp_f64("olt", d.q0, s.q0)
                     let v_e91 = self.fb.i1_to_i64(v_e90)
                     self.fb.xor_i64(v_e91, c1)
                 }
                 6 => {
-                    let v_e92 = self.fb.fp_cmp_f64("ole", d[0], s[0])
+                    let v_e92 = self.fb.fp_cmp_f64("ole", d.q0, s.q0)
                     let v_e93 = self.fb.i1_to_i64(v_e92)
                     self.fb.xor_i64(v_e93, c1)
                 }
                 _ => {
-                    let v_e94 = self.fb.fp_cmp_f64("oeq", d[0], d[0])
+                    let v_e94 = self.fb.fp_cmp_f64("oeq", d.q0, d.q0)
                     let o1 = self.fb.i1_to_i64(v_e94)
-                    let v_e95 = self.fb.fp_cmp_f64("oeq", s[0], s[0])
+                    let v_e95 = self.fb.fp_cmp_f64("oeq", s.q0, s.q0)
                     let o2 = self.fb.i1_to_i64(v_e95)
                     self.fb.and_i64(o1, o2)
                 }
@@ -793,7 +910,7 @@ impl Amd64Lower {
             let c = self.fb.icmp("ne", cond_b, z0)
             let v_e96 = self.fb.const_i64(-1)
             let mask = self.fb.select_i64(c, v_e96, z0)
-            return self.write_vec_qwords(ops[1], [mask, d[1]], false, line, mn)
+            return self.write_vec_qwords(ops[1], [mask, d.q1], false, line, mn)
         }
 
         // ---- 5. SSE / AVX2 / AVX-512 Bitwise, Add/Sub, Shift, Compare ----
@@ -801,23 +918,31 @@ impl Amd64Lower {
             "VPXOR" | "VPXORQ" | "VPOR" | "VPORQ" | "VPAND" | "VPANDQ" | "PANDN" | "XORPS" | "ORPD"
             | "ANDPD" | "ANDNPD"
         ) {
+            if nops < 2 || nops > 3 {
+                return Err(P9Error.lower(self.ctx.file_name, line, mn, f"{mn} requires 2 or 3 operands"))
+            }
             let dst = ops[nops - 1]
-            let nq = if dst.kind == OperandKind.Reg
-                && Amd64VecId.parse(dst.reg).is_valid() { amd64_vec_qwords(dst.reg) } else { 2 }
+            let nq = amd64_op_vec_qwords(dst)
             let a = self.read_vec_qwords(ops[0], nq, line, mn)?
-            let b = self.read_vec_qwords(if nops == 3 { ops[1] } else { ops[1] }, nq, line, mn)?
+            let b = self.read_vec_qwords(ops[1], nq, line, mn)?
             var res List[KirValId] = []
             var q = 0
-            while q < nq {
+            while q < nq
+                invariant 0 <= q && q <= nq
+                invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+            {
+                let aq = a.get(q)
+                let bq = b.get(q)
                 let v = if mn.match("VPXOR" | "VPXORQ" | "XORPS") {
-                    self.fb.xor_i64(b[q], a[q])
+                    self.fb.xor_i64(bq, aq)
                 } else if mn.match("VPOR" | "VPORQ" | "ORPD") {
-                    self.fb.or_i64(b[q], a[q])
+                    self.fb.or_i64(bq, aq)
                 } else if mn == "PANDN" || mn == "ANDNPD" {
-                    let v_e97 = self.fb.not_i64(b[q])
-                    self.fb.and_i64(v_e97, a[q])
+                    let v_e97 = self.fb.not_i64(bq)
+                    self.fb.and_i64(v_e97, aq)
                 } else {
-                    self.fb.and_i64(b[q], a[q])
+                    self.fb.and_i64(bq, aq)
                 }
                 res.push(v)
                 q += 1
@@ -825,60 +950,85 @@ impl Amd64Lower {
             return self.write_vec_qwords(dst, res, mn.starts_with("V"), line, mn)
         }
         if mn.match("PADDD" | "PADDL" | "PADDQ" | "PSUBL" | "VPADDD" | "VPADDQ" | "PCMPEQL" | "VPCMPEQB") {
+            if nops < 2 || nops > 3 {
+                return Err(P9Error.lower(self.ctx.file_name, line, mn, f"{mn} requires 2 or 3 operands"))
+            }
             let dst = ops[nops - 1]
-            let nq = if dst.kind == OperandKind.Reg
-                && Amd64VecId.parse(dst.reg).is_valid() { amd64_vec_qwords(dst.reg) } else { 2 }
+            let nq = amd64_op_vec_qwords(dst)
             let s0 = self.read_vec_qwords(ops[0], nq, line, mn)?
-            let s1 = self.read_vec_qwords(if nops == 3 { ops[1] } else { ops[1] }, nq, line, mn)?
+            let s1 = self.read_vec_qwords(ops[1], nq, line, mn)?
             var res List[KirValId] = []
             var q = 0
-            while q < nq {
+            while q < nq
+                invariant 0 <= q && q <= nq
+                invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+            {
+                let a0 = s0.get(q)
+                let a1 = s1.get(q)
                 let v = if mn == "PADDQ" || mn == "VPADDQ" {
-                    self.fb.add_i64(s1[q], s0[q])
+                    self.fb.add_i64(a1, a0)
                 } else if mn == "VPCMPEQB" {
-                    self.sse_cmpeq_bytes64(s1[q], s0[q])
+                    self.sse_cmpeq_bytes64(a1, a0)
                 } else if mn == "PCMPEQL" {
-                    self.lane32_pair_op(s1[q], s0[q], 2)
+                    self.lane32_pair_op(a1, a0, 2)
                 } else if mn == "PSUBL" {
-                    self.lane32_pair_op(s1[q], s0[q], 1)
+                    self.lane32_pair_op(a1, a0, 1)
                 } else {
-                    self.lane32_pair_op(s1[q], s0[q], 0)
+                    self.lane32_pair_op(a1, a0, 0)
                 }
                 res.push(v)
                 q += 1
             }
             return self.write_vec_qwords(dst, res, mn.starts_with("V"), line, mn)
         }
-        if mn.match("PSRLDQ" | "PSLLDQ" | "VPSRLDQ" | "VPSLLDQ" | "PALIGNR" | "VPALIGNR") {
+        if mn == "PALIGNR" || mn == "VPALIGNR" {
+            if nops < 3 || nops > 4 {
+                return Err(P9Error.lower(self.ctx.file_name, line, mn, f"{mn} requires 3 or 4 operands"))
+            }
             let dst = ops[nops - 1]
-            let nq = if dst.kind == OperandKind.Reg
-                && Amd64VecId.parse(dst.reg).is_valid() { amd64_vec_qwords(dst.reg) } else { 2 }
+            let nq = amd64_op_vec_qwords(dst)
+            let cnt = ops[0].imm
+            var res List[KirValId] = []
+            let lo_src = self.read_vec_qwords(ops[1], nq, line, mn)?
+            let hi_src = self.read_vec_qwords(ops[2], nq, line, mn)?
+            var lane = 0
+            while lane + 1 < nq
+                invariant 0 <= lane && lane <= nq
+                invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+            {
+                let (r0, r1) = self.palignr128(lo_src.get(lane), lo_src.get(lane + 1), hi_src.get(lane), hi_src.get(lane + 1), cnt)
+                res.push(r0)
+                res.push(r1)
+                lane += 2
+            }
+            return self.write_vec_qwords(dst, res, mn.starts_with("V"), line, mn)
+        }
+        if mn.match("PSRLDQ" | "PSLLDQ" | "VPSRLDQ" | "VPSLLDQ") {
+            if nops < 2 || nops > 3 {
+                return Err(P9Error.lower(self.ctx.file_name, line, mn, f"{mn} requires 2 or 3 operands"))
+            }
+            let dst = ops[nops - 1]
+            let nq = amd64_op_vec_qwords(dst)
             let cnt = ops[0].imm
             let z0 = self.fb.const_i64(0)
             var res List[KirValId] = []
-            if mn == "PALIGNR" || mn == "VPALIGNR" {
-                let lo_src = self.read_vec_qwords(ops[1], nq, line, mn)?
-                let hi_src = self.read_vec_qwords(if nops == 4 { ops[2] } else { ops[2] }, nq, line, mn)?
-                var lane = 0
-                while lane < nq {
-                    let (r0, r1) = self.palignr128(lo_src[lane], lo_src[lane + 1], hi_src[lane], hi_src[lane + 1], cnt)
-                    res.push(r0)
-                    res.push(r1)
-                    lane += 2
+            let src = self.read_vec_qwords(ops[1], nq, line, mn)?
+            var lane = 0
+            while lane + 1 < nq
+                invariant 0 <= lane && lane <= nq
+                invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+            {
+                let (r0, r1) = if mn == "PSRLDQ" || mn == "VPSRLDQ" {
+                    self.palignr128(src.get(lane), src.get(lane + 1), z0, z0, cnt)
+                } else {
+                    self.palignr128(z0, z0, src.get(lane), src.get(lane + 1), 16 - (cnt & 15))
                 }
-            } else {
-                let src = self.read_vec_qwords(ops[1], nq, line, mn)?
-                var lane = 0
-                while lane < nq {
-                    let (r0, r1) = if mn == "PSRLDQ" || mn == "VPSRLDQ" {
-                        self.palignr128(src[lane], src[lane + 1], z0, z0, cnt)
-                    } else {
-                        self.palignr128(z0, z0, src[lane], src[lane + 1], 16 - (cnt & 15))
-                    }
-                    res.push(r0)
-                    res.push(r1)
-                    lane += 2
-                }
+                res.push(r0)
+                res.push(r1)
+                lane += 2
             }
             return self.write_vec_qwords(dst, res, mn.starts_with("V"), line, mn)
         }
@@ -888,9 +1038,9 @@ impl Amd64Lower {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "VPMOVMSKB requires src, dst")) }
             let nq = amd64_vec_qwords(ops[0].reg)
             let s = self.read_vec_qwords(ops[0], nq, line, mn)?
-            var mask = self.sse_movmskb(s[0], s[1])
+            var mask = self.sse_movmskb(s.q0, s.q1)
             if nq >= 4 {
-                let hi_m = self.sse_movmskb(s[2], s[3])
+                let hi_m = self.sse_movmskb(s.q2, s.q3)
                 let v_e98 = self.fb.shl_i64_imm(hi_m, 16)
                 mask = self.fb.or_i64(mask, v_e98)
             }
@@ -905,30 +1055,43 @@ impl Amd64Lower {
             var and_or = self.fb.const_i64(0)
             var andn_or = self.fb.const_i64(0)
             var q = 0
-            while q < nq {
-                let v_e99 = self.fb.and_i64(a[q], b[q])
+            while q < nq
+                invariant 0 <= q && q <= nq
+                invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+            {
+                let aq = a.get(q)
+                let bq = b.get(q)
+                let v_e99 = self.fb.and_i64(aq, bq)
                 and_or = self.fb.or_i64(and_or, v_e99)
-                let v_e100 = self.fb.not_i64(b[q])
-                let v_e101 = self.fb.and_i64(v_e100, a[q])
+                let v_e100 = self.fb.not_i64(bq)
+                let v_e101 = self.fb.and_i64(v_e100, aq)
                 andn_or = self.fb.or_i64(andn_or, v_e101)
                 q += 1
             }
             let z0 = self.fb.const_i64(0)
             let v_e102 = self.fb.icmp_i64("eq", and_or, z0)
-            self.fb.store_slot_i64(self.flag_zf, v_e102)
+            self.fb.store_slot_i64(self.sys.flag_zf, v_e102)
             let v_e103 = self.fb.icmp_i64("eq", andn_or, z0)
-            self.fb.store_slot_i64(self.flag_cf, v_e103)
+            self.fb.store_slot_i64(self.sys.flag_cf, v_e103)
             return Ok(true)
         }
         if mn == "PSHUFB" || mn == "VPSHUFB" {
+            if nops < 2 || nops > 3 {
+                return Err(P9Error.lower(self.ctx.file_name, line, mn, f"{mn} requires 2 or 3 operands"))
+            }
             let dst = ops[nops - 1]
             let nq = amd64_vec_qwords(dst.reg)
             let ctrl = self.read_vec_qwords(ops[0], nq, line, mn)?
-            let src = self.read_vec_qwords(if nops == 3 { ops[1] } else { ops[1] }, nq, line, mn)?
+            let src = self.read_vec_qwords(ops[1], nq, line, mn)?
             var res List[KirValId] = []
             var lane = 0
-            while lane < nq {
-                let (r0, r1) = self.pshufb128(src[lane], src[lane + 1], ctrl[lane], ctrl[lane + 1])
+            while lane + 1 < nq
+                invariant 0 <= lane && lane <= nq
+                invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+            {
+                let (r0, r1) = self.pshufb128(src.get(lane), src.get(lane + 1), ctrl.get(lane), ctrl.get(lane + 1))
                 res.push(r0)
                 res.push(r1)
                 lane += 2
@@ -936,19 +1099,29 @@ impl Amd64Lower {
             return self.write_vec_qwords(dst, res, mn.starts_with("V"), line, mn)
         }
         if mn.match("PSHUFD" | "VPSHUFD" | "PSHUFHW" | "SHUFPS" | "PBLENDW" | "VPBLENDD") {
+            if nops < 3 || nops > 4 {
+                return Err(P9Error.lower(self.ctx.file_name, line, mn, f"{mn} requires 3 or 4 operands"))
+            }
             let dst = ops[nops - 1]
             let nq = amd64_vec_qwords(dst.reg)
             let imm = ops[0].imm
             let src = self.read_vec_qwords(ops[1], nq, line, mn)?
-            let src2 = if nops >= 4 { self.read_vec_qwords(ops[2], nq, line, mn)? } else { src }
+            var src2 = src
+            if nops >= 4 {
+                src2 = self.read_vec_qwords(ops[2], nq, line, mn)?
+            }
             var res List[KirValId] = []
             var lane = 0
-            while lane < nq {
+            while lane + 1 < nq
+                invariant 0 <= lane && lane <= nq
+                invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+            {
                 if mn == "PBLENDW" || mn == "VPBLENDD" {
-                    let s0 = src[lane]
-                    let s1 = src[lane + 1]
-                    let d0 = src2[lane]
-                    let d1 = src2[lane + 1]
+                    let s0 = src.get(lane)
+                    let s1 = src.get(lane + 1)
+                    let d0 = src2.get(lane)
+                    let d1 = src2.get(lane + 1)
                     if mn == "VPBLENDD" {
                         let m32 = self.fb.const_i64(4294967295)
                         let w0 = if (imm & 1) != 0 { self.fb.zext32_i64(s0) } else { self.fb.zext32_i64(d0) }
@@ -968,7 +1141,7 @@ impl Amd64Lower {
                 } else if mn == "PSHUFHW" {
                     // Preserve low 64 bits; shuffle high 4x16-bit words by imm8
                     let m16 = self.fb.const_i64(65535)
-                    let hi = src[lane + 1]
+                    let hi = src.get(lane + 1)
                     let v_e108 = self.fb.lshr_i64_imm(hi, 16)
                     let v_e109 = self.fb.lshr_i64_imm(hi, 32)
                     let v_e110 = self.fb.lshr_i64_imm(hi, 48)
@@ -982,17 +1155,19 @@ impl Amd64Lower {
                     let r1 = self.fb.shl_i64_imm(hw[(imm >> 2) & 3], 16)
                     let r2 = self.fb.shl_i64_imm(hw[(imm >> 4) & 3], 32)
                     let r3 = self.fb.shl_i64_imm(hw[(imm >> 6) & 3], 48)
-                    res.push(src[lane])
+                    res.push(src.get(lane))
                     let v_e111 = self.fb.or_i64(r0, r1)
                     let v_e112 = self.fb.or_i64(r2, r3)
                     res.push(self.fb.or_i64(v_e111, v_e112))
                 } else {
                     // 32-bit lane shuffle (PSHUFD/VPSHUFD/SHUFPS)
+                    let slo = src.get(lane)
+                    let shi = src.get(lane + 1)
                     let pick_d = [
-                        self.fb.zext32_i64(src[lane]),
-                        self.fb.lshr_i64_imm(src[lane], 32),
-                        self.fb.zext32_i64(src[lane + 1]),
-                        self.fb.lshr_i64_imm(src[lane + 1], 32),
+                        self.fb.zext32_i64(slo),
+                        self.fb.lshr_i64_imm(slo, 32),
+                        self.fb.zext32_i64(shi),
+                        self.fb.lshr_i64_imm(shi, 32),
                     ]
                     let w0 = pick_d[imm & 3]
                     let w1 = pick_d[(imm >> 2) & 3]
@@ -1017,16 +1192,16 @@ impl Amd64Lower {
             let z0 = self.fb.const_i64(0)
             let sel_lo = imm & 3
             let (l0, l1) = if (imm & 8) != 0 { (z0, z0) }
-            else if sel_lo == 0 { (s2[0], s2[1]) }
-            else if sel_lo == 1 { (s2[2], s2[3]) }
-            else if sel_lo == 2 { (s1[0], s1[1]) }
-            else { (s1[2], s1[3]) }
+            else if sel_lo == 0 { (s2.q0, s2.q1) }
+            else if sel_lo == 1 { (s2.q2, s2.q3) }
+            else if sel_lo == 2 { (s1.q0, s1.q1) }
+            else { (s1.q2, s1.q3) }
             let sel_hi = (imm >> 4) & 3
             let (h0, h1) = if (imm & 128) != 0 { (z0, z0) }
-            else if sel_hi == 0 { (s2[0], s2[1]) }
-            else if sel_hi == 1 { (s2[2], s2[3]) }
-            else if sel_hi == 2 { (s1[0], s1[1]) }
-            else { (s1[2], s1[3]) }
+            else if sel_hi == 0 { (s2.q0, s2.q1) }
+            else if sel_hi == 1 { (s2.q2, s2.q3) }
+            else if sel_hi == 2 { (s1.q0, s1.q1) }
+            else { (s1.q2, s1.q3) }
             return self.write_vec_qwords(ops[3], [l0, l1, h0, h1], true, line, mn)
         }
         if mn == "VINSERTI128" {
@@ -1036,7 +1211,7 @@ impl Amd64Lower {
             let lane = ops[0].imm & 1
             let s128 = self.read_vec_qwords(ops[1], 2, line, mn)?
             let s256 = self.read_vec_qwords(ops[2], 4, line, mn)?
-            let out = if lane == 0 { [s128[0], s128[1], s256[2], s256[3]] } else { [s256[0], s256[1], s128[0], s128[1]] }
+            let out = if lane == 0 { [s128.q0, s128.q1, s256.q2, s256.q3] } else { [s256.q0, s256.q1, s128.q0, s128.q1] }
             return self.write_vec_qwords(ops[3], out, true, line, mn)
         }
         if mn == "VEXTRACTF32X4" || mn == "VEXTRACTI128" {
@@ -1044,20 +1219,21 @@ impl Amd64Lower {
             let lane = (ops[0].imm & 3) * 2
             let nq = amd64_vec_qwords(ops[1].reg)
             let s = self.read_vec_qwords(ops[1], nq, line, mn)?
-            let i0 = if lane < nq { lane } else { 0 }
-            let i1 = if lane + 1 < nq { lane + 1 } else { 1 }
-            return self.write_vec_qwords(ops[2], [s[i0], s[i1]], true, line, mn)
+            let i0 = if lane >= 0 && lane < nq { lane } else { 0 }
+            let i1 = if lane >= 0 && lane + 1 < nq { lane + 1 } else { 1 }
+            return self.write_vec_qwords(ops[2], [s.get(i0), s.get(i1)], true, line, mn)
         }
         if mn == "VBROADCASTI128" {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "VBROADCASTI128 requires mem, Yd")) }
             let s = self.read_vec_qwords(ops[0], 2, line, mn)?
-            return self.write_vec_qwords(ops[1], [s[0], s[1], s[0], s[1]], true, line, mn)
+            return self.write_vec_qwords(ops[1], [s.q0, s.q1, s.q0, s.q1], true, line, mn)
         }
         if mn == "VPBROADCASTB" {
             if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "VPBROADCASTB requires src, dst")) }
             let nq = amd64_vec_qwords(ops[1].reg)
             let raw = if ops[0].kind == OperandKind.Reg && Amd64VecId.parse(ops[0].reg).is_valid() {
-                self.read_vec_qwords(ops[0], 2, line, mn)?[0]
+                let vs = self.read_vec_qwords(ops[0], 2, line, mn)?
+                vs.q0
             } else {
                 self.read_op(ops[0], 1, line, mn)?
             }
@@ -1065,7 +1241,11 @@ impl Amd64Lower {
             let splat = self.fb.mul_i64_imm(v_e115, 72340172838076673)
             var out List[KirValId] = []
             var q = 0
-            while q < nq {
+            while q < nq
+                invariant 0 <= q && q <= nq
+                invariant self.gpr_slots.len() == 16 && self.xmm_lo.len() == 16 && self.xmm_hi.len() == 16
+                && self.ext_vec_slots.len() == 256 && self.k_slots.len() == 8 && self.x87_slots.len() == 8
+            {
                 out.push(splat)
                 q += 1
             }
@@ -1078,7 +1258,7 @@ impl Amd64Lower {
             let v = self.read_op(ops[1], ew, line, mn)?
             let d = self.read_vec_qwords(ops[2], 2, line, mn)?
             if ew == 8 {
-                let out = if (ln & 1) == 0 { [v, d[1]] } else { [d[0], v] }
+                let out = if (ln & 1) == 0 { [v, d.q1] } else { [d.q0, v] }
                 return self.write_vec_qwords(ops[2], out, false, line, mn)
             }
             let per_half = if ew == 4 { 2 } else if ew == 2 { 4 } else { 8 }
@@ -1090,11 +1270,11 @@ impl Amd64Lower {
             let v_e118 = self.fb.and_i64_imm(v, mask_v)
             let ins_v = self.fb.shl_i64_imm(v_e118, sh)
             let out = if (ln & (per_half * 2 - 1)) < per_half {
-                let v_e119 = self.fb.and_i64(d[0], clr)
-                [self.fb.or_i64(v_e119, ins_v), d[1]]
+                let v_e119 = self.fb.and_i64(d.q0, clr)
+                [self.fb.or_i64(v_e119, ins_v), d.q1]
             } else {
-                let v_e120 = self.fb.and_i64(d[1], clr)
-                [d[0], self.fb.or_i64(v_e120, ins_v)]
+                let v_e120 = self.fb.and_i64(d.q1, clr)
+                [d.q0, self.fb.or_i64(v_e120, ins_v)]
             }
             return self.write_vec_qwords(ops[2], out, false, line, mn)
         }
@@ -1104,10 +1284,10 @@ impl Amd64Lower {
             let ln = ops[0].imm
             let s = self.read_vec_qwords(ops[1], 2, line, mn)?
             let v = if is_d {
-                let w = if (ln & 3) < 2 { s[0] } else { s[1] }
+                let w = if (ln & 3) < 2 { s.q0 } else { s.q1 }
                 if (ln & 1) == 0 { self.fb.zext32_i64(w) } else { self.fb.lshr_i64_imm(w, 32) }
             } else {
-                let w = if (ln & 15) < 8 { s[0] } else { s[1] }
+                let w = if (ln & 15) < 8 { s.q0 } else { s.q1 }
                 let v_e121 = self.fb.lshr_i64_imm(w, (ln & 7) * 8)
                 self.fb.zext8_i64(v_e121)
             }
@@ -1115,213 +1295,6 @@ impl Amd64Lower {
             return Ok(true)
         }
 
-        // ---- 7. Go 1.26 AVX-512 & GFNI Instructions (100% Inline Bit-Exact!) ----
-        if mn == "VPTERNLOGD" || mn == "VPTERNLOGQ" {
-            // Plan 9: `VPTERNLOG{D,Q} $imm8, src2, src1, dst` -> `dst = LUT(imm8, dst, src1, src2)`!
-            if nops != 4 {
-                return Err(P9Error.lower(self.ctx.file_name, line, mn, "VPTERNLOG requires $imm8, s2, s1, dst"))
-            }
-            let imm8 = ops[0].imm & 255
-            let nq = amd64_vec_qwords(ops[3].reg)
-            let s2 = self.read_vec_qwords(ops[1], nq, line, mn)?
-            let s1 = self.read_vec_qwords(ops[2], nq, line, mn)?
-            let d = self.read_vec_qwords(ops[3], nq, line, mn)?
-            var out List[KirValId] = []
-            var q = 0
-            while q < nq {
-                out.push(self.vpternlog64(d[q], s1[q], s2[q], imm8))
-                q += 1
-            }
-            return self.write_vec_qwords(ops[3], out, true, line, mn)
-        }
-        if mn == "VPCMPUQ" {
-            // Plan 9: `VPCMPUQ $imm8, src2, src1, kdst` (8x64b unsigned compare -> opmask K!)
-            if nops != 4 {
-                return Err(P9Error.lower(self.ctx.file_name, line, mn, "VPCMPUQ requires $imm, s2, s1, kdst"))
-            }
-            let nq = amd64_vec_qwords(ops[2].reg)
-            let s2 = self.read_vec_qwords(ops[1], nq, line, mn)?
-            let s1 = self.read_vec_qwords(ops[2], nq, line, mn)?
-            let pred = match ops[0].imm & 7 {
-                0 => "eq", 1 => "ult", 2 => "ule", 4 => "ne", 5 => "uge", 6 => "ugt", _ => "eq"
-            }
-            var mask = self.fb.const_i64(0)
-            var q = 0
-            while q < nq {
-                let bit = self.fb.icmp_i64(pred, s1[q], s2[q])
-                let v_e122 = self.fb.shl_i64_imm(bit, q)
-                mask = self.fb.or_i64(mask, v_e122)
-                q += 1
-            }
-            self.write_k_reg(ops[3].reg, mask)
-            return Ok(true)
-        }
-        if mn == "VPCOMPRESSQ" {
-            // Plan 9: `VPCOMPRESSQ src, kmask, dst`
-            if nops != 3 {
-                return Err(P9Error.lower(self.ctx.file_name, line, mn, "VPCOMPRESSQ requires src, kmask, dst"))
-            }
-            let nq = amd64_vec_qwords(ops[0].reg)
-            let s = self.read_vec_qwords(ops[0], nq, line, mn)?
-            let km = self.read_k_reg(ops[1].reg)
-            let scratch = self.fb.alloc_slot(nq * 8, 8)
-            let ptr_sl = self.fb.alloc_slot(8, 8)
-            let v_e123 = self.fb.slot_to_i64(scratch)
-            self.fb.store_slot_i64(ptr_sl, v_e123)
-            let c1 = self.fb.const_i64(1)
-            let c8 = self.fb.const_i64(8)
-            let z0 = self.fb.const_i64(0)
-            var q = 0
-            while q < nq {
-                let p = self.fb.load_slot_i64(ptr_sl)
-                let v_e124 = self.fb.lshr_i64_imm(km, q)
-                let bit = self.fb.and_i64(v_e124, c1)
-                let active = self.fb.icmp("ne", bit, z0)
-                let t_bb = self.fb.new_block("vcomp_w")
-                let m_bb = self.fb.new_block("vcomp_m")
-                self.fb.emit_br(active, t_bb, m_bb)
-                self.fb.switch_to(t_bb)
-                self.fb.store_mem_i64(p, s[q], 8)
-                let v_e125 = self.fb.add_i64(p, c8)
-                self.fb.store_slot_i64(ptr_sl, v_e125)
-                self.fb.emit_jmp(m_bb)
-                self.fb.switch_to(m_bb)
-                q += 1
-            }
-            if ops[2].kind == OperandKind.Reg && Amd64VecId.parse(ops[2].reg).is_valid() {
-                var out List[KirValId] = []
-                q = 0
-                while q < nq {
-                    let v_e126 = self.fb.ptr_add_imm(scratch, q * 8)
-                    out.push(self.fb.load_mem_ptr(v_e126, 8, false))
-                    q += 1
-                }
-                return self.write_vec_qwords(ops[2], out, true, line, mn)
-            }
-            let dst_addr = self.eval_mem_addr(ops[2], line, mn)?
-            let scratch_i64 = self.fb.slot_to_i64(scratch)
-            let v_e127 = self.fb.load_slot_i64(ptr_sl)
-            let written = self.fb.sub_i64(v_e127, scratch_i64)
-            self.fb.emit_memcpy(dst_addr, scratch_i64, written)
-            return Ok(true)
-        }
-        if mn == "VPOPCNTB" {
-            if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "VPOPCNTB requires src, dst")) }
-            let nq = amd64_vec_qwords(ops[1].reg)
-            let s = self.read_vec_qwords(ops[0], nq, line, mn)?
-            let m8 = self.fb.const_i64(255)
-            var out List[KirValId] = []
-            var q = 0
-            while q < nq {
-                var acc = self.fb.const_i64(0)
-                var bi = 0
-                while bi < 8 {
-                    let v_e128 = self.fb.lshr_i64_imm(s[q], bi * 8)
-                    let b = self.fb.and_i64(v_e128, m8)
-                    let pc = self.fb.popcnt64(b)
-                    let v_e129 = self.fb.shl_i64_imm(pc, bi * 8)
-                    acc = self.fb.or_i64(acc, v_e129)
-                    bi += 1
-                }
-                out.push(acc)
-                q += 1
-            }
-            return self.write_vec_qwords(ops[1], out, true, line, mn)
-        }
-        if mn.match("VPERMB" | "VPERMB.Z" | "VPERMI2B" | "VPERMI2B.Z" | "VGF2P8AFFINEQB") {
-            let dst = ops[nops - 1]
-            let nq = amd64_vec_qwords(dst.reg)
-            var args List[KirValId] = []
-            var oi = 0
-            while oi < nops {
-                let op = ops[oi]
-                if op.kind == OperandKind.Imm {
-                    args.push(self.fb.const_i64(op.imm))
-                } else if op.kind == OperandKind.Reg && Amd64KRegId.parse(op.reg).is_valid() {
-                    args.push(self.read_k_reg(op.reg))
-                } else {
-                    let vs = self.read_vec_qwords(op, nq, line, mn)?
-                    var q = 0
-                    while q < len(vs) {
-                        args.push(vs[q])
-                        q += 1
-                    }
-                }
-                oi += 1
-            }
-            let clean_sym = if mn.ends_with(".Z") { f"__p9ir_x86_{mn[0..mn.len() - 2]}_z" } else { f"__p9ir_x86_{mn}" }
-            return self.emit_x86_crypto_call(clean_sym, args, dst, nq, mb, line, mn)
-        }
-
-        // ---- 8. Hardware Crypto, PCLMUL, PCMPESTRI & CRC32 ----
-        if mn == "PCMPESTRI" {
-            let ax = self.read_gpr_idx(0, 4, false)
-            let dx = self.read_gpr_idx(2, 4, false)
-            let s0 = self.read_vec_qwords(ops[1], 2, line, mn)?
-            let s1 = self.read_vec_qwords(ops[2], 2, line, mn)?
-            mb.add_extern(KirExternDecl {
-                    name = "__p9ir_x86_pcmpestri",
-                    param_tys = [KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64, KirTy.I64],
-                    ret_tys = [KirTy.I64],
-                    cc = "c",
-                    is_variadic = false,
-            })
-            let v_e130 = self.fb.const_i64(ops[0].imm)
-            let idx = self.fb.emit_call(
-                KirTy.I64,
-                "__p9ir_x86_pcmpestri",
-                [v_e130, ax, dx, s0[0], s0[1], s1[0], s1[1]]
-            )
-            self.write_gpr_idx(1, 4, false, idx)
-            let v_e131 = self.fb.const_i64(16)
-            let v_e132 = self.fb.icmp_i64("ult", idx, v_e131)
-            self.fb.store_slot_i64(self.flag_cf, v_e132)
-            return Ok(true)
-        }
-        if mn.match(
-            "AESENC" | "AESENCLAST" | "AESDEC" | "AESDECLAST" | "AESIMC" | "AESKEYGENASSIST"
-            | "PCLMULQDQ" | "VPCLMULQDQ" | "SHA1MSG1" | "SHA1MSG2" | "SHA1NEXTE" | "SHA1RNDS4"
-            | "SHA256MSG1" | "SHA256MSG2" | "SHA256RNDS2"
-        ) {
-            let dst = ops[nops - 1]
-            let nq = if dst.kind == OperandKind.Reg
-                && Amd64VecId.parse(dst.reg).is_valid() { amd64_vec_qwords(dst.reg) } else { 2 }
-            var args List[KirValId] = []
-            var oi = 0
-            while oi < nops {
-                if ops[oi].kind == OperandKind.Imm {
-                    args.push(self.fb.const_i64(ops[oi].imm))
-                } else {
-                    let vs = self.read_vec_qwords(ops[oi], nq, line, mn)?
-                    var q = 0
-                    while q < len(vs) {
-                        args.push(vs[q])
-                        q += 1
-                    }
-                }
-                oi += 1
-            }
-            return self.emit_x86_crypto_call(f"__p9ir_x86_{mn}", args, dst, nq, mb, line, mn)
-        }
-        if mn.match("CRC32B" | "CRC32W" | "CRC32L" | "CRC32Q") {
-            if nops != 2 { return Err(P9Error.lower(self.ctx.file_name, line, mn, "CRC32 requires src, dst")) }
-            let sw = amd64_op_width(mn)
-            let data = self.read_op(ops[0], sw, line, mn)?
-            let acc = self.read_op(ops[1], 4, line, mn)?
-            let sym = f"__p9ir_x86_{mn}"
-            mb.add_extern(KirExternDecl {
-                    name = sym,
-                    param_tys = [KirTy.I64, KirTy.I64],
-                    ret_tys = [KirTy.I64],
-                    cc = "c",
-                    is_variadic = false,
-            })
-            let r = self.fb.emit_call(KirTy.I64, sym, [acc, data])
-            let v_e133 = self.fb.zext32_i64(r)
-            discard self.write_op(ops[1], 4, v_e133, line, mn)?
-            return Ok(true)
-        }
-
-        Ok(false)
+        self.lower_amd64_crypto(ins, mb)
     }
 }

@@ -117,18 +117,18 @@ impl TextDecl {
     ///   `    JMP libc_<sym>(SB)`  (or `B libc_<sym>(SB)`)
     pub pure fn detect_darwin_trampoline(self) Option[DarwinLibcSig]
         ensures match result {
-        Some(_) => len(self.items) > 0
+        Some(_) => self.items.len() > 0
         None => true
     }
     {
-        if len(self.items) == 0 {
+        if self.items.len() == 0 {
             return None
         }
         var inst_seen = 0
         var target_sym = ""
         var i = 0
-        while i < len(self.items)
-            invariant 0 <= i && i <= len(self.items)
+        while i < self.items.len()
+            invariant 0 <= i && i <= self.items.len()
             invariant 0 <= inst_seen && inst_seen <= 1
         {
             let it = self.items[i]
@@ -142,7 +142,7 @@ impl TextDecl {
                 if inst_seen > 1 {
                     return None
                 }
-                if (mn == "JMP" || mn == "B") && len(it.inst.operands) == 1 {
+                if (mn == "JMP" || mn == "B") && it.inst.operands.len() == 1 {
                     let op = it.inst.operands[0]
                     if op.kind == OperandKind.SymRef && op.reg.starts_with("libc_") {
                         target_sym = op.reg

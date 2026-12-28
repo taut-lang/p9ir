@@ -297,12 +297,16 @@ pub pure fn p9_nonnull_slot_addr_valid(base Int, off Int) Bool
 @verify.checkfree
 pub pure fn p9_aligned_fact_valid(align Int) Bool
     ensures result == (
+    // lint_style:allow(S011)
     align == 1 || align == 2 || align == 4 || align == 8 || align == 16 || align == 32
     || align == 64 || align == 128 || align == 256 || align == 512 || align == 1024
     || align == 2048 || align == 4096 // lint_style:allow(S011)
 )
 {
-    align.match(1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096)
+    // lint_style:allow(S011)
+    align == 1 || align == 2 || align == 4 || align == 8 || align == 16 || align == 32
+        || align == 64 || align == 128 || align == 256 || align == 512 || align == 1024
+        || align == 2048 || align == 4096 // lint_style:allow(S011)
 }
 
 /// Exact inclusive upper bound of hardware bit-count intrinsics (`clz`/`ctz`/`popcnt`) for 32/64-bit widths.
@@ -373,4 +377,229 @@ pub pure fn p9_int_range_add_nsw_valid(lo1 Int, hi1 Int, lo2 Int, hi2 Int) Bool
 )
 {
     lo1 <= hi1 && lo2 <= hi2 && lo1 >= -2147483648 && hi1 <= 2147483647 && lo2 >= -2147483648 && hi2 <= 2147483647
+}
+
+// =========================================================================
+// 4. Multi-Arch Raw Machine-Code Decode Bitfield Kernels (`arch/{arm64,amd64,arm}`)
+// =========================================================================
+
+/// AArch64 5-bit register operand field validity (`0..31`, covering `R0..R30` + `ZR`/`SP`).
+@verify.checkfree
+pub pure fn p9_arm64_reg5_valid(r Int) Bool
+    ensures result == (r >= 0 && r <= 31)
+{
+    r >= 0 && r <= 31
+}
+
+/// AArch64 12-bit unsigned immediate field validity (`0..4095`).
+@verify.checkfree
+pub pure fn p9_arm64_imm12_valid(imm Int) Bool
+    ensures result == (imm >= 0 && imm <= 4095)
+{
+    imm >= 0 && imm <= 4095
+}
+
+/// x86-64 ModRM + REX 4-bit register index combination (`reg_lo + rex_r * 8`, range `0..15`).
+@verify.checkfree
+pub pure fn p9_x86_modrm_reg(reg_lo Int, rex_r Int) Int
+    requires reg_lo >= 0 && reg_lo <= 7
+    requires rex_r == 0 || rex_r == 1
+    ensures result >= 0 && result <= 15
+    ensures (rex_r == 0) == (result <= 7)
+{
+    reg_lo + rex_r * 8
+}
+
+/// x86-64 EVEX 5-bit vector register index combination (`reg_lo + rex_r * 8 + evex_rp * 16`, range `0..31`).
+@verify.checkfree
+pub pure fn p9_x86_evex_reg(reg_lo Int, rex_r Int, evex_rp Int) Int
+    requires reg_lo >= 0 && reg_lo <= 7
+    requires rex_r == 0 || rex_r == 1
+    requires evex_rp == 0 || evex_rp == 1
+    ensures result >= 0 && result <= 31
+    ensures (evex_rp == 0) == (result <= 15)
+{
+    reg_lo + rex_r * 8 + evex_rp * 16
+}
+
+/// Coalesced raw machine-code byte stream length guard (`1..=1048576` bytes).
+@verify.checkfree
+pub pure fn p9_raw_byte_stream_len_valid(n Int) Bool
+    ensures result == (n >= 1 && n <= P9_OPT_MAX_DATA_BLOB)
+{
+    n >= 1 && n <= P9_OPT_MAX_DATA_BLOB
+}
+
+/// ARM32 4-bit register operand field validity (`0..15`, covering `R0..R15`).
+@verify.checkfree
+pub pure fn p9_arm32_reg4_valid(r Int) Bool
+    ensures result == (r >= 0 && r <= 15)
+{
+    r >= 0 && r <= 15
+}
+
+// =========================================================================
+// 5. Plan 9 ABI, 5-Arch Register-File & Clamped Stack-Frame Safety Kernels
+// =========================================================================
+
+/// Exact clamped local virtual-SP buffer byte size used across all 5 Plan 9 backends.
+/// Prevents signed overflow on adversarial `TEXT $huge` frames while guaranteeing `[129, 1048704]`.
+@verify.checkfree
+pub pure fn p9_clamped_local_frame_bytes(frame_size Int) Int
+    ensures result >= 129 && result <= 1048704
+    ensures frame_size > 0 || result == 256
+{
+    let clamped = if frame_size > P9_OPT_MAX_DATA_BLOB {
+        P9_OPT_MAX_DATA_BLOB
+    } else if frame_size > 0 {
+        frame_size
+    } else {
+        0
+    }
+    if clamped > 0 { clamped + 128 } else { 256 }
+}
+
+/// Exact per-architecture GPR/local slot table size (`0=arm64:31, 1=amd64:16, 2=riscv64:32, 3=arm32:16, 4=wasm:41`).
+@verify.checkfree
+pub pure fn p9_arch_gpr_slot_count(arch_tag Int) Int
+    ensures result >= 0 && result <= 41
+    ensures arch_tag != 0 || result == 31
+    ensures arch_tag != 1 || result == 16
+    ensures arch_tag != 2 || result == 32
+    ensures arch_tag != 4 || result == 41
+{
+    if arch_tag == 0 {
+        31
+    } else if arch_tag == 1 {
+        16
+    } else if arch_tag == 2 {
+        32
+    } else if arch_tag == 3 {
+        16
+    } else if arch_tag == 4 {
+        41
+    } else {
+        0
+    }
+}
+
+/// WebAssembly structured control-flow nesting depth ceiling (`0..=1048576`).
+@verify.checkfree
+pub pure fn p9_wasm_ctrl_depth_valid(depth Int) Bool
+    ensures result == (depth >= 0 && depth <= P9_OPT_MAX_DATA_BLOB)
+{
+    depth >= 0 && depth <= P9_OPT_MAX_DATA_BLOB
+}
+
+/// WebAssembly virtual value-stack push precondition (`0 <= vsp < 64`).
+@verify.checkfree
+pub pure fn p9_wasm_vsp_push_safe(vsp Int) Bool
+    ensures result == (vsp >= 0 && vsp < 64)
+{
+    vsp >= 0 && vsp < 64
+}
+
+/// x87 8-entry circular FP stack index validity (`0..=7`).
+@verify.checkfree
+pub pure fn p9_x87_stack_idx_valid(idx Int) Bool
+    ensures result == (idx >= 0 && idx <= 7)
+{
+    idx >= 0 && idx <= 7
+}
+
+/// ARM64 SVE predicate slot index validity (`P0..P15`, `0..=15`).
+@verify.checkfree
+pub pure fn p9_sve_pred_slot_valid(idx Int) Bool
+    ensures result == (idx >= 0 && idx <= 15)
+{
+    idx >= 0 && idx <= 15
+}
+
+/// AMD64 `Vec8` 64-bit lane index validity (`0..=7`, covering up to 512-bit ZMM registers).
+@verify.checkfree
+pub pure fn p9_vec8_lane_idx_valid(idx Int) Bool
+    ensures result == (idx >= 0 && idx <= 7)
+{
+    idx >= 0 && idx <= 7
+}
+
+// =========================================================================
+// 6. Relocation, Object-Layout & Darwin `libc_*` SysV Argument Kernels
+// =========================================================================
+
+/// Certifies a 4-byte or 8-byte relocation site `[off, off + width)` lies strictly inside a blob of `blob_size`.
+@verify.checkfree
+pub pure fn p9_reloc_within_blob(off Int, width Int, blob_size Int) Bool
+    requires off >= 0 && off <= P9_OPT_MAX_DATA_BLOB
+    requires width == 4 || width == 8
+    requires blob_size >= 1 && blob_size <= P9_OPT_MAX_DATA_BLOB
+    ensures result == (off + width <= blob_size)
+{
+    off + width <= blob_size
+}
+
+/// Certifies two relocation sites `[o1, o1 + w1)` and `[o2, o2 + w2)` are pairwise disjoint.
+@verify.checkfree
+pub pure fn p9_relocs_disjoint(o1 Int, w1 Int, o2 Int, w2 Int) Bool
+    requires o1 >= 0 && o1 <= P9_OPT_MAX_DATA_BLOB && (w1 == 4 || w1 == 8)
+    requires o2 >= 0 && o2 <= P9_OPT_MAX_DATA_BLOB && (w2 == 4 || w2 == 8)
+    ensures result == (o1 + w1 <= o2 || o2 + w2 <= o1)
+{
+    o1 + w1 <= o2 || o2 + w2 <= o1
+}
+
+/// SysV AMD64 integer register-argument count bound (`0..=6`: DI, SI, DX, CX, R8, R9).
+@verify.checkfree
+pub pure fn p9_sysv_arg_count_valid(nargs Int) Bool
+    ensures result == (nargs >= 0 && nargs <= 6)
+{
+    nargs >= 0 && nargs <= 6
+}
+
+// =========================================================================
+// 7. IEEE-754 Bit-Exact FP Classification & Comparison-Flag Kernels
+// =========================================================================
+
+/// IEEE-754 binary64 biased 11-bit exponent finiteness predicate (`exp11 <= 2046`, rejecting Inf & NaN).
+@verify.checkfree
+pub pure fn p9_f64_exp_is_finite(exp11 Int) Bool
+    requires exp11 >= 0 && exp11 <= 2047
+    ensures result == (exp11 <= 2046)
+{
+    exp11 <= 2046
+}
+
+/// IEEE-754 binary64 NaN field classifier (`exp11 == 2047 && mant_nonzero`).
+@verify.checkfree
+pub pure fn p9_f64_is_nan_fields(exp11 Int, mant_nonzero Bool) Bool
+    requires exp11 >= 0 && exp11 <= 2047
+    ensures result == (exp11 == 2047 && mant_nonzero)
+{
+    exp11 == 2047 && mant_nonzero
+}
+
+/// IEEE-754 binary64 Infinity field classifier (`exp11 == 2047 && !mant_nonzero`).
+@verify.checkfree
+pub pure fn p9_f64_is_inf_fields(exp11 Int, mant_nonzero Bool) Bool
+    requires exp11 >= 0 && exp11 <= 2047
+    ensures result == (exp11 == 2047 && !mant_nonzero)
+{
+    exp11 == 2047 && !mant_nonzero
+}
+
+/// IEEE-754 binary32 biased 8-bit exponent finiteness predicate (`exp8 <= 254`, rejecting Inf & NaN).
+@verify.checkfree
+pub pure fn p9_f32_exp_is_finite(exp8 Int) Bool
+    requires exp8 >= 0 && exp8 <= 255
+    ensures result == (exp8 <= 254)
+{
+    exp8 <= 254
+}
+
+/// 4-bit architectural FP comparison flag encoding validity (`0..=15`, covering ARM64 NZCV and x86 UCOMISD codes).
+@verify.checkfree
+pub pure fn p9_f64_cmp_flags_valid(code Int) Bool
+    ensures result == (code >= 0 && code <= 15)
+{
+    code >= 0 && code <= 15
 }

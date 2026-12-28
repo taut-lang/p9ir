@@ -541,10 +541,10 @@ impl KirInst {
                 } else {
                     tb.push(f"    %v{self.dst.raw()} = intrin.{self.intrin_op.kir_name()}.{self.ty.kir_name()}")
                 }
-                if len(self.args) > 0 {
+                if self.args.len() > 0 {
                     tb.push(" ")
                     var i = 0
-                    while i < len(self.args) {
+                    while i < self.args.len() {
                         if i > 0 { tb.push(", ") }
                         tb.push(f"%v{self.args[i].raw()}")
                         i += 1
@@ -559,7 +559,7 @@ impl KirInst {
                     tb.push(f"    %v{self.dst.raw()} = call.{self.ty.kir_name()} @{self.sym}(")
                 }
                 var i = 0
-                while i < len(self.args) {
+                while i < self.args.len() {
                     if i > 0 { tb.push(", ") }
                     tb.push(f"%v{self.args[i].raw()}")
                     i += 1
@@ -573,7 +573,7 @@ impl KirInst {
                     tb.push(f"    %v{self.dst.raw()} = call_indirect.{self.ty.kir_name()} %v{self.a0.raw()}(")
                 }
                 var i = 0
-                while i < len(self.args) {
+                while i < self.args.len() {
                     if i > 0 { tb.push(", ") }
                     tb.push(f"%v{self.args[i].raw()}")
                     i += 1
@@ -624,12 +624,12 @@ impl KirTerm {
                 tb.push(f"    br %v{self.cond.raw()}, bb{self.bb0.raw()}(), bb{self.bb1.raw()}()\n")
             }
             KirTermKind.Ret => {
-                if len(self.args) == 0 {
+                if self.args.len() == 0 {
                     tb.push("    ret\n")
                 } else {
                     tb.push("    ret ")
                     var i = 0
-                    while i < len(self.args) {
+                    while i < self.args.len() {
                         if i > 0 { tb.push(", ") }
                         tb.push(f"%v{self.args[i].raw()}")
                         i += 1
@@ -640,7 +640,7 @@ impl KirTerm {
             KirTermKind.Tailcall => {
                 tb.push(f"    tailcall @{self.sym}(")
                 var i = 0
-                while i < len(self.args) {
+                while i < self.args.len() {
                     if i > 0 { tb.push(", ") }
                     tb.push(f"%v{self.args[i].raw()}")
                     i += 1

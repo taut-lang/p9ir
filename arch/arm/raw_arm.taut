@@ -18,7 +18,10 @@ impl Arm32Lower {
     // 1. Raw A32 `WORD $0x...` Instruction Decoder (mirrors `raw_word.go`)
     // =========================================================================
 
-    fn lower_arm_raw_word(inout self, word_in Int, line LineNo, raw_mn Text) Result[Bool, P9Error] {
+    fn lower_arm_raw_word(inout self, word_in Int, line LineNo, raw_mn Text) Result[Bool, P9Error]
+        requires self.gpr_slots.len() == 16 && self.fp_slots.len() == 16
+        ensures self.gpr_slots.len() == 16 && self.fp_slots.len() == 16
+    {
         let w = word_in & 4294967295
         // 0xe7f001f0: runtime.breakpoint
         if w == 3891266032 {
@@ -134,12 +137,18 @@ impl Arm32Lower {
     // 2. Ecosystem ARM32 Bitfield, DSP Multiply, Swap, System & Full VFP Lowerer
     // =========================================================================
 
-    fn arm32_extract_half(inout self, v KirValId, is_top Bool) KirValId {
+    fn arm32_extract_half(inout self, v KirValId, is_top Bool) KirValId
+        requires self.gpr_slots.len() == 16 && self.fp_slots.len() == 16
+        ensures self.gpr_slots.len() == 16 && self.fp_slots.len() == 16
+    {
         let shifted = if is_top { self.fb.lshr_i64_imm(v, 16) } else { v }
         self.fb.sext16_i64(shifted)
     }
 
-    fn arm32_load_fp_op(inout self, op Operand, is_f32 Bool, line LineNo, raw_mn Text) Result[KirValId, P9Error] {
+    fn arm32_load_fp_op(inout self, op Operand, is_f32 Bool, line LineNo, raw_mn Text) Result[KirValId, P9Error]
+        requires self.gpr_slots.len() == 16 && self.fp_slots.len() == 16
+        ensures self.gpr_slots.len() == 16 && self.fp_slots.len() == 16
+    {
         if op.kind == OperandKind.Reg {
             return self.read_fp(op.reg, line, raw_mn)
         }
@@ -157,11 +166,14 @@ impl Arm32Lower {
         ins AsmInst,
         mods Arm32Mods,
         inout mb KirModuleBuilder
-    ) Result[Bool, P9Error] {
+    ) Result[Bool, P9Error]
+        requires self.gpr_slots.len() == 16 && self.fp_slots.len() == 16
+        ensures self.gpr_slots.len() == 16 && self.fp_slots.len() == 16
+    {
         let raw_mn = ins.mnemonic
         let base = mods.base
         let ops = ins.operands
-        let nops = len(ops)
+        let nops = ops.len()
         let line = ins.line
         let z0 = self.fb.const_i64(0)
         let c1 = self.fb.const_i64(1)
@@ -256,7 +268,7 @@ impl Arm32Lower {
                 lsb = ops[1].imm
                 if nops == 4 { src_op = ops[2] }
             }
-            if width <= 0 || width > 32 || lsb < 0 || lsb + width > 32 {
+            if width <= 0 || width > 32 || lsb < 0 || lsb > 32 - width {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, f"{base} invalid width={width} lsb={lsb}"))
             }
             let mask_val = if width == 32 { 4294967295 } else { (1 << width) - 1 }
@@ -377,6 +389,9 @@ impl Arm32Lower {
             let a = self.eval_scalar32(ops[0], line, raw_mn)?
             let b = self.eval_scalar32(ops[1], line, raw_mn)?
             let suf_idx = if has_acc { 4 } else { 3 }
+            if suf_idx + 1 >= base.len() {
+                return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, f"{base} malformed mnemonic suffix"))
+            }
             let c0 = base.byte_at(suf_idx)
             let c1_b = base.byte_at(suf_idx + 1)
             // 'W' = 87, 'T' = 84
@@ -489,7 +504,7 @@ impl Arm32Lower {
             | "FMULAF" | "FMULAD" | "FMULSF" | "FMULSD" | "FNMULAF" | "FNMULAD" | "FNMULSF"
             | "FNMULSD"
         ) {
-            if (nops != 2 && nops != 3) || ops[nops - 1].kind != OperandKind.Reg {
+            if nops < 2 || nops > 3 || ops[nops - 1].kind != OperandKind.Reg {
                 return Err(P9Error.lower(self.ctx.file_name, line, raw_mn, f"{base} requires 2 or 3 operands"))
             }
             let is_f32 = base.ends_with("F")

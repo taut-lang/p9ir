@@ -73,6 +73,16 @@ descriptor invariants across `core/ast.taut`, `core/abi.taut`, `core/kir_builder
     - `CAS`/`XADD`/`XCHG`/`LL-SC` state-transition exactness, `KirMemOrder` partial order & join lattice, and failed-CAS / incomparable-order negative controls.
 25. **Extended `.kbc v2 FACT` Soundness (`NonNull`, `Aligned`, `IntRange`, `NoSignedOverflow`) & KBC Wire Bijections**:
     - `NonNull` & `Aligned` transfer soundness, interval add/sub & narrow-i32 `NoSignedOverflow`, KBC `u16`-pair / header / `FACT`-wire roundtrip bijections, and tamper/overflow negative controls.
+26. **Multi-Arch Raw Machine-Code Encode/Decode Bijections (`arm64`/`amd64`/`arm32`)**:
+    - x86 ModRM/REX/EVEX bitfield pack/unpack bijections & reg-only decoder bounds, ARM32 4-bit register/cond packing, AArch64 `ADD #imm12` & `NOP`/`UDF #0` exactness, raw byte-stream length cap, and negative controls.
+27. **Plan 9 ABI, 5-Arch Register-File, Clamped Stack-Frame & `Vec8` Invariants**:
+    - Clamped local virtual-SP buffer bounds (`[129, 1048704]`), 5-arch slot counts, AMD64 `32x8` flat vector indexing bijection, `Vec8` array get/with laws, Wasm branch-depth & `vsp` stack safety, x87 circular stack mod-8 roundtrip, SVE VL=128 lane counts, and negative controls.
+28. **Relocation Safety, Static Object Layout & Darwin `libc_*` SysV/ARM64 Argument Mapping**:
+    - 4/8-byte relocation containment & pairwise disjointness, power-of-2 alignment rounding laws, SysV AMD64 6-arg & Darwin ARM64 8-arg register injectivity & SP/BP/LR isolation, and negative controls.
+29. **`.kbc v2 FACT` Join Lattice, Memory-Version Invalidation & Section Header Bijection**:
+    - Interval `IntRange` join lattice soundness/preservation (`NonNegative`, `NarrowI32`, `U32`, `NonZero`), `NonNull` & `Aligned` join soundness, memory-version aliasing invalidation vs disjoint preservation, section header bijection, and negative controls.
+30. **IEEE-754 Bit-Exact Lowering (`F32`/`F64` Bitfields, Sign Ops, NaN/±0.0, Unordered Flags & `trunc_sat`)**:
+    - `F64` (1/11/52) & `F32` (1/8/23) bitfield bijections, exhaustive 3-way `Finite`/`Inf`/`NaN` partition, `FABS`/`FNEG`/`FCOPYSIGN` algebraic involutions, ARM64 `FMAXD` vs AMD64 `MAXSD` NaN & `±0.0` divergence, `FCMPD`/`UCOMISD` unordered flag codes, `trunc_sat` clamping laws, and negative controls.
 -/
 
 namespace P9IrMetatheory
@@ -5236,6 +5246,1169 @@ theorem p9_negctrl_fact_cert_payload_tamper_rejected
     exact hne (hinj fnIdx kindTag val0 val1 val0Tampered val1 heq)
   exact kbc_fact_cert_tamper_rejected hashFn _ (Or.inr (Or.inr hdigest_ne))
 
+-- =========================================================================
+-- 26. Multi-Arch Raw Machine-Code Encode/Decode Bijections & Decoder Bounds
+-- =========================================================================
+
+def packX86ModRM (modF regF rmF : Nat) : Nat := rmF + 8 * regF + 64 * modF
+def unpackModRMMod (b : Nat) : Nat := (b / 64) % 4
+def unpackModRMReg (b : Nat) : Nat := (b / 8) % 8
+def unpackModRMRm  (b : Nat) : Nat := b % 8
+
+def packX86Rex (w r x b : Nat) : Nat := 64 + b + 2 * x + 4 * r + 8 * w
+def unpackRexW (b : Nat) : Nat := (b / 8) % 2
+def unpackRexR (b : Nat) : Nat := (b / 4) % 2
+def unpackRexX (b : Nat) : Nat := (b / 2) % 2
+def unpackRexB (b : Nat) : Nat := b % 2
+
+def x86ModRMRegIdx (regLo rexR : Nat) : Nat := regLo + 8 * rexR
+def x86EvexRegIdx (regLo rexR evexRp : Nat) : Nat := regLo + 8 * rexR + 16 * evexRp
+
+def x86DecodeRegOnlyModRM (b rexR rexB : Nat) : Option (Nat × Nat) :=
+  if unpackModRMMod b = 3 then
+    some (x86ModRMRegIdx (unpackModRMReg b) (rexR % 2),
+          x86ModRMRegIdx (unpackModRMRm b) (rexB % 2))
+  else
+    none
+
+def packArm32DP (cond op rn rd rm : Nat) : Nat :=
+  rm + 4096 * rd + 65536 * rn + 1048576 * op + 268435456 * cond
+
+def arm32UnpackRm   (w : Nat) : Nat := w % 16
+def arm32UnpackRd   (w : Nat) : Nat := (w / 4096) % 16
+def arm32UnpackRn   (w : Nat) : Nat := (w / 65536) % 16
+def arm32UnpackCond (w : Nat) : Nat := (w / 268435456) % 16
+
+def packArm64AddImm12 (sf op sh imm12 rn rd : Nat) : Nat :=
+  rd + 32 * rn + 1024 * imm12 + 4194304 * sh + 8388608 * op + 2147483648 * sf
+
+def arm64Imm12Field (w : Nat) : Nat := (w / 1024) % 4096
+def arm64Shift12Bit (w : Nat) : Nat := (w / 4194304) % 2
+def arm64EffectiveImm12 (imm12 sh : Nat) : Nat := if sh = 1 then imm12 * 4096 else imm12
+
+def rawByteStreamLenValid (n : Nat) : Bool := decide (1 ≤ n ∧ n ≤ 1048576)
+
+def ARM64_NOP_WORD  : Nat := 3573751839 -- 0xD503201F
+def ARM64_UDF0_WORD : Nat := 0          -- 0x00000000
+
+theorem x86_modrm_lt_256 (m reg rm : Nat) (hm : m < 4) (hreg : reg < 8) (hrm : rm < 8) :
+    packX86ModRM m reg rm < 256 := by
+  unfold packX86ModRM; omega
+
+theorem x86_modrm_pack_roundtrip (m reg rm : Nat) (hm : m < 4) (hreg : reg < 8) (hrm : rm < 8) :
+    let b := packX86ModRM m reg rm
+    unpackModRMMod b = m ∧ unpackModRMReg b = reg ∧ unpackModRMRm b = rm := by
+  dsimp only [packX86ModRM, unpackModRMMod, unpackModRMReg, unpackModRMRm]; omega
+
+theorem x86_modrm_pack_injective (m1 r1 b1 m2 r2 b2 : Nat)
+    (_hm1 : m1 < 4) (hr1 : r1 < 8) (hb1 : b1 < 8)
+    (_hm2 : m2 < 4) (hr2 : r2 < 8) (hb2 : b2 < 8)
+    (heq : packX86ModRM m1 r1 b1 = packX86ModRM m2 r2 b2) :
+    m1 = m2 ∧ r1 = r2 ∧ b1 = b2 := by
+  unfold packX86ModRM at heq; omega
+
+theorem x86_modrm_reg_only_iff_ge_192 (b : Nat) (hb : b < 256) :
+    unpackModRMMod b = 3 ↔ 192 ≤ b := by
+  unfold unpackModRMMod; omega
+
+theorem x86_rex_in_range_0x40_0x4F (w r x b : Nat)
+    (hw : w < 2) (hr : r < 2) (hx : x < 2) (hb : b < 2) :
+    64 ≤ packX86Rex w r x b ∧ packX86Rex w r x b ≤ 79 := by
+  unfold packX86Rex; omega
+
+theorem x86_rex_pack_roundtrip (w r x b : Nat)
+    (hw : w < 2) (hr : r < 2) (hx : x < 2) (hb : b < 2) :
+    let byte := packX86Rex w r x b
+    unpackRexW byte = w ∧ unpackRexR byte = r ∧ unpackRexX byte = x ∧ unpackRexB byte = b := by
+  dsimp only [packX86Rex, unpackRexW, unpackRexR, unpackRexX, unpackRexB]; omega
+
+theorem x86_rex_pack_injective (w1 r1 x1 b1 w2 r2 x2 b2 : Nat)
+    (_hw1 : w1 < 2) (hr1 : r1 < 2) (hx1 : x1 < 2) (hb1 : b1 < 2)
+    (_hw2 : w2 < 2) (hr2 : r2 < 2) (hx2 : x2 < 2) (hb2 : b2 < 2)
+    (heq : packX86Rex w1 r1 x1 b1 = packX86Rex w2 r2 x2 b2) :
+    w1 = w2 ∧ r1 = r2 ∧ x1 = x2 ∧ b1 = b2 := by
+  unfold packX86Rex at heq; omega
+
+theorem x86_modrm_reg_idx_lt_16 (regLo rexR : Nat) (hlo : regLo < 8) (hr : rexR < 2) :
+    x86ModRMRegIdx regLo rexR < 16 := by
+  unfold x86ModRMRegIdx; omega
+
+theorem x86_modrm_reg_idx_low_iff_rex_zero (regLo rexR : Nat) (hlo : regLo < 8) (hr : rexR < 2) :
+    x86ModRMRegIdx regLo rexR < 8 ↔ rexR = 0 := by
+  unfold x86ModRMRegIdx; omega
+
+theorem x86_modrm_reg_idx_roundtrip (regLo rexR : Nat) (hlo : regLo < 8) (_hr : rexR < 2) :
+    let idx := x86ModRMRegIdx regLo rexR
+    idx % 8 = regLo ∧ idx / 8 = rexR := by
+  dsimp only [x86ModRMRegIdx]; omega
+
+theorem x86_modrm_reg_idx_injective (l1 r1 l2 r2 : Nat)
+    (hl1 : l1 < 8) (_hr1 : r1 < 2) (hl2 : l2 < 8) (_hr2 : r2 < 2)
+    (heq : x86ModRMRegIdx l1 r1 = x86ModRMRegIdx l2 r2) :
+    l1 = l2 ∧ r1 = r2 := by
+  unfold x86ModRMRegIdx at heq; omega
+
+theorem x86_evex_reg_idx_lt_32 (regLo rexR rp : Nat)
+    (hlo : regLo < 8) (hr : rexR < 2) (hrp : rp < 2) :
+    x86EvexRegIdx regLo rexR rp < 32 := by
+  unfold x86EvexRegIdx; omega
+
+theorem x86_evex_reg_idx_low16_iff_rp_zero (regLo rexR rp : Nat)
+    (hlo : regLo < 8) (hr : rexR < 2) (hrp : rp < 2) :
+    x86EvexRegIdx regLo rexR rp < 16 ↔ rp = 0 := by
+  unfold x86EvexRegIdx; omega
+
+theorem x86_evex_reg_idx_roundtrip (regLo rexR rp : Nat)
+    (hlo : regLo < 8) (hr : rexR < 2) (_hrp : rp < 2) :
+    let idx := x86EvexRegIdx regLo rexR rp
+    idx % 8 = regLo ∧ (idx / 8) % 2 = rexR ∧ idx / 16 = rp := by
+  dsimp only [x86EvexRegIdx]; omega
+
+theorem x86_evex_reg_idx_injective (l1 r1 p1 l2 r2 p2 : Nat)
+    (hl1 : l1 < 8) (hr1 : r1 < 2) (_hp1 : p1 < 2)
+    (hl2 : l2 < 8) (hr2 : r2 < 2) (_hp2 : p2 < 2)
+    (heq : x86EvexRegIdx l1 r1 p1 = x86EvexRegIdx l2 r2 p2) :
+    l1 = l2 ∧ r1 = r2 ∧ p1 = p2 := by
+  unfold x86EvexRegIdx at heq; omega
+
+theorem x86_decode_reg_only_mod3_some (reg rm rexR rexB : Nat)
+    (hreg : reg < 8) (hrm : rm < 8) (hr : rexR < 2) (hb : rexB < 2) :
+    x86DecodeRegOnlyModRM (packX86ModRM 3 reg rm) rexR rexB =
+      some (x86ModRMRegIdx reg rexR, x86ModRMRegIdx rm rexB) := by
+  unfold x86DecodeRegOnlyModRM packX86ModRM unpackModRMMod unpackModRMReg unpackModRMRm x86ModRMRegIdx
+  have h1 : (rm + 8 * reg + 64 * 3) / 64 % 4 = 3 := by omega
+  have h2 : (rm + 8 * reg + 64 * 3) / 8 % 8 = reg := by omega
+  have h3 : (rm + 8 * reg + 64 * 3) % 8 = rm := by omega
+  have h4 : rexR % 2 = rexR := by omega
+  have h5 : rexB % 2 = rexB := by omega
+  rw [h1, h2, h3, h4, h5]
+  rfl
+
+theorem x86_decode_reg_only_bounds (b rexR rexB r1 r2 : Nat)
+    (h : x86DecodeRegOnlyModRM b rexR rexB = some (r1, r2)) :
+    r1 < 16 ∧ r2 < 16 := by
+  unfold x86DecodeRegOnlyModRM at h
+  split at h
+  · cases h
+    unfold x86ModRMRegIdx unpackModRMReg unpackModRMRm
+    omega
+  · cases h
+
+theorem x86_decode_reg_only_non_mod3_none (b rexR rexB : Nat) (h : unpackModRMMod b ≠ 3) :
+    x86DecodeRegOnlyModRM b rexR rexB = none := by
+  unfold x86DecodeRegOnlyModRM
+  split
+  · exfalso; exact h (by assumption)
+  · rfl
+
+theorem arm32_dp_pack_roundtrip (cond op rn rd rm : Nat)
+    (hc : cond < 16) (hop : op < 256) (hrn : rn < 16) (hrd : rd < 16) (hrm : rm < 16) :
+    let w := packArm32DP cond op rn rd rm
+    arm32UnpackCond w = cond ∧ arm32UnpackRn w = rn ∧ arm32UnpackRd w = rd ∧ arm32UnpackRm w = rm := by
+  dsimp only [packArm32DP, arm32UnpackCond, arm32UnpackRn, arm32UnpackRd, arm32UnpackRm]; omega
+
+theorem arm32_dp_pack_injective (c1 o1 n1 d1 m1 c2 o2 n2 d2 m2 : Nat)
+    (_hc1 : c1 < 16) (ho1 : o1 < 256) (hn1 : n1 < 16) (hd1 : d1 < 16) (hm1 : m1 < 16)
+    (_hc2 : c2 < 16) (ho2 : o2 < 256) (hn2 : n2 < 16) (hd2 : d2 < 16) (hm2 : m2 < 16)
+    (heq : packArm32DP c1 o1 n1 d1 m1 = packArm32DP c2 o2 n2 d2 m2) :
+    c1 = c2 ∧ o1 = o2 ∧ n1 = n2 ∧ d1 = d2 ∧ m1 = m2 := by
+  unfold packArm32DP at heq; omega
+
+theorem arm32_unpack_fields_lt_16 (w : Nat) :
+    arm32UnpackCond w < 16 ∧ arm32UnpackRn w < 16 ∧ arm32UnpackRd w < 16 ∧ arm32UnpackRm w < 16 := by
+  unfold arm32UnpackCond arm32UnpackRn arm32UnpackRd arm32UnpackRm; omega
+
+theorem arm32_cond_always_is_14 :
+    arm32UnpackCond (packArm32DP 14 0 0 0 0) = 14 := by
+  decide
+
+theorem arm64_add_imm12_pack_roundtrip (sf op sh imm12 rn rd : Nat)
+    (_hsf : sf < 2) (_hop : op < 256) (hsh : sh < 2) (himm : imm12 < 4096) (hrn : rn < 32) (hrd : rd < 32) :
+    let w := packArm64AddImm12 sf op sh imm12 rn rd
+    w % 32 = rd ∧ (w / 32) % 32 = rn ∧ arm64Imm12Field w = imm12 ∧ arm64Shift12Bit w = sh := by
+  dsimp only [packArm64AddImm12, arm64Imm12Field, arm64Shift12Bit]; omega
+
+theorem arm64_add_imm12_pack_injective
+    (sf1 op1 sh1 i1 n1 d1 sf2 op2 sh2 i2 n2 d2 : Nat)
+    (_hsf1 : sf1 < 2) (hop1 : op1 < 256) (hsh1 : sh1 < 2) (hi1 : i1 < 4096) (hn1 : n1 < 32) (hd1 : d1 < 32)
+    (_hsf2 : sf2 < 2) (hop2 : op2 < 256) (hsh2 : sh2 < 2) (hi2 : i2 < 4096) (hn2 : n2 < 32) (hd2 : d2 < 32)
+    (heq : packArm64AddImm12 sf1 op1 sh1 i1 n1 d1 = packArm64AddImm12 sf2 op2 sh2 i2 n2 d2) :
+    sf1 = sf2 ∧ op1 = op2 ∧ sh1 = sh2 ∧ i1 = i2 ∧ n1 = n2 ∧ d1 = d2 := by
+  unfold packArm64AddImm12 at heq; omega
+
+theorem arm64_imm12_field_lt_4096 (w : Nat) : arm64Imm12Field w < 4096 := by
+  unfold arm64Imm12Field; omega
+
+theorem arm64_effective_imm12_unshifted_lt_4096 (imm12 : Nat) (h : imm12 < 4096) :
+    arm64EffectiveImm12 imm12 0 < 4096 := by
+  unfold arm64EffectiveImm12; split <;> omega
+
+theorem arm64_effective_imm12_shifted_4k_aligned (imm12 : Nat) :
+    arm64EffectiveImm12 imm12 1 % 4096 = 0 := by
+  unfold arm64EffectiveImm12; split <;> omega
+
+theorem arm64_effective_imm12_shifted_bound (imm12 : Nat) (h : imm12 < 4096) :
+    arm64EffectiveImm12 imm12 1 ≤ 16773120 := by
+  unfold arm64EffectiveImm12; split <;> omega
+
+theorem arm64_nop_word_exact_value :
+    ARM64_NOP_WORD = 3573751839 ∧ ARM64_NOP_WORD ≠ ARM64_UDF0_WORD := by
+  decide
+
+theorem arm64_nop_rd_is_zr :
+    ARM64_NOP_WORD % 32 = 31 := by
+  decide
+
+theorem raw_byte_stream_len_valid_iff (n : Nat) :
+    rawByteStreamLenValid n = true ↔ (1 ≤ n ∧ n ≤ 1048576) := by
+  unfold rawByteStreamLenValid
+  constructor
+  · intro h; exact of_decide_eq_true h
+  · intro h; exact decide_eq_true h
+
+/-- Negative control: x86 register-only ModRM decoder rejects memory addressing (`mod = 0, 1, 2`). -/
+theorem p9_negctrl_x86_modrm_mem_mod0_rejected :
+    x86DecodeRegOnlyModRM (packX86ModRM 0 3 5) 0 0 = none ∧
+    x86DecodeRegOnlyModRM (packX86ModRM 1 3 5) 0 0 = none ∧
+    x86DecodeRegOnlyModRM (packX86ModRM 2 3 5) 0 0 = none := by
+  decide
+
+/-- Negative control: ARM64 `UDF #0` (`0x00000000`) is strictly distinct from `NOP` (`0xD503201F`). -/
+theorem p9_negctrl_arm64_udf0_word_not_nop :
+    ARM64_UDF0_WORD ≠ ARM64_NOP_WORD ∧ ARM64_UDF0_WORD % 32 = 0 := by
+  decide
+
+/-- Negative control: raw byte stream cap rejects empty (`0`) and oversized (`1048577`) streams. -/
+theorem p9_negctrl_raw_byte_stream_empty_and_oversized_rejected :
+    rawByteStreamLenValid 0 = false ∧ rawByteStreamLenValid 1048577 = false := by
+  decide
+
+/-- Negative control: bytes `0x3F` (`63`) and `0x50` (`80`) lie strictly outside the REX prefix band `0x40..0x4F`. -/
+theorem p9_negctrl_x86_rex_0x3F_and_0x50_outside_rex (w r x b : Nat)
+    (hw : w < 2) (hr : r < 2) (hx : x < 2) (hb : b < 2) :
+    packX86Rex w r x b ≠ 63 ∧ packX86Rex w r x b ≠ 80 := by
+  unfold packX86Rex; omega
+
+-- =========================================================================
+-- 27. Plan 9 ABI, 5-Arch Register-File, Clamped Stack-Frame & `Vec8` Invariants
+-- =========================================================================
+
+def p9ClampedLocalFrame (fs : Int) : Int :=
+  let c := if fs > 1048576 then 1048576 else if fs > 0 then fs else 0
+  if c > 0 then c + 128 else 256
+
+def p9ArchGprSlots : Arch → Nat
+  | .arm64   => 31
+  | .amd64   => 16
+  | .x86_32  => 16
+  | .riscv64 => 32
+  | .arm32   => 16
+  | .wasm    => 41
+
+def amd64ExtVecFlatIdx (reg q : Nat) : Nat := reg * 8 + q
+
+structure Vec8State (α : Type) where
+  q0 : α
+  q1 : α
+  q2 : α
+  q3 : α
+  q4 : α
+  q5 : α
+  q6 : α
+  q7 : α
+
+def vec8Zero {α : Type} (z : α) : Vec8State α :=
+  { q0 := z, q1 := z, q2 := z, q3 := z, q4 := z, q5 := z, q6 := z, q7 := z }
+
+def vec8Get {α : Type} (v : Vec8State α) : Nat → α
+  | 0 => v.q0
+  | 1 => v.q1
+  | 2 => v.q2
+  | 3 => v.q3
+  | 4 => v.q4
+  | 5 => v.q5
+  | 6 => v.q6
+  | _ => v.q7
+
+def vec8With {α : Type} (v : Vec8State α) (i : Nat) (x : α) : Vec8State α :=
+  match i with
+  | 0 => { v with q0 := x }
+  | 1 => { v with q1 := x }
+  | 2 => { v with q2 := x }
+  | 3 => { v with q3 := x }
+  | 4 => { v with q4 := x }
+  | 5 => { v with q5 := x }
+  | 6 => { v with q6 := x }
+  | _ => { v with q7 := x }
+
+def wasmBrTargetIdx (depth d : Nat) : Nat := (depth - 1) - d
+def wasmVspPushSafe (vsp : Nat) : Bool := decide (vsp < 64)
+def x87CircIdx (top off : Nat) : Nat := (top + off) % 8
+
+def sveLanesForVL128 : Nat → Nat
+  | 1 => 16
+  | 2 => 8
+  | 4 => 4
+  | 8 => 2
+  | _ => 0
+
+theorem p9_clamped_frame_lower_bound (fs : Int) :
+    129 ≤ p9ClampedLocalFrame fs := by
+  unfold p9ClampedLocalFrame; dsimp only; split <;> (try split) <;> (try split) <;> omega
+
+theorem p9_clamped_frame_upper_bound (fs : Int) :
+    p9ClampedLocalFrame fs ≤ 1048704 := by
+  unfold p9ClampedLocalFrame; dsimp only; split <;> (try split) <;> (try split) <;> omega
+
+theorem p9_clamped_frame_nonpos_is_256 (fs : Int) (h : fs ≤ 0) :
+    p9ClampedLocalFrame fs = 256 := by
+  unfold p9ClampedLocalFrame; dsimp only; split <;> (try split) <;> (try split) <;> omega
+
+theorem p9_clamped_frame_oversized_saturates (fs : Int) (h : 1048576 ≤ fs) :
+    p9ClampedLocalFrame fs = 1048704 := by
+  unfold p9ClampedLocalFrame; dsimp only; split <;> (try split) <;> (try split) <;> omega
+
+theorem p9_clamped_frame_mid_exact (fs : Int) (h1 : 1 ≤ fs) (h2 : fs ≤ 1048576) :
+    p9ClampedLocalFrame fs = fs + 128 := by
+  unfold p9ClampedLocalFrame; dsimp only; split <;> (try split) <;> (try split) <;> omega
+
+theorem p9_clamped_frame_mono_pos (f1 f2 : Int) (h1 : 1 ≤ f1) (h2 : f1 ≤ f2) :
+    p9ClampedLocalFrame f1 ≤ p9ClampedLocalFrame f2 := by
+  unfold p9ClampedLocalFrame; dsimp only
+  split <;> (try split) <;> (try split) <;> (try split) <;> (try split) <;> (try split) <;> omega
+
+theorem p9_clamped_frame_sp_top_nonneg (fs : Int) :
+    113 ≤ p9ClampedLocalFrame fs - 16 := by
+  have h := p9_clamped_frame_lower_bound fs; omega
+
+theorem p9_arch_gpr_slots_positive (a : Arch) :
+    16 ≤ p9ArchGprSlots a := by
+  cases a <;> decide
+
+theorem p9_arch_gpr_slots_le_41 (a : Arch) :
+    p9ArchGprSlots a ≤ 41 := by
+  cases a <;> decide
+
+theorem p9_arch_gpr_slots_exact_table :
+    p9ArchGprSlots .arm64 = 31 ∧ p9ArchGprSlots .amd64 = 16 ∧
+    p9ArchGprSlots .riscv64 = 32 ∧ p9ArchGprSlots .arm32 = 16 ∧
+    p9ArchGprSlots .wasm = 41 := by
+  decide
+
+theorem amd64_ext_vec_flat_lt_256 (reg q : Nat) (hr : reg < 32) (hq : q < 8) :
+    amd64ExtVecFlatIdx reg q < 256 := by
+  unfold amd64ExtVecFlatIdx; omega
+
+theorem amd64_ext_vec_flat_roundtrip (reg q : Nat) (_hr : reg < 32) (hq : q < 8) :
+    let idx := amd64ExtVecFlatIdx reg q
+    idx / 8 = reg ∧ idx % 8 = q := by
+  dsimp only [amd64ExtVecFlatIdx]; omega
+
+theorem amd64_ext_vec_flat_injective (r1 q1 r2 q2 : Nat)
+    (hq1 : q1 < 8) (hq2 : q2 < 8)
+    (heq : amd64ExtVecFlatIdx r1 q1 = amd64ExtVecFlatIdx r2 q2) :
+    r1 = r2 ∧ q1 = q2 := by
+  unfold amd64ExtVecFlatIdx at heq; omega
+
+theorem vec8_zero_get_all {α : Type} (z : α) (i : Nat) :
+    vec8Get (vec8Zero z) i = z := by
+  match i with
+  | 0 | 1 | 2 | 3 | 4 | 5 | 6 | _ + 7 => rfl
+
+theorem vec8_with_get_same {α : Type} (v : Vec8State α) (i : Nat) (x : α) (hi : i < 8) :
+    vec8Get (vec8With v i x) i = x := by
+  match i with
+  | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => rfl
+  | _ + 8 => omega
+
+theorem vec8_with_get_other {α : Type} (v : Vec8State α) (i j : Nat) (x : α)
+    (hi : i < 8) (hj : j < 8) (hne : i ≠ j) :
+    vec8Get (vec8With v i x) j = vec8Get v j := by
+  match i, j with
+  | 0, 0 | 1, 1 | 2, 2 | 3, 3 | 4, 4 | 5, 5 | 6, 6 | 7, 7 => exfalso; exact hne rfl
+  | 0, 1 | 0, 2 | 0, 3 | 0, 4 | 0, 5 | 0, 6 | 0, 7 => rfl
+  | 1, 0 | 1, 2 | 1, 3 | 1, 4 | 1, 5 | 1, 6 | 1, 7 => rfl
+  | 2, 0 | 2, 1 | 2, 3 | 2, 4 | 2, 5 | 2, 6 | 2, 7 => rfl
+  | 3, 0 | 3, 1 | 3, 2 | 3, 4 | 3, 5 | 3, 6 | 3, 7 => rfl
+  | 4, 0 | 4, 1 | 4, 2 | 4, 3 | 4, 5 | 4, 6 | 4, 7 => rfl
+  | 5, 0 | 5, 1 | 5, 2 | 5, 3 | 5, 4 | 5, 6 | 5, 7 => rfl
+  | 6, 0 | 6, 1 | 6, 2 | 6, 3 | 6, 4 | 6, 5 | 6, 7 => rfl
+  | 7, 0 | 7, 1 | 7, 2 | 7, 3 | 7, 4 | 7, 5 | 7, 6 => rfl
+  | _ + 8, _ => omega
+  | _, _ + 8 => omega
+
+theorem vec8_with_overwrite_same {α : Type} (v : Vec8State α) (i : Nat) (x y : α) (hi : i < 8) :
+    vec8With (vec8With v i x) i y = vec8With v i y := by
+  match i with
+  | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => rfl
+  | _ + 8 => omega
+
+theorem vec8_with_comm_distinct {α : Type} (v : Vec8State α) (i j : Nat) (x y : α)
+    (hi : i < 8) (hj : j < 8) (hne : i ≠ j) :
+    vec8With (vec8With v i x) j y = vec8With (vec8With v j y) i x := by
+  match i, j with
+  | 0, 0 | 1, 1 | 2, 2 | 3, 3 | 4, 4 | 5, 5 | 6, 6 | 7, 7 => exfalso; exact hne rfl
+  | 0, 1 | 0, 2 | 0, 3 | 0, 4 | 0, 5 | 0, 6 | 0, 7 => rfl
+  | 1, 0 | 1, 2 | 1, 3 | 1, 4 | 1, 5 | 1, 6 | 1, 7 => rfl
+  | 2, 0 | 2, 1 | 2, 3 | 2, 4 | 2, 5 | 2, 6 | 2, 7 => rfl
+  | 3, 0 | 3, 1 | 3, 2 | 3, 4 | 3, 5 | 3, 6 | 3, 7 => rfl
+  | 4, 0 | 4, 1 | 4, 2 | 4, 3 | 4, 5 | 4, 6 | 4, 7 => rfl
+  | 5, 0 | 5, 1 | 5, 2 | 5, 3 | 5, 4 | 5, 6 | 5, 7 => rfl
+  | 6, 0 | 6, 1 | 6, 2 | 6, 3 | 6, 4 | 6, 5 | 6, 7 => rfl
+  | 7, 0 | 7, 1 | 7, 2 | 7, 3 | 7, 4 | 7, 5 | 7, 6 => rfl
+  | _ + 8, _ => omega
+  | _, _ + 8 => omega
+
+theorem wasm_br_target_idx_lt_depth (depth d : Nat) (hd : d < depth) :
+    wasmBrTargetIdx depth d < depth := by
+  unfold wasmBrTargetIdx; omega
+
+theorem wasm_br_target_idx_zero_is_top (depth : Nat) (h : 0 < depth) :
+    wasmBrTargetIdx depth 0 = depth - 1 := by
+  unfold wasmBrTargetIdx; omega
+
+theorem wasm_br_target_idx_max_is_bottom (depth : Nat) (h : 0 < depth) :
+    wasmBrTargetIdx depth (depth - 1) = 0 := by
+  unfold wasmBrTargetIdx; omega
+
+theorem wasm_br_target_idx_injective (depth d1 d2 : Nat)
+    (h1 : d1 < depth) (h2 : d2 < depth)
+    (heq : wasmBrTargetIdx depth d1 = wasmBrTargetIdx depth d2) :
+    d1 = d2 := by
+  unfold wasmBrTargetIdx at heq; omega
+
+theorem wasm_vsp_push_safe_iff (vsp : Nat) :
+    wasmVspPushSafe vsp = true ↔ vsp < 64 := by
+  unfold wasmVspPushSafe
+  constructor
+  · intro h; exact of_decide_eq_true h
+  · intro h; exact decide_eq_true h
+
+theorem wasm_vsp_push_pop_roundtrip (vsp : Nat) (h : vsp < 64) :
+    (vsp + 1) - 1 = vsp ∧ vsp + 1 ≤ 64 := by
+  omega
+
+theorem x87_circ_idx_lt_8 (top off : Nat) :
+    x87CircIdx top off < 8 := by
+  unfold x87CircIdx; omega
+
+theorem x87_circ_idx_zero_eq_mod8 (top : Nat) :
+    x87CircIdx top 0 = top % 8 := by
+  unfold x87CircIdx; omega
+
+theorem x87_push_pop_top_roundtrip (top : Nat) :
+    ((top + 7) % 8 + 1) % 8 = top % 8 := by
+  omega
+
+theorem x87_pop_push_top_roundtrip (top : Nat) :
+    ((top + 1) % 8 + 7) % 8 = top % 8 := by
+  omega
+
+theorem sve_vl128_lanes_mul_ew_eq_16 (ew : Nat) (h : ew = 1 ∨ ew = 2 ∨ ew = 4 ∨ ew = 8) :
+    sveLanesForVL128 ew * ew = 16 := by
+  rcases h with rfl | rfl | rfl | rfl <;> decide
+
+theorem sve_vl128_lanes_le_16 (ew : Nat) :
+    sveLanesForVL128 ew ≤ 16 := by
+  match ew with
+  | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 => decide
+  | _ + 9 => exact Nat.zero_le 16
+
+theorem sve_vl128_lanes_invalid_zero (ew : Nat) (h1 : ew ≠ 1) (h2 : ew ≠ 2) (h4 : ew ≠ 4) (h8 : ew ≠ 8) :
+    sveLanesForVL128 ew = 0 := by
+  match ew with
+  | 1 | 2 | 4 | 8 => omega
+  | 0 | 3 | 5 | 6 | 7 | _ + 9 => rfl
+
+/-- Negative control: Wasm stack pointer `vsp = 64` fails the push guard (`< 64`). -/
+theorem p9_negctrl_wasm_vsp_64_push_rejected :
+    wasmVspPushSafe 64 = false ∧ wasmVspPushSafe 65 = false := by
+  decide
+
+/-- Negative control: an out-of-range vector register `reg = 32` overflows the 256-slot flat table. -/
+theorem p9_negctrl_amd64_ext_vec_oob_reg_exceeds_255 :
+    256 ≤ amd64ExtVecFlatIdx 32 0 := by
+  decide
+
+/-- Negative control: without clamping, `frame_size = INT64_MAX` overflows `+ 128`, whereas `p9ClampedLocalFrame` caps cleanly. -/
+theorem p9_negctrl_unclamped_huge_frame_overflows_i64 :
+    INT64_MAX < INT64_MAX + 128 ∧ p9ClampedLocalFrame INT64_MAX = 1048704 := by
+  decide
+
+/-- Negative control: SVE element width `ew = 3` is rejected (returns `0` lanes). -/
+theorem p9_negctrl_sve_ew3_rejected :
+    sveLanesForVL128 0 = 0 ∧ sveLanesForVL128 3 = 0 ∧ sveLanesForVL128 16 = 0 := by
+  decide
+
+-- =========================================================================
+-- 28. Relocation Safety, Static Object Layout & Darwin `libc_*` Tailcall Rewriting
+-- =========================================================================
+
+def p9RelocWithinBlob (off w blobSz : Nat) : Bool :=
+  decide (off + w ≤ blobSz ∧ (w = 4 ∨ w = 8))
+
+def p9RelocsDisjoint (o1 w1 o2 w2 : Nat) : Bool :=
+  decide (o1 + w1 ≤ o2 ∨ o2 + w2 ≤ o1)
+
+def sysvAmd64ArgGpr : Nat → Option Nat
+  | 0 => some 7 -- DI
+  | 1 => some 6 -- SI
+  | 2 => some 2 -- DX
+  | 3 => some 1 -- CX
+  | 4 => some 8 -- R8
+  | 5 => some 9 -- R9
+  | _ => none
+
+def darwinArm64ArgGpr (i : Nat) : Option Nat :=
+  if i < 8 then some i else none
+
+def p9SysvArgCountValid (n : Nat) : Bool := decide (n ≤ 6)
+
+theorem p9_reloc_within_blob_iff (off w blobSz : Nat) :
+    p9RelocWithinBlob off w blobSz = true ↔ (off + w ≤ blobSz ∧ (w = 4 ∨ w = 8)) := by
+  unfold p9RelocWithinBlob
+  constructor
+  · intro h; exact of_decide_eq_true h
+  · intro h; exact decide_eq_true h
+
+theorem p9_reloc_within_blob_byte_safe (off w blobSz j : Nat)
+    (h : p9RelocWithinBlob off w blobSz = true) (hj : j < w) :
+    off + j < blobSz := by
+  have hp := of_decide_eq_true h; omega
+
+theorem p9_reloc_within_blob_4_aligned_safe (off blobSz : Nat) (h : off + 4 ≤ blobSz) :
+    p9RelocWithinBlob off 4 blobSz = true := by
+  unfold p9RelocWithinBlob; exact decide_eq_true (And.intro h (Or.inl rfl))
+
+theorem p9_reloc_within_blob_8_aligned_safe (off blobSz : Nat) (h : off + 8 ≤ blobSz) :
+    p9RelocWithinBlob off 8 blobSz = true := by
+  unfold p9RelocWithinBlob; exact decide_eq_true (And.intro h (Or.inr rfl))
+
+theorem p9_relocs_disjoint_symm (o1 w1 o2 w2 : Nat) :
+    p9RelocsDisjoint o1 w1 o2 w2 = p9RelocsDisjoint o2 w2 o1 w1 := by
+  unfold p9RelocsDisjoint
+  by_cases h : o1 + w1 ≤ o2 ∨ o2 + w2 ≤ o1
+  · have h2 : o2 + w2 ≤ o1 ∨ o1 + w1 ≤ o2 := by omega
+    rw [decide_eq_true h, decide_eq_true h2]
+  · have h2 : ¬(o2 + w2 ≤ o1 ∨ o1 + w1 ≤ o2) := by omega
+    rw [decide_eq_false h, decide_eq_false h2]
+
+theorem p9_relocs_disjoint_irrefl (o w : Nat) (hw : 0 < w) :
+    p9RelocsDisjoint o w o w = false := by
+  unfold p9RelocsDisjoint; exact decide_eq_false (by omega)
+
+theorem p9_relocs_disjoint_adjacent (o w1 w2 : Nat) :
+    p9RelocsDisjoint o w1 (o + w1) w2 = true := by
+  unfold p9RelocsDisjoint; exact decide_eq_true (by omega)
+
+theorem p9_relocs_disjoint_no_shared_byte (o1 w1 o2 w2 b : Nat)
+    (hd : p9RelocsDisjoint o1 w1 o2 w2 = true)
+    (h1 : o1 ≤ b ∧ b < o1 + w1) (h2 : o2 ≤ b ∧ b < o2 + w2) :
+    False := by
+  have hp := of_decide_eq_true hd; omega
+
+theorem p9_relocs_chain_three_disjoint (o1 w1 o2 w2 o3 w3 : Nat)
+    (h12 : o1 + w1 ≤ o2) (h23 : o2 + w2 ≤ o3) :
+    p9RelocsDisjoint o1 w1 o3 w3 = true := by
+  unfold p9RelocsDisjoint; exact decide_eq_true (by omega)
+
+theorem alignUp_ge_self_pow2 (n a : Nat) (ha : a = 1 ∨ a = 2 ∨ a = 4 ∨ a = 8 ∨ a = 16) :
+    n ≤ alignUp n a := by
+  unfold alignUp
+  rcases ha with rfl | rfl | rfl | rfl | rfl <;> (dsimp only; split <;> omega)
+
+theorem alignUp_divisible_pow2 (n a : Nat) (ha : a = 1 ∨ a = 2 ∨ a = 4 ∨ a = 8 ∨ a = 16) :
+    alignUp n a % a = 0 := by
+  unfold alignUp
+  rcases ha with rfl | rfl | rfl | rfl | rfl <;> (dsimp only; split <;> omega)
+
+theorem alignUp_idempotent_pow2 (n a : Nat) (ha : a = 1 ∨ a = 2 ∨ a = 4 ∨ a = 8 ∨ a = 16) :
+    alignUp (alignUp n a) a = alignUp n a := by
+  unfold alignUp
+  rcases ha with rfl | rfl | rfl | rfl | rfl <;> (dsimp only; split <;> (try split) <;> omega)
+
+theorem alignUp_mono_pow2 (n1 n2 a : Nat) (hle : n1 ≤ n2)
+    (ha : a = 1 ∨ a = 2 ∨ a = 4 ∨ a = 8 ∨ a = 16) :
+    alignUp n1 a ≤ alignUp n2 a := by
+  unfold alignUp
+  rcases ha with rfl | rfl | rfl | rfl | rfl <;> (dsimp only; split <;> split <;> omega)
+
+theorem alignUp_zero_is_zero (a : Nat) (ha : a = 1 ∨ a = 2 ∨ a = 4 ∨ a = 8 ∨ a = 16) :
+    alignUp 0 a = 0 := by
+  rcases ha with rfl | rfl | rfl | rfl | rfl <;> decide
+
+theorem alignUp_8_of_multiple_unchanged (k : Nat) :
+    alignUp (k * 8) 8 = k * 8 := by
+  unfold alignUp; dsimp only; split <;> omega
+
+theorem alignUp_16_divisible_by_8_and_4 (n : Nat) :
+    alignUp n 16 % 8 = 0 ∧ alignUp n 16 % 4 = 0 := by
+  unfold alignUp; dsimp only; split <;> omega
+
+theorem sysv_amd64_arg_gpr_lt_16 (i r : Nat) (h : sysvAmd64ArgGpr i = some r) :
+    r < 16 := by
+  match i with
+  | 0 | 1 | 2 | 3 | 4 | 5 => cases h; decide
+  | _ + 6 => cases h
+
+theorem sysv_amd64_arg_gpr_injective (i j r : Nat)
+    (hi : sysvAmd64ArgGpr i = some r) (hj : sysvAmd64ArgGpr j = some r) :
+    i = j := by
+  match i, j with
+  | 0, 0 | 1, 1 | 2, 2 | 3, 3 | 4, 4 | 5, 5 => rfl
+  | 0, 1 | 0, 2 | 0, 3 | 0, 4 | 0, 5
+  | 1, 0 | 1, 2 | 1, 3 | 1, 4 | 1, 5
+  | 2, 0 | 2, 1 | 2, 3 | 2, 4 | 2, 5
+  | 3, 0 | 3, 1 | 3, 2 | 3, 4 | 3, 5
+  | 4, 0 | 4, 1 | 4, 2 | 4, 3 | 4, 5
+  | 5, 0 | 5, 1 | 5, 2 | 5, 3 | 5, 4 =>
+    cases hi; cases hj
+  | _ + 6, _ => cases hi
+  | _, _ + 6 => cases hj
+
+theorem sysv_amd64_arg_gpr_never_sp_or_bp (i r : Nat) (h : sysvAmd64ArgGpr i = some r) :
+    r ≠ 4 ∧ r ≠ 5 := by
+  match i with
+  | 0 | 1 | 2 | 3 | 4 | 5 => cases h; decide
+  | _ + 6 => cases h
+
+theorem sysv_amd64_arg_gpr_never_ax (i r : Nat) (h : sysvAmd64ArgGpr i = some r) :
+    r ≠ 0 := by
+  match i with
+  | 0 | 1 | 2 | 3 | 4 | 5 => cases h; decide
+  | _ + 6 => cases h
+
+theorem sysv_amd64_arg_gpr_overflow_none (i : Nat) (h : 6 ≤ i) :
+    sysvAmd64ArgGpr i = none := by
+  match i with
+  | 0 | 1 | 2 | 3 | 4 | 5 => omega
+  | _ + 6 => rfl
+
+theorem sysv_amd64_arg_gpr_all_caller_saved (i r : Nat) (h : sysvAmd64ArgGpr i = some r) :
+    isCallerSavedGpr .amd64 r = true := by
+  match i with
+  | 0 | 1 | 2 | 3 | 4 | 5 => cases h; decide
+  | _ + 6 => cases h
+
+theorem darwin_arm64_arg_gpr_lt_31 (i r : Nat) (h : darwinArm64ArgGpr i = some r) :
+    r < 31 := by
+  unfold darwinArm64ArgGpr at h
+  split at h
+  · cases h; omega
+  · cases h
+
+theorem darwin_arm64_arg_gpr_injective (i j r : Nat)
+    (hi : darwinArm64ArgGpr i = some r) (hj : darwinArm64ArgGpr j = some r) :
+    i = j := by
+  unfold darwinArm64ArgGpr at hi hj
+  split at hi <;> split at hj
+  · cases hi; cases hj; rfl
+  · cases hj
+  · cases hi
+  · cases hi
+
+theorem darwin_arm64_arg_gpr_never_fp_or_lr (i r : Nat) (h : darwinArm64ArgGpr i = some r) :
+    r ≠ 29 ∧ r ≠ 30 := by
+  unfold darwinArm64ArgGpr at h
+  split at h
+  · cases h; omega
+  · cases h
+
+theorem darwin_arm64_arg_gpr_overflow_none (i : Nat) (h : 8 ≤ i) :
+    darwinArm64ArgGpr i = none := by
+  unfold darwinArm64ArgGpr
+  split
+  · omega
+  · rfl
+
+theorem p9_sysv_arg_count_valid_iff (n : Nat) :
+    p9SysvArgCountValid n = true ↔ n ≤ 6 := by
+  unfold p9SysvArgCountValid
+  constructor
+  · intro h; exact of_decide_eq_true h
+  · intro h; exact decide_eq_true h
+
+/-- Negative control: relocation crossing the end of a static blob is rejected. -/
+theorem p9_negctrl_reloc_crossing_blob_end_rejected :
+    p9RelocWithinBlob 12 8 16 = false ∧ p9RelocWithinBlob 16 4 16 = false := by
+  decide
+
+/-- Negative control: unsupported relocation widths (`1`, `3`, `16`) are rejected. -/
+theorem p9_negctrl_reloc_width_3_rejected :
+    p9RelocWithinBlob 0 1 64 = false ∧ p9RelocWithinBlob 0 3 64 = false ∧ p9RelocWithinBlob 0 16 64 = false := by
+  decide
+
+/-- Negative control: overlapping relocations are rejected by `p9RelocsDisjoint`. -/
+theorem p9_negctrl_overlapping_relocs_rejected :
+    p9RelocsDisjoint 0 8 4 8 = false ∧ p9RelocsDisjoint 8 8 12 4 = false := by
+  decide
+
+-- =========================================================================
+-- 29. `.kbc v2 FACT` Join Lattice, Memory-Version Invalidation & Emission Soundness
+-- =========================================================================
+
+def minInt (a b : Int) : Int := if a ≤ b then a else b
+def maxInt (a b : Int) : Int := if a ≤ b then b else a
+def minNat (a b : Nat) : Nat := if a ≤ b then a else b
+
+def rangeJoin (lo1 hi1 lo2 hi2 : Int) : Int × Int := (minInt lo1 lo2, maxInt hi1 hi2)
+def alignedJoin (a1 a2 : Nat) : Nat := minNat a1 a2
+def nonNullJoin (nn1 nn2 : Bool) : Bool := nn1 && nn2
+
+def memFactValidAt (factVer curVer : Nat) : Bool := decide (factVer = curVer)
+def memVersionStep (curVer : Nat) : Bool → Nat
+  | true  => curVer
+  | false => curVer + 1
+
+def kbcFactSectionHeaderPack (count flags : Nat) : Nat := count + 65536 * flags
+
+theorem minInt_comm (a b : Int) : minInt a b = minInt b a := by
+  unfold minInt; split <;> split <;> omega
+
+theorem maxInt_comm (a b : Int) : maxInt a b = maxInt b a := by
+  unfold maxInt; split <;> split <;> omega
+
+theorem minInt_assoc (a b c : Int) : minInt (minInt a b) c = minInt a (minInt b c) := by
+  unfold minInt; split <;> (try split) <;> (try split) <;> (try split) <;> omega
+
+theorem maxInt_assoc (a b c : Int) : maxInt (maxInt a b) c = maxInt a (maxInt b c) := by
+  unfold maxInt; split <;> (try split) <;> (try split) <;> (try split) <;> omega
+
+theorem minInt_idem (a : Int) : minInt a a = a := by
+  unfold minInt; split <;> omega
+
+theorem maxInt_idem (a : Int) : maxInt a a = a := by
+  unfold maxInt; split <;> omega
+
+theorem rangeJoin_comm (lo1 hi1 lo2 hi2 : Int) :
+    rangeJoin lo1 hi1 lo2 hi2 = rangeJoin lo2 hi2 lo1 hi1 := by
+  unfold rangeJoin
+  rw [minInt_comm lo1 lo2, maxInt_comm hi1 hi2]
+
+theorem rangeJoin_idem (lo hi : Int) :
+    rangeJoin lo hi lo hi = (lo, hi) := by
+  unfold rangeJoin
+  rw [minInt_idem, maxInt_idem]
+
+theorem rangeJoin_valid_nonempty (lo1 hi1 lo2 hi2 : Int)
+    (h1 : lo1 ≤ hi1) (h2 : lo2 ≤ hi2) :
+    (rangeJoin lo1 hi1 lo2 hi2).1 ≤ (rangeJoin lo1 hi1 lo2 hi2).2 := by
+  unfold rangeJoin minInt maxInt; dsimp only; split <;> split <;> omega
+
+theorem rangeJoin_sound_left (lo1 hi1 lo2 hi2 x : Int) (hx : lo1 ≤ x ∧ x ≤ hi1) :
+    (rangeJoin lo1 hi1 lo2 hi2).1 ≤ x ∧ x ≤ (rangeJoin lo1 hi1 lo2 hi2).2 := by
+  unfold rangeJoin minInt maxInt; dsimp only; split <;> split <;> omega
+
+theorem rangeJoin_sound_right (lo1 hi1 lo2 hi2 x : Int) (hx : lo2 ≤ x ∧ x ≤ hi2) :
+    (rangeJoin lo1 hi1 lo2 hi2).1 ≤ x ∧ x ≤ (rangeJoin lo1 hi1 lo2 hi2).2 := by
+  unfold rangeJoin minInt maxInt; dsimp only; split <;> split <;> omega
+
+theorem rangeJoin_preserves_nonneg (lo1 hi1 lo2 hi2 : Int) (h1 : 0 ≤ lo1) (h2 : 0 ≤ lo2) :
+    0 ≤ (rangeJoin lo1 hi1 lo2 hi2).1 := by
+  unfold rangeJoin minInt; dsimp only; split <;> omega
+
+theorem rangeJoin_preserves_narrow_i32 (lo1 hi1 lo2 hi2 : Int)
+    (h1 : -2147483648 ≤ lo1 ∧ hi1 ≤ 2147483647)
+    (h2 : -2147483648 ≤ lo2 ∧ hi2 ≤ 2147483647) :
+    -2147483648 ≤ (rangeJoin lo1 hi1 lo2 hi2).1 ∧ (rangeJoin lo1 hi1 lo2 hi2).2 ≤ 2147483647 := by
+  unfold rangeJoin minInt maxInt; dsimp only; split <;> split <;> omega
+
+theorem rangeJoin_preserves_u32 (lo1 hi1 lo2 hi2 : Int)
+    (h1 : 0 ≤ lo1 ∧ hi1 ≤ 4294967295)
+    (h2 : 0 ≤ lo2 ∧ hi2 ≤ 4294967295) :
+    0 ≤ (rangeJoin lo1 hi1 lo2 hi2).1 ∧ (rangeJoin lo1 hi1 lo2 hi2).2 ≤ 4294967295 := by
+  unfold rangeJoin minInt maxInt; dsimp only; split <;> split <;> omega
+
+theorem rangeJoin_preserves_pos_nonzero (lo1 hi1 lo2 hi2 : Int)
+    (h1 : 1 ≤ lo1 ∧ lo1 ≤ hi1) (h2 : 1 ≤ lo2 ∧ lo2 ≤ hi2) :
+    p9NonzeroRangeValid (rangeJoin lo1 hi1 lo2 hi2).1 (rangeJoin lo1 hi1 lo2 hi2).2 = true := by
+  unfold p9NonzeroRangeValid rangeJoin minInt maxInt; dsimp only
+  split <;> split <;> exact decide_eq_true (by omega)
+
+theorem rangeJoin_preserves_neg_nonzero (lo1 hi1 lo2 hi2 : Int)
+    (h1 : lo1 ≤ hi1 ∧ hi1 ≤ -1) (h2 : lo2 ≤ hi2 ∧ hi2 ≤ -1) :
+    p9NonzeroRangeValid (rangeJoin lo1 hi1 lo2 hi2).1 (rangeJoin lo1 hi1 lo2 hi2).2 = true := by
+  unfold p9NonzeroRangeValid rangeJoin minInt maxInt; dsimp only
+  split <;> split <;> exact decide_eq_true (by omega)
+
+theorem rangeJoin_subsumed_by_common_bound (lo1 hi1 lo2 hi2 L H : Int)
+    (h1 : L ≤ lo1 ∧ hi1 ≤ H) (h2 : L ≤ lo2 ∧ hi2 ≤ H) :
+    L ≤ (rangeJoin lo1 hi1 lo2 hi2).1 ∧ (rangeJoin lo1 hi1 lo2 hi2).2 ≤ H := by
+  unfold rangeJoin minInt maxInt; dsimp only; split <;> split <;> omega
+
+theorem nonNullJoin_comm (a b : Bool) : nonNullJoin a b = nonNullJoin b a := by
+  cases a <;> cases b <;> rfl
+
+theorem nonNullJoin_assoc (a b c : Bool) :
+    nonNullJoin (nonNullJoin a b) c = nonNullJoin a (nonNullJoin b c) := by
+  cases a <;> cases b <;> cases c <;> rfl
+
+theorem nonNullJoin_idem (a : Bool) : nonNullJoin a a = a := by
+  cases a <;> rfl
+
+theorem nonNullJoin_true_iff (a b : Bool) :
+    nonNullJoin a b = true ↔ (a = true ∧ b = true) := by
+  cases a <;> cases b <;> decide
+
+theorem alignedJoin_comm (a b : Nat) : alignedJoin a b = alignedJoin b a := by
+  unfold alignedJoin minNat; split <;> split <;> omega
+
+theorem alignedJoin_idem (a : Nat) : alignedJoin a a = a := by
+  unfold alignedJoin minNat; split <;> omega
+
+theorem alignedJoin_le_both (a b : Nat) : alignedJoin a b ≤ a ∧ alignedJoin a b ≤ b := by
+  unfold alignedJoin minNat; split <;> omega
+
+theorem alignedJoin_pow2_divides_both (a1 a2 x y : Nat)
+    (ha1 : a1 = 1 ∨ a1 = 2 ∨ a1 = 4 ∨ a1 = 8 ∨ a1 = 16)
+    (ha2 : a2 = 1 ∨ a2 = 2 ∨ a2 = 4 ∨ a2 = 8 ∨ a2 = 16)
+    (hx : x % a1 = 0) (hy : y % a2 = 0) :
+    x % alignedJoin a1 a2 = 0 ∧ y % alignedJoin a1 a2 = 0 := by
+  unfold alignedJoin minNat
+  rcases ha1 with rfl | rfl | rfl | rfl | rfl <;>
+    rcases ha2 with rfl | rfl | rfl | rfl | rfl <;>
+    (split <;> omega)
+
+theorem memFactValidAt_refl (v : Nat) : memFactValidAt v v = true := by
+  unfold memFactValidAt; exact decide_eq_true rfl
+
+theorem memVersionStep_aliasing_write_invalidates (v : Nat) :
+    memFactValidAt v (memVersionStep v false) = false := by
+  unfold memFactValidAt; dsimp only [memVersionStep]; exact decide_eq_false (by omega)
+
+theorem memVersionStep_disjoint_write_preserves (v : Nat) :
+    memFactValidAt v (memVersionStep v true) = true := by
+  unfold memFactValidAt; dsimp only [memVersionStep]; exact decide_eq_true rfl
+
+theorem memVersionStep_monotonic (v : Nat) (d : Bool) :
+    v ≤ memVersionStep v d := by
+  cases d <;> (dsimp only [memVersionStep]; omega)
+
+theorem kbc_fact_section_header_roundtrip (count flags : Nat)
+    (hc : count < 65536) (_hf : flags < 65536) :
+    let w := kbcFactSectionHeaderPack count flags
+    w % 65536 = count ∧ w / 65536 = flags := by
+  dsimp only [kbcFactSectionHeaderPack]; omega
+
+theorem kbc_fact_section_header_injective (c1 f1 c2 f2 : Nat)
+    (hc1 : c1 < 65536) (hc2 : c2 < 65536)
+    (heq : kbcFactSectionHeaderPack c1 f1 = kbcFactSectionHeaderPack c2 f2) :
+    c1 = c2 ∧ f1 = f2 := by
+  unfold kbcFactSectionHeaderPack at heq; omega
+
+/-- Negative control: joining `[-5, -1]` with `[1, 5]` yields `[-5, 5]`, which MUST drop `NonZero`. -/
+theorem p9_negctrl_rangeJoin_opposite_signs_loses_nonzero :
+    p9NonzeroRangeValid (-5) (-1) = true ∧
+    p9NonzeroRangeValid 1 5 = true ∧
+    p9NonzeroRangeValid (rangeJoin (-5) (-1) 1 5).1 (rangeJoin (-5) (-1) 1 5).2 = false := by
+  decide
+
+/-- Negative control: joining `[0, 10]` with `[0, 2^32]` loses `NarrowI32` NSW safety. -/
+theorem p9_negctrl_rangeJoin_wide_loses_narrow_i32 :
+    (rangeJoin 0 10 0 4294967296).2 > 2147483647 := by
+  decide
+
+/-- Negative control: joining `NonNull = true` with `NonNull = false` drops `NonNull`. -/
+theorem p9_negctrl_nonNullJoin_unknown_drops_nonnull :
+    nonNullJoin true false = false ∧ nonNullJoin false true = false := by
+  decide
+
+/-- Negative control: a memory fact tagged with an older version `v` is rejected after any aliasing write. -/
+theorem p9_negctrl_stale_mem_version_rejected (v k : Nat) :
+    memFactValidAt v (v + k + 1) = false := by
+  unfold memFactValidAt; exact decide_eq_false (by omega)
+
+-- =========================================================================
+-- 30. IEEE-754 Bit-Exact Lowering (`F32`/`F64` Bitfields, Sign Ops, NaN/±0.0, Flags & `trunc_sat`)
+-- =========================================================================
+
+def POW2_23 : Nat := 8388608
+def POW2_31 : Nat := 2147483648
+def POW2_32 : Nat := 4294967296
+def POW2_52 : Nat := 4503599627370496
+def POW2_63 : Nat := 9223372036854775808
+def POW2_64 : Nat := 18446744073709551616
+
+def packF64 (s e m : Nat) : Nat := m + POW2_52 * e + POW2_63 * s
+def f64Sign (b : Nat) : Nat := (b / POW2_63) % 2
+def f64Exp  (b : Nat) : Nat := (b / POW2_52) % 2048
+def f64Mant (b : Nat) : Nat := b % POW2_52
+
+def packF32 (s e m : Nat) : Nat := m + POW2_23 * e + POW2_31 * s
+def f32Sign (b : Nat) : Nat := (b / POW2_31) % 2
+def f32Exp  (b : Nat) : Nat := (b / POW2_23) % 256
+def f32Mant (b : Nat) : Nat := b % POW2_23
+
+def f64IsFinite  (b : Nat) : Bool := decide (f64Exp b ≤ 2046)
+def f64IsInf     (b : Nat) : Bool := decide (f64Exp b = 2047 ∧ f64Mant b = 0)
+def f64IsNaN     (b : Nat) : Bool := decide (f64Exp b = 2047 ∧ f64Mant b ≠ 0)
+def f64IsPosZero (b : Nat) : Bool := decide (b = 0)
+def f64IsNegZero (b : Nat) : Bool := decide (b = POW2_63)
+
+def f64AbsBits (b : Nat) : Nat := b % POW2_63
+def f64NegBits (b : Nat) : Nat := if b < POW2_63 then b + POW2_63 else b - POW2_63
+def f64CopysignBits (mag sgn : Nat) : Nat :=
+  if (sgn / POW2_63) % 2 = 0 then mag % POW2_63 else mag % POW2_63 + POW2_63
+
+def F64_POS_ZERO : Nat := 0
+def F64_NEG_ZERO : Nat := 9223372036854775808
+def F64_POS_INF  : Nat := 9218868437227405312
+def F64_NEG_INF  : Nat := 18442240474082181120
+def F64_QNAN     : Nat := 9221120237041090560
+def F64_NEG_1_5  : Nat := 13826050856027422720
+
+/-- ARM64 `FMAXD` exact special-case bit model (IEEE-754-2008: propagates NaN; `+0.0 > -0.0`). -/
+def arm64FmaxdModel (a b : Nat) : Nat :=
+  if f64IsNaN a then a
+  else if f64IsNaN b then b
+  else if (a = F64_POS_ZERO ∧ b = F64_NEG_ZERO) ∨ (a = F64_NEG_ZERO ∧ b = F64_POS_ZERO) then F64_POS_ZERO
+  else a
+
+/-- AMD64 `MAXSD` exact special-case bit model (`MAXSD src, dst`: returns second operand on NaN or `±0.0`). -/
+def amd64MaxsdModel (a b : Nat) : Nat :=
+  if f64IsNaN a ∨ f64IsNaN b then b
+  else if (a = F64_POS_ZERO ∧ b = F64_NEG_ZERO) ∨ (a = F64_NEG_ZERO ∧ b = F64_POS_ZERO) then b
+  else a
+
+/-- ARM64 `FCMPD` NZCV 4-bit architectural flag code (`less=8`, `equal=6`, `greater=2`, `unordered=12`). -/
+def arm64FcmpCode : FcmpRel → Nat
+  | .less      => 8
+  | .equal     => 6
+  | .greater   => 2
+  | .unordered => 12
+
+/-- AMD64 `UCOMISD` ZF/PF/CF architectural flag code (`less=1`, `equal=2`, `greater=0`, `unordered=3`). -/
+def amd64UcomisdCode : FcmpRel → Nat
+  | .greater   => 0
+  | .less      => 1
+  | .equal     => 2
+  | .unordered => 3
+
+/-- Saturating integer clamp modeling `trunc_sat` lowering (`[lo, hi]`). -/
+def truncSatClamp (lo hi x : Int) : Int :=
+  if x < lo then lo else if x > hi then hi else x
+
+theorem f64_pack_lt_pow2_64 (s e m : Nat) (hs : s < 2) (he : e < 2048) (hm : m < POW2_52) :
+    packF64 s e m < POW2_64 := by
+  unfold packF64 POW2_52 POW2_63 POW2_64 at *; omega
+
+theorem f64_pack_roundtrip (s e m : Nat) (hs : s < 2) (he : e < 2048) (hm : m < POW2_52) :
+    let b := packF64 s e m
+    f64Sign b = s ∧ f64Exp b = e ∧ f64Mant b = m := by
+  dsimp only [packF64, f64Sign, f64Exp, f64Mant, POW2_52, POW2_63] at *; omega
+
+theorem f64_pack_injective (s1 e1 m1 s2 e2 m2 : Nat)
+    (_hs1 : s1 < 2) (he1 : e1 < 2048) (hm1 : m1 < POW2_52)
+    (_hs2 : s2 < 2) (he2 : e2 < 2048) (hm2 : m2 < POW2_52)
+    (heq : packF64 s1 e1 m1 = packF64 s2 e2 m2) :
+    s1 = s2 ∧ e1 = e2 ∧ m1 = m2 := by
+  unfold packF64 POW2_52 POW2_63 at *; omega
+
+theorem f32_pack_lt_pow2_32 (s e m : Nat) (hs : s < 2) (he : e < 256) (hm : m < POW2_23) :
+    packF32 s e m < POW2_32 := by
+  unfold packF32 POW2_23 POW2_31 POW2_32 at *; omega
+
+theorem f32_pack_roundtrip (s e m : Nat) (hs : s < 2) (he : e < 256) (hm : m < POW2_23) :
+    let b := packF32 s e m
+    f32Sign b = s ∧ f32Exp b = e ∧ f32Mant b = m := by
+  dsimp only [packF32, f32Sign, f32Exp, f32Mant, POW2_23, POW2_31] at *; omega
+
+theorem f32_pack_injective (s1 e1 m1 s2 e2 m2 : Nat)
+    (_hs1 : s1 < 2) (he1 : e1 < 256) (hm1 : m1 < POW2_23)
+    (_hs2 : s2 < 2) (he2 : e2 < 256) (hm2 : m2 < POW2_23)
+    (heq : packF32 s1 e1 m1 = packF32 s2 e2 m2) :
+    s1 = s2 ∧ e1 = e2 ∧ m1 = m2 := by
+  unfold packF32 POW2_23 POW2_31 at *; omega
+
+theorem f64_classification_exhaustive (b : Nat) :
+    f64IsFinite b = true ∨ f64IsInf b = true ∨ f64IsNaN b = true := by
+  unfold f64IsFinite f64IsInf f64IsNaN f64Exp f64Mant
+  by_cases h1 : (b / POW2_52) % 2048 ≤ 2046
+  · exact Or.inl (decide_eq_true h1)
+  · by_cases h2 : b % POW2_52 = 0
+    · exact Or.inr (Or.inl (decide_eq_true (And.intro (by omega) h2)))
+    · exact Or.inr (Or.inr (decide_eq_true (And.intro (by omega) h2)))
+
+theorem f64_finite_not_inf_and_not_nan (b : Nat) (h : f64IsFinite b = true) :
+    f64IsInf b = false ∧ f64IsNaN b = false := by
+  have hp := of_decide_eq_true h
+  unfold f64IsInf f64IsNaN
+  exact And.intro (decide_eq_false (by omega)) (decide_eq_false (by omega))
+
+theorem f64_inf_not_nan (b : Nat) (h : f64IsInf b = true) :
+    f64IsNaN b = false := by
+  have hp := of_decide_eq_true h
+  unfold f64IsNaN
+  exact decide_eq_false (by omega)
+
+theorem f64_pos_zero_classification :
+    f64IsPosZero F64_POS_ZERO = true ∧ f64IsFinite F64_POS_ZERO = true ∧ f64Sign F64_POS_ZERO = 0 := by
+  decide
+
+theorem f64_neg_zero_classification :
+    f64IsNegZero F64_NEG_ZERO = true ∧ f64IsFinite F64_NEG_ZERO = true ∧ f64Sign F64_NEG_ZERO = 1 := by
+  decide
+
+theorem f64_pos_inf_classification :
+    f64IsInf F64_POS_INF = true ∧ f64Sign F64_POS_INF = 0 ∧ f64IsFinite F64_POS_INF = false := by
+  decide
+
+theorem f64_neg_inf_classification :
+    f64IsInf F64_NEG_INF = true ∧ f64Sign F64_NEG_INF = 1 ∧ f64IsFinite F64_NEG_INF = false := by
+  decide
+
+theorem f64_qnan_classification :
+    f64IsNaN F64_QNAN = true ∧ f64IsFinite F64_QNAN = false ∧ f64IsInf F64_QNAN = false := by
+  decide
+
+theorem f64_abs_clears_sign (b : Nat) :
+    f64Sign (f64AbsBits b) = 0 := by
+  unfold f64Sign f64AbsBits POW2_63; omega
+
+theorem f64_abs_preserves_exp_mant (b : Nat) :
+    f64Exp (f64AbsBits b) = f64Exp b ∧ f64Mant (f64AbsBits b) = f64Mant b := by
+  unfold f64Exp f64Mant f64AbsBits POW2_52 POW2_63; omega
+
+theorem f64_abs_idempotent (b : Nat) :
+    f64AbsBits (f64AbsBits b) = f64AbsBits b := by
+  unfold f64AbsBits POW2_63; omega
+
+theorem f64_abs_preserves_classification (b : Nat) :
+    f64IsFinite (f64AbsBits b) = f64IsFinite b ∧
+    f64IsInf (f64AbsBits b) = f64IsInf b ∧
+    f64IsNaN (f64AbsBits b) = f64IsNaN b := by
+  have ⟨he, hm⟩ := f64_abs_preserves_exp_mant b
+  unfold f64IsFinite f64IsInf f64IsNaN
+  rw [he, hm]
+  exact ⟨rfl, rfl, rfl⟩
+
+theorem f64_neg_flips_sign (b : Nat) (hb : b < POW2_64) :
+    f64Sign (f64NegBits b) = 1 - f64Sign b := by
+  unfold f64Sign f64NegBits POW2_63 POW2_64 at *; split <;> omega
+
+theorem f64_neg_preserves_exp_mant (b : Nat) (hb : b < POW2_64) :
+    f64Exp (f64NegBits b) = f64Exp b ∧ f64Mant (f64NegBits b) = f64Mant b := by
+  unfold f64Exp f64Mant f64NegBits POW2_52 POW2_63 POW2_64 at *; split <;> omega
+
+theorem f64_neg_involutive (b : Nat) (hb : b < POW2_64) :
+    f64NegBits (f64NegBits b) = b := by
+  unfold f64NegBits POW2_63 POW2_64 at *; split <;> split <;> omega
+
+theorem f64_neg_swaps_zeros :
+    f64NegBits F64_POS_ZERO = F64_NEG_ZERO ∧ f64NegBits F64_NEG_ZERO = F64_POS_ZERO := by
+  decide
+
+theorem f64_neg_preserves_classification (b : Nat) (hb : b < POW2_64) :
+    f64IsFinite (f64NegBits b) = f64IsFinite b ∧
+    f64IsInf (f64NegBits b) = f64IsInf b ∧
+    f64IsNaN (f64NegBits b) = f64IsNaN b := by
+  have ⟨he, hm⟩ := f64_neg_preserves_exp_mant b hb
+  unfold f64IsFinite f64IsInf f64IsNaN
+  rw [he, hm]
+  exact ⟨rfl, rfl, rfl⟩
+
+theorem f64_copysign_exact_fields (mag sgn : Nat) :
+    f64Sign (f64CopysignBits mag sgn) = f64Sign sgn ∧
+    f64Exp (f64CopysignBits mag sgn) = f64Exp mag ∧
+    f64Mant (f64CopysignBits mag sgn) = f64Mant mag := by
+  unfold f64CopysignBits f64Sign f64Exp f64Mant POW2_52 POW2_63
+  constructor
+  · split <;> omega
+  · constructor
+    · split <;> omega
+    · split <;> omega
+
+theorem f64_copysign_self_id (b : Nat) (hb : b < POW2_64) :
+    f64CopysignBits b b = b := by
+  unfold f64CopysignBits POW2_63 POW2_64 at *
+  split <;> omega
+
+theorem f64_copysign_abs_recovers_self (b : Nat) (hb : b < POW2_64) :
+    f64CopysignBits (f64AbsBits b) b = b := by
+  unfold f64CopysignBits f64AbsBits POW2_63 POW2_64 at *
+  split <;> omega
+
+theorem f64_copysign_pos_eq_abs (mag : Nat) :
+    f64CopysignBits mag F64_POS_ZERO = f64AbsBits mag := by
+  unfold f64CopysignBits f64AbsBits F64_POS_ZERO POW2_63
+  split <;> omega
+
+theorem arm64_fmaxd_propagates_qnan_left :
+    arm64FmaxdModel F64_QNAN F64_NEG_1_5 = F64_QNAN := by
+  decide
+
+theorem arm64_fmaxd_propagates_qnan_right :
+    arm64FmaxdModel F64_NEG_1_5 F64_QNAN = F64_QNAN := by
+  decide
+
+theorem arm64_fmaxd_signed_zeros_picks_pos :
+    arm64FmaxdModel F64_NEG_ZERO F64_POS_ZERO = F64_POS_ZERO ∧
+    arm64FmaxdModel F64_POS_ZERO F64_NEG_ZERO = F64_POS_ZERO := by
+  decide
+
+theorem amd64_maxsd_qnan_left_returns_second :
+    amd64MaxsdModel F64_QNAN F64_NEG_1_5 = F64_NEG_1_5 := by
+  decide
+
+theorem amd64_maxsd_signed_zeros_returns_second :
+    amd64MaxsdModel F64_POS_ZERO F64_NEG_ZERO = F64_NEG_ZERO ∧
+    amd64MaxsdModel F64_NEG_ZERO F64_POS_ZERO = F64_POS_ZERO := by
+  decide
+
+theorem arm64_fcmp_code_injective_and_lt_16 (r1 r2 : FcmpRel) :
+    arm64FcmpCode r1 < 16 ∧ (arm64FcmpCode r1 = arm64FcmpCode r2 → r1 = r2) := by
+  cases r1 <;> cases r2 <;> decide
+
+theorem arm64_fcmp_unordered_is_12 :
+    arm64FcmpCode .unordered = 12 := by
+  decide
+
+theorem amd64_ucomisd_code_injective_and_lt_16 (r1 r2 : FcmpRel) :
+    amd64UcomisdCode r1 < 16 ∧ (amd64UcomisdCode r1 = amd64UcomisdCode r2 → r1 = r2) := by
+  cases r1 <;> cases r2 <;> decide
+
+theorem amd64_ucomisd_lt_1_unordered_3 :
+    amd64UcomisdCode .less = 1 ∧ amd64UcomisdCode .unordered = 3 := by
+  decide
+
+theorem truncSatClamp_in_bounds (lo hi x : Int) (h : lo ≤ hi) :
+    lo ≤ truncSatClamp lo hi x ∧ truncSatClamp lo hi x ≤ hi := by
+  unfold truncSatClamp; split <;> (try split) <;> omega
+
+theorem truncSatClamp_id_in_range (lo hi x : Int) (h1 : lo ≤ x) (h2 : x ≤ hi) :
+    truncSatClamp lo hi x = x := by
+  unfold truncSatClamp; split <;> (try split) <;> omega
+
+theorem truncSatClamp_idempotent (lo hi x : Int) (h : lo ≤ hi) :
+    truncSatClamp lo hi (truncSatClamp lo hi x) = truncSatClamp lo hi x := by
+  have ⟨hb1, hb2⟩ := truncSatClamp_in_bounds lo hi x h
+  exact truncSatClamp_id_in_range lo hi (truncSatClamp lo hi x) hb1 hb2
+
+theorem truncSatClamp_mono (lo hi x y : Int) (h : lo ≤ hi) (hxy : x ≤ y) :
+    truncSatClamp lo hi x ≤ truncSatClamp lo hi y := by
+  unfold truncSatClamp
+  split <;> (try split) <;> (try split) <;> (try split) <;> omega
+
+/-- Negative control: `-0.0` and `+0.0` have distinct 64-bit IEEE-754 representations (`2^63 ≠ 0`). -/
+theorem p9_negctrl_neg_zero_bits_ne_pos_zero :
+    F64_NEG_ZERO ≠ F64_POS_ZERO := by
+  decide
+
+/-- Negative control: AMD64 `MAXSD(qNaN, -1.5)` diverges from ARM64 `FMAXD(qNaN, -1.5)` (`-1.5 ≠ qNaN`). -/
+theorem p9_negctrl_amd64_maxsd_vs_arm64_fmaxd_diverge_on_nan :
+    amd64MaxsdModel F64_QNAN F64_NEG_1_5 ≠ arm64FmaxdModel F64_QNAN F64_NEG_1_5 := by
+  decide
+
+/-- Negative control: AMD64 `MAXSD(+0.0, -0.0)` returns `-0.0`, diverging from ARM64 `FMAXD(+0.0, -0.0) = +0.0`. -/
+theorem p9_negctrl_amd64_maxsd_vs_arm64_fmaxd_diverge_on_signed_zeros :
+    amd64MaxsdModel F64_POS_ZERO F64_NEG_ZERO ≠ arm64FmaxdModel F64_POS_ZERO F64_NEG_ZERO := by
+  decide
+
+/-- Negative control: `FABS(-0.0)` clears the sign bit to `+0.0`, strictly distinct from `-0.0`. -/
+theorem p9_negctrl_f64_abs_neg_zero_not_neg_zero :
+    f64AbsBits F64_NEG_ZERO = F64_POS_ZERO ∧ f64AbsBits F64_NEG_ZERO ≠ F64_NEG_ZERO := by
+  decide
+
 
 -- Machine-checked `#print axioms` audit for all theorems (0 custom axioms, 0 sorry)
 #print axioms arch_tag_roundtrip
@@ -5752,5 +6925,184 @@ theorem p9_negctrl_fact_cert_payload_tamper_rejected
 #print axioms p9_negctrl_aligned_rejects_non_pow2
 #print axioms p9_negctrl_wide_i64_add_sub_can_overflow
 #print axioms p9_negctrl_fact_cert_payload_tamper_rejected
+#print axioms x86_modrm_lt_256
+#print axioms x86_modrm_pack_roundtrip
+#print axioms x86_modrm_pack_injective
+#print axioms x86_modrm_reg_only_iff_ge_192
+#print axioms x86_rex_in_range_0x40_0x4F
+#print axioms x86_rex_pack_roundtrip
+#print axioms x86_rex_pack_injective
+#print axioms x86_modrm_reg_idx_lt_16
+#print axioms x86_modrm_reg_idx_low_iff_rex_zero
+#print axioms x86_modrm_reg_idx_roundtrip
+#print axioms x86_modrm_reg_idx_injective
+#print axioms x86_evex_reg_idx_lt_32
+#print axioms x86_evex_reg_idx_low16_iff_rp_zero
+#print axioms x86_evex_reg_idx_roundtrip
+#print axioms x86_evex_reg_idx_injective
+#print axioms x86_decode_reg_only_mod3_some
+#print axioms x86_decode_reg_only_bounds
+#print axioms x86_decode_reg_only_non_mod3_none
+#print axioms arm32_dp_pack_roundtrip
+#print axioms arm32_dp_pack_injective
+#print axioms arm32_unpack_fields_lt_16
+#print axioms arm32_cond_always_is_14
+#print axioms arm64_add_imm12_pack_roundtrip
+#print axioms arm64_add_imm12_pack_injective
+#print axioms arm64_imm12_field_lt_4096
+#print axioms arm64_effective_imm12_unshifted_lt_4096
+#print axioms arm64_effective_imm12_shifted_4k_aligned
+#print axioms arm64_effective_imm12_shifted_bound
+#print axioms arm64_nop_word_exact_value
+#print axioms arm64_nop_rd_is_zr
+#print axioms raw_byte_stream_len_valid_iff
+#print axioms p9_negctrl_x86_modrm_mem_mod0_rejected
+#print axioms p9_negctrl_arm64_udf0_word_not_nop
+#print axioms p9_negctrl_raw_byte_stream_empty_and_oversized_rejected
+#print axioms p9_negctrl_x86_rex_0x3F_and_0x50_outside_rex
+#print axioms p9_clamped_frame_lower_bound
+#print axioms p9_clamped_frame_upper_bound
+#print axioms p9_clamped_frame_nonpos_is_256
+#print axioms p9_clamped_frame_oversized_saturates
+#print axioms p9_clamped_frame_mid_exact
+#print axioms p9_clamped_frame_mono_pos
+#print axioms p9_clamped_frame_sp_top_nonneg
+#print axioms p9_arch_gpr_slots_positive
+#print axioms p9_arch_gpr_slots_le_41
+#print axioms p9_arch_gpr_slots_exact_table
+#print axioms amd64_ext_vec_flat_lt_256
+#print axioms amd64_ext_vec_flat_roundtrip
+#print axioms amd64_ext_vec_flat_injective
+#print axioms vec8_zero_get_all
+#print axioms vec8_with_get_same
+#print axioms vec8_with_get_other
+#print axioms vec8_with_overwrite_same
+#print axioms vec8_with_comm_distinct
+#print axioms wasm_br_target_idx_lt_depth
+#print axioms wasm_br_target_idx_zero_is_top
+#print axioms wasm_br_target_idx_max_is_bottom
+#print axioms wasm_br_target_idx_injective
+#print axioms wasm_vsp_push_safe_iff
+#print axioms wasm_vsp_push_pop_roundtrip
+#print axioms x87_circ_idx_lt_8
+#print axioms x87_circ_idx_zero_eq_mod8
+#print axioms x87_push_pop_top_roundtrip
+#print axioms x87_pop_push_top_roundtrip
+#print axioms sve_vl128_lanes_mul_ew_eq_16
+#print axioms sve_vl128_lanes_le_16
+#print axioms sve_vl128_lanes_invalid_zero
+#print axioms p9_negctrl_wasm_vsp_64_push_rejected
+#print axioms p9_negctrl_amd64_ext_vec_oob_reg_exceeds_255
+#print axioms p9_negctrl_unclamped_huge_frame_overflows_i64
+#print axioms p9_negctrl_sve_ew3_rejected
+#print axioms p9_reloc_within_blob_iff
+#print axioms p9_reloc_within_blob_byte_safe
+#print axioms p9_reloc_within_blob_4_aligned_safe
+#print axioms p9_reloc_within_blob_8_aligned_safe
+#print axioms p9_relocs_disjoint_symm
+#print axioms p9_relocs_disjoint_irrefl
+#print axioms p9_relocs_disjoint_adjacent
+#print axioms p9_relocs_disjoint_no_shared_byte
+#print axioms p9_relocs_chain_three_disjoint
+#print axioms alignUp_ge_self_pow2
+#print axioms alignUp_divisible_pow2
+#print axioms alignUp_idempotent_pow2
+#print axioms alignUp_mono_pow2
+#print axioms alignUp_zero_is_zero
+#print axioms alignUp_8_of_multiple_unchanged
+#print axioms alignUp_16_divisible_by_8_and_4
+#print axioms sysv_amd64_arg_gpr_lt_16
+#print axioms sysv_amd64_arg_gpr_injective
+#print axioms sysv_amd64_arg_gpr_never_sp_or_bp
+#print axioms sysv_amd64_arg_gpr_never_ax
+#print axioms sysv_amd64_arg_gpr_overflow_none
+#print axioms sysv_amd64_arg_gpr_all_caller_saved
+#print axioms darwin_arm64_arg_gpr_lt_31
+#print axioms darwin_arm64_arg_gpr_injective
+#print axioms darwin_arm64_arg_gpr_never_fp_or_lr
+#print axioms darwin_arm64_arg_gpr_overflow_none
+#print axioms p9_sysv_arg_count_valid_iff
+#print axioms p9_negctrl_reloc_crossing_blob_end_rejected
+#print axioms p9_negctrl_reloc_width_3_rejected
+#print axioms p9_negctrl_overlapping_relocs_rejected
+#print axioms minInt_comm
+#print axioms maxInt_comm
+#print axioms minInt_assoc
+#print axioms maxInt_assoc
+#print axioms minInt_idem
+#print axioms maxInt_idem
+#print axioms rangeJoin_comm
+#print axioms rangeJoin_idem
+#print axioms rangeJoin_valid_nonempty
+#print axioms rangeJoin_sound_left
+#print axioms rangeJoin_sound_right
+#print axioms rangeJoin_preserves_nonneg
+#print axioms rangeJoin_preserves_narrow_i32
+#print axioms rangeJoin_preserves_u32
+#print axioms rangeJoin_preserves_pos_nonzero
+#print axioms rangeJoin_preserves_neg_nonzero
+#print axioms rangeJoin_subsumed_by_common_bound
+#print axioms nonNullJoin_comm
+#print axioms nonNullJoin_assoc
+#print axioms nonNullJoin_idem
+#print axioms nonNullJoin_true_iff
+#print axioms alignedJoin_comm
+#print axioms alignedJoin_idem
+#print axioms alignedJoin_le_both
+#print axioms alignedJoin_pow2_divides_both
+#print axioms memFactValidAt_refl
+#print axioms memVersionStep_aliasing_write_invalidates
+#print axioms memVersionStep_disjoint_write_preserves
+#print axioms memVersionStep_monotonic
+#print axioms kbc_fact_section_header_roundtrip
+#print axioms kbc_fact_section_header_injective
+#print axioms p9_negctrl_rangeJoin_opposite_signs_loses_nonzero
+#print axioms p9_negctrl_rangeJoin_wide_loses_narrow_i32
+#print axioms p9_negctrl_nonNullJoin_unknown_drops_nonnull
+#print axioms p9_negctrl_stale_mem_version_rejected
+#print axioms f64_pack_lt_pow2_64
+#print axioms f64_pack_roundtrip
+#print axioms f64_pack_injective
+#print axioms f32_pack_lt_pow2_32
+#print axioms f32_pack_roundtrip
+#print axioms f32_pack_injective
+#print axioms f64_classification_exhaustive
+#print axioms f64_finite_not_inf_and_not_nan
+#print axioms f64_inf_not_nan
+#print axioms f64_pos_zero_classification
+#print axioms f64_neg_zero_classification
+#print axioms f64_pos_inf_classification
+#print axioms f64_neg_inf_classification
+#print axioms f64_qnan_classification
+#print axioms f64_abs_clears_sign
+#print axioms f64_abs_preserves_exp_mant
+#print axioms f64_abs_idempotent
+#print axioms f64_abs_preserves_classification
+#print axioms f64_neg_flips_sign
+#print axioms f64_neg_preserves_exp_mant
+#print axioms f64_neg_involutive
+#print axioms f64_neg_swaps_zeros
+#print axioms f64_neg_preserves_classification
+#print axioms f64_copysign_exact_fields
+#print axioms f64_copysign_self_id
+#print axioms f64_copysign_abs_recovers_self
+#print axioms f64_copysign_pos_eq_abs
+#print axioms arm64_fmaxd_propagates_qnan_left
+#print axioms arm64_fmaxd_propagates_qnan_right
+#print axioms arm64_fmaxd_signed_zeros_picks_pos
+#print axioms amd64_maxsd_qnan_left_returns_second
+#print axioms amd64_maxsd_signed_zeros_returns_second
+#print axioms arm64_fcmp_code_injective_and_lt_16
+#print axioms arm64_fcmp_unordered_is_12
+#print axioms amd64_ucomisd_code_injective_and_lt_16
+#print axioms amd64_ucomisd_lt_1_unordered_3
+#print axioms truncSatClamp_in_bounds
+#print axioms truncSatClamp_id_in_range
+#print axioms truncSatClamp_idempotent
+#print axioms truncSatClamp_mono
+#print axioms p9_negctrl_neg_zero_bits_ne_pos_zero
+#print axioms p9_negctrl_amd64_maxsd_vs_arm64_fmaxd_diverge_on_nan
+#print axioms p9_negctrl_amd64_maxsd_vs_arm64_fmaxd_diverge_on_signed_zeros
+#print axioms p9_negctrl_f64_abs_neg_zero_not_neg_zero
 
 end P9IrMetatheory
