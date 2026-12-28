@@ -64,11 +64,11 @@ pure fn is_repo_local_trap_line(line Text, repo_root Text) Bool {
     if !is_trap_marker_line(line) {
         return false
     }
-    if line.contains("/.taut/cache/") {
+    if line.contains("/.taut/cache/") || line.contains("/taut-cache/git/") {
         return false
     }
-    if repo_root.len() > 0 && line.contains(repo_root) {
-        return true
+    if repo_root.len() > 0 {
+        return line.contains(repo_root)
     }
     !line.contains("/std/")
 }
@@ -267,14 +267,16 @@ pure fn run_self_tests() Bool {
     let root = "/repo/p9ir"
     let local_trap = "  /repo/p9ir/arch/arm64/lower_arm64.taut:10:5 [bounds-check] in `f`: oob"
     let dep_trap = "  /Users/x/.taut/cache/git/kova/asm_parse/expr.taut:17:44 [bounds-check] in `g`: oob"
+    let ci_dep_trap = "  /home/runner/work/_temp/taut-cache/git/taut_kit-86e0daca/verifykit/pins.taut:534:12 [int-overflow] in `h`: +"
     let vac_out = "warning[W0466]: vacuous ensures on foo"
     let clean_s3 = "- `--require-full-coverage`: PASS: 100% full proof coverage (40 AutoProvedByKernel + 0 ExternalLeanProved, 0 NeedsProofOrSpec)"
     let fail_s3 = "- `--require-full-coverage`: FAIL-CLOSED: 1/40 function(s) in `NeedsProofOrSpec`"
 
     if !is_repo_local_trap_line(local_trap, root) { return false }
     if is_repo_local_trap_line(dep_trap, root) { return false }
-    if count_repo_local_traps(f"{dep_trap}\n{local_trap}\n", root) != 1 { return false }
-    if count_repo_local_traps(f"{dep_trap}\n", root) != 0 { return false }
+    if is_repo_local_trap_line(ci_dep_trap, root) { return false }
+    if count_repo_local_traps(f"{dep_trap}\n{ci_dep_trap}\n{local_trap}\n", root) != 1 { return false }
+    if count_repo_local_traps(f"{dep_trap}\n{ci_dep_trap}\n", root) != 0 { return false }
     if !has_vacuous_contract_warning(vac_out) { return false }
     if has_vacuous_contract_warning("PASS  core") { return false }
     if !stage3_output_is_100pct(clean_s3) { return false }
