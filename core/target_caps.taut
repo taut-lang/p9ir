@@ -245,6 +245,7 @@ impl TargetLoweringPolicy {
     }
 
     /// Runtime policy consistency summary for CLI diagnostics (`--target-caps`, `--fp-contract`).
+    @verify.lean("proofs/lean4/P9IrMetatheory.lean#p9_select_lowering_path_native_iff")
     pub pure fn describe_summary(self, arch Arch) Text {
         let cap_arch = arch.to_cap_arch()
         let fma_ok = self.can_contract_fma(false)

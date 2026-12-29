@@ -504,6 +504,7 @@ pure fn lower_func_to_kbc_opts(
     }
 
     let has_rets = fb.ret_tys.len() > 0
+    let n_inst = fb.inst_pool.len()
     var ri = 0
     while ri < rpo.len()
         invariant 0 <= ri && ri <= rpo.len()
@@ -516,11 +517,12 @@ pure fn lower_func_to_kbc_opts(
         let blk = fb.blocks[bi]
         kb.switch_to(bb_map[bi])
 
-        var ii = 0
-        while ii < blk.insts.len()
-            invariant 0 <= ii && ii <= blk.insts.len()
+        var idx = if bi < fb.block_head.len() { fb.block_head[bi] } else { -1 }
+        var steps = 0
+        while p9_arena_inst_idx_valid(idx, n_inst) && idx < fb.inst_next.len() && steps < n_inst
+            invariant 0 <= steps && steps <= n_inst
         {
-            let ins = blk.insts[ii]
+            let ins = fb.inst_pool[idx]
             let kty = ins.ty.to_kbc_tag()
             var kdst = -1
 
@@ -712,10 +714,10 @@ pure fn lower_func_to_kbc_opts(
                 }
             }
 
-            discard check_kb_errors(kb, mod_name, fb.name)?
             if ins.dst.is_valid() {
                 let raw_dst = ins.dst.raw()
                 if raw_dst < 0 || raw_dst >= val_map.len() || kdst < 0 {
+                    discard check_kb_errors(kb, mod_name, fb.name)?
                     return Err(
                         P9Error.lower(
                             mod_name,
@@ -727,7 +729,8 @@ pure fn lower_func_to_kbc_opts(
                 }
                 val_map[raw_dst] = kdst
             }
-            ii += 1
+            idx = fb.inst_next[idx]
+            steps += 1
         }
 
         // Emit CFG basic-block terminator

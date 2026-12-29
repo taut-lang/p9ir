@@ -143,6 +143,7 @@ pure fn attach_p9ir_sealed_facts(
     }
 
     let nb = fb.blocks.len()
+    let n_inst = fb.inst_pool.len()
     var ri = 0
     while ri < rpo.len()
         invariant 0 <= ri && ri <= rpo.len() && attached >= 0
@@ -157,12 +158,12 @@ pure fn attach_p9ir_sealed_facts(
             ri += 1
             continue
         }
-        let blk = fb.blocks[bi]
-        var ii = 0
-        while ii < blk.insts.len()
-            invariant 0 <= ii && ii <= blk.insts.len() && attached >= 0
+        var idx = if bi < fb.block_head.len() { fb.block_head[bi] } else { -1 }
+        var steps = 0
+        while p9_arena_inst_idx_valid(idx, n_inst) && idx < fb.inst_next.len() && steps < n_inst
+            invariant 0 <= steps && steps <= n_inst && attached >= 0
         {
-            let ins = blk.insts[ii]
+            let ins = fb.inst_pool[idx]
             let dst_raw = ins.dst.raw()
             let kdst = if dst_raw >= 0 && dst_raw < val_cap { val_map[dst_raw] } else { -1 }
             if dst_raw >= 0 && dst_raw < val_cap {
@@ -379,7 +380,8 @@ pure fn attach_p9ir_sealed_facts(
                 }
             }
 
-            ii += 1
+            idx = fb.inst_next[idx]
+            steps += 1
         }
         ri += 1
     }

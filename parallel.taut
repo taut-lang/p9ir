@@ -1,0 +1,381 @@
+// parallel.taut — Deterministic Multi-File Parallel Plan 9 Compilation & Scanning
+//
+// Parallelizes multi-file Plan 9 `.s` translation (`KIR`, `.kbc` v1, `.kbc` v2 `FACT`) and
+// GOROOT coverage scanning using structured concurrency (`std.sync.LinearTaskScope`) and
+// zero-contention per-worker result boxes with bijective round-robin scatter (`p9_parallel_rr_idx`),
+// guaranteeing bit-exact `1T == NT` output bytes, symbol order, and diagnostics.
+
+import std.sync
+import core.*
+import core.kernels.*
+
+/// Single file translation unit for multi-file batch compilation / scanning.
+pub record BatchFileInput {
+    pub file_name   Text
+    pub module_name Text
+    pub arch        Arch
+    pub src         Text
+}
+
+/// Deterministic per-file KIR translation result at original input index.
+pub record BatchTranslateItem {
+    pub file_name Text
+    pub result    Result[TranslateResult, P9Error]
+}
+
+/// Deterministic per-file binary `.kbc` translation result at original input index.
+pub record BatchKbcItem {
+    pub file_name Text
+    pub result    Result[KbcTranslateResult, P9Error]
+}
+
+fn translate_one_for_batch(base TranslateConfig, inp BatchFileInput) BatchTranslateItem
+    ensures result.file_name == inp.file_name
+{
+    var cfg = TranslateConfig.for_arch(inp.arch, inp.module_name)
+    cfg.pkg_prefix = base.pkg_prefix
+    cfg.expand_non_tv = base.expand_non_tv
+    cfg.darwin_libc = base.darwin_libc
+    cfg.emit_kbc_facts = base.emit_kbc_facts
+    if inp.arch == base.arch {
+        cfg.target_policy = base.target_policy
+        cfg.preproc = base.preproc
+        cfg.sigs = base.sigs
+    }
+    let res = Translator.new(cfg).translate_source(inp.file_name, inp.src)
+    BatchTranslateItem { file_name = inp.file_name, result = res }
+}
+
+fn translate_one_kbc_for_batch(base TranslateConfig, inp BatchFileInput, emit_v2_facts Bool) BatchKbcItem
+    ensures result.file_name == inp.file_name
+{
+    var cfg = TranslateConfig.for_arch(inp.arch, inp.module_name)
+    cfg.pkg_prefix = base.pkg_prefix
+    cfg.expand_non_tv = base.expand_non_tv
+    cfg.darwin_libc = base.darwin_libc
+    cfg.emit_kbc_facts = emit_v2_facts
+    if inp.arch == base.arch {
+        cfg.target_policy = base.target_policy
+        cfg.preproc = base.preproc
+        cfg.sigs = base.sigs
+    }
+    let tr = Translator.new(cfg)
+    let res = if emit_v2_facts {
+        tr.translate_to_kbc_v2_facts(inp.file_name, inp.src)
+    } else {
+        tr.translate_to_kbc(inp.file_name, inp.src)
+    }
+    BatchKbcItem { file_name = inp.file_name, result = res }
+}
+
+fn placeholder_translate_item() BatchTranslateItem {
+    BatchTranslateItem {
+        file_name = "",
+        result = Err(P9Error.lower("", LineNo.first(), "", "unfilled parallel batch slot")),
+    }
+}
+
+fn placeholder_kbc_item() BatchKbcItem {
+    BatchKbcItem {
+        file_name = "",
+        result = Err(P9Error.lower("", LineNo.first(), "", "unfilled parallel batch slot")),
+    }
+}
+
+fn placeholder_scan_report() ScanFileReport {
+    ScanFileReport {
+        file_name = "",
+        arch = Arch.Arm64,
+        parsed = false,
+        translated = false,
+        text_count = 0,
+        total_insts = 0,
+        supported_insts = 0,
+        unique_mnemonics = [],
+        unsupported_mns = [],
+        unique_formats = [],
+        supported_formats = [],
+        error_msg = "",
+    }
+}
+
+/// Pre-slice `inputs` into worker `wid`'s disjoint round-robin shard (`p9_parallel_rr_idx`),
+/// eliminating cross-core atomic refcount sharing on the input list during parallel execution.
+pure fn shard_batch_inputs(inputs List[BatchFileInput], wid Int, nw Int) List[BatchFileInput] {
+    if nw < 1 || nw > 64 || wid < 0 || wid >= nw {
+        return []
+    }
+    var shard List[BatchFileInput] = []
+    var slot = 0
+    while slot <= 1000000
+        invariant 0 <= slot && slot <= 1000001
+    {
+        let idx Int = p9_parallel_rr_idx(wid, slot, nw)
+        if idx >= 0 && idx < inputs.len() {
+            shard.push(inputs[idx])
+        } else {
+            break
+        }
+        slot += 1
+    }
+    shard
+}
+
+impl Translator {
+    /// Translate a batch of Plan 9 `.s` files to KIR text across up to `threads` OS workers.
+    /// Output length and per-index ordering are bit-exact identical to `threads == 1`.
+    pub fn translate_batch(self, inputs List[BatchFileInput], threads Int) List[BatchTranslateItem]
+        ensures result.len() == inputs.len()
+    {
+        let n = inputs.len()
+        if n == 0 {
+            return []
+        }
+        let workers = p9_parallel_clamp_workers(threads, n)
+        if workers <= 1 {
+            var out List[BatchTranslateItem] = []
+            var i = 0
+            while i < n
+                invariant 0 <= i && i <= n && out.len() == i
+            {
+                out.push(translate_one_for_batch(self.cfg, inputs[i]))
+                i += 1
+            }
+            return out
+        }
+
+        let ch Channel[(Int, List[BatchTranslateItem])] = Channel.new()
+
+        var scope = sync.LinearTaskScope.new()
+        var wi = 0
+        while wi < workers
+            invariant 0 <= wi && wi <= workers
+        {
+            let wid = wi
+            let base_cfg = self.cfg
+            let my_inputs = shard_batch_inputs(inputs, wid, workers)
+            scope.spawn(|| {
+                    var local List[BatchTranslateItem] = []
+                    var si = 0
+                    while si < my_inputs.len()
+                        invariant 0 <= si && si <= my_inputs.len()
+                    {
+                        local.push(translate_one_for_batch(base_cfg, my_inputs[si]))
+                        si += 1
+                    }
+                    discard ch.send((wid, local))
+                    0
+            })
+            wi += 1
+        }
+        discard scope.join_all()
+        ch.close()
+
+        var out = List.filled(n, placeholder_translate_item())
+        var recv_cnt = 0
+        while recv_cnt < workers
+            invariant 0 <= recv_cnt && recv_cnt <= workers && out.len() == n
+        {
+            match ch.recv() {
+                Some(pair) => {
+                    let wid Int = pair.0
+                    let local = pair.1
+                    if wid >= 0 && wid < workers {
+                        var slot = 0
+                        while slot < local.len() && slot <= 1000000
+                            invariant 0 <= slot && slot <= local.len() && out.len() == n
+                        {
+                            let idx Int = p9_parallel_rr_idx(wid, slot, workers)
+                            if idx >= 0 && idx < out.len() {
+                                out[idx] = local[slot]
+                            }
+                            slot += 1
+                        }
+                    }
+                }
+                None => { break }
+            }
+            recv_cnt += 1
+        }
+        out
+    }
+
+    /// Translate a batch of Plan 9 `.s` files directly to binary `.kbc` v1 (or `.kbc` v2 `FACT`
+    /// when `emit_v2_facts` is true) across up to `threads` OS workers with bit-exact `1T == NT` parity.
+    fn translate_batch_kbc_impl(
+        self,
+        inputs List[BatchFileInput],
+        threads Int,
+        emit_v2_facts Bool
+    ) List[BatchKbcItem]
+        ensures result.len() == inputs.len()
+    {
+        let n = inputs.len()
+        if n == 0 {
+            return []
+        }
+        let workers = p9_parallel_clamp_workers(threads, n)
+        if workers <= 1 {
+            var out List[BatchKbcItem] = []
+            var i = 0
+            while i < n
+                invariant 0 <= i && i <= n && out.len() == i
+            {
+                out.push(translate_one_kbc_for_batch(self.cfg, inputs[i], emit_v2_facts))
+                i += 1
+            }
+            return out
+        }
+
+        let ch Channel[(Int, List[BatchKbcItem])] = Channel.new()
+
+        var scope = sync.LinearTaskScope.new()
+        var wi = 0
+        while wi < workers
+            invariant 0 <= wi && wi <= workers
+        {
+            let wid = wi
+            let base_cfg = self.cfg
+            let my_inputs = shard_batch_inputs(inputs, wid, workers)
+            let v2 = emit_v2_facts
+            scope.spawn(|| {
+                    var local List[BatchKbcItem] = []
+                    var si = 0
+                    while si < my_inputs.len()
+                        invariant 0 <= si && si <= my_inputs.len()
+                    {
+                        local.push(translate_one_kbc_for_batch(base_cfg, my_inputs[si], v2))
+                        si += 1
+                    }
+                    discard ch.send((wid, local))
+                    0
+            })
+            wi += 1
+        }
+        discard scope.join_all()
+        ch.close()
+
+        var out = List.filled(n, placeholder_kbc_item())
+        var recv_cnt = 0
+        while recv_cnt < workers
+            invariant 0 <= recv_cnt && recv_cnt <= workers && out.len() == n
+        {
+            match ch.recv() {
+                Some(pair) => {
+                    let wid Int = pair.0
+                    let local = pair.1
+                    if wid >= 0 && wid < workers {
+                        var slot = 0
+                        while slot < local.len() && slot <= 1000000
+                            invariant 0 <= slot && slot <= local.len() && out.len() == n
+                        {
+                            let idx Int = p9_parallel_rr_idx(wid, slot, workers)
+                            if idx >= 0 && idx < out.len() {
+                                out[idx] = local[slot]
+                            }
+                            slot += 1
+                        }
+                    }
+                }
+                None => { break }
+            }
+            recv_cnt += 1
+        }
+        out
+    }
+
+    /// Translate a batch of Plan 9 `.s` files directly to binary `.kbc` v1 across up to `threads` workers.
+    pub fn translate_batch_to_kbc(self, inputs List[BatchFileInput], threads Int) List[BatchKbcItem]
+        ensures result.len() == inputs.len()
+    {
+        self.translate_batch_kbc_impl(inputs, threads, false)
+    }
+
+    /// Translate a batch of Plan 9 `.s` files directly to `.kbc` v2 `FACT` across up to `threads` workers.
+    pub fn translate_batch_to_kbc_v2_facts(self, inputs List[BatchFileInput], threads Int) List[BatchKbcItem]
+        ensures result.len() == inputs.len()
+    {
+        self.translate_batch_kbc_impl(inputs, threads, true)
+    }
+}
+
+impl ScanFileReport {
+    /// Audit a batch of Plan 9 `.s` source files in parallel across up to `threads` OS workers,
+    /// returning reports in deterministic original input order (`1T == NT`).
+    pub fn scan_batch(inputs List[BatchFileInput], threads Int) List[ScanFileReport]
+        ensures result.len() == inputs.len()
+    {
+        let n = inputs.len()
+        if n == 0 {
+            return []
+        }
+        let workers = p9_parallel_clamp_workers(threads, n)
+        if workers <= 1 {
+            var out List[ScanFileReport] = []
+            var i = 0
+            while i < n
+                invariant 0 <= i && i <= n && out.len() == i
+            {
+                let inp = inputs[i]
+                out.push(ScanFileReport.scan(inp.arch, inp.file_name, inp.src))
+                i += 1
+            }
+            return out
+        }
+
+        let ch Channel[(Int, List[ScanFileReport])] = Channel.new()
+
+        var scope = sync.LinearTaskScope.new()
+        var wi = 0
+        while wi < workers
+            invariant 0 <= wi && wi <= workers
+        {
+            let wid = wi
+            let my_inputs = shard_batch_inputs(inputs, wid, workers)
+            scope.spawn(|| {
+                    var local List[ScanFileReport] = []
+                    var si = 0
+                    while si < my_inputs.len()
+                        invariant 0 <= si && si <= my_inputs.len()
+                    {
+                        let inp = my_inputs[si]
+                        local.push(ScanFileReport.scan(inp.arch, inp.file_name, inp.src))
+                        si += 1
+                    }
+                    discard ch.send((wid, local))
+                    0
+            })
+            wi += 1
+        }
+        discard scope.join_all()
+        ch.close()
+
+        var out = List.filled(n, placeholder_scan_report())
+        var recv_cnt = 0
+        while recv_cnt < workers
+            invariant 0 <= recv_cnt && recv_cnt <= workers && out.len() == n
+        {
+            match ch.recv() {
+                Some(pair) => {
+                    let wid Int = pair.0
+                    let local = pair.1
+                    if wid >= 0 && wid < workers {
+                        var slot = 0
+                        while slot < local.len() && slot <= 1000000
+                            invariant 0 <= slot && slot <= local.len() && out.len() == n
+                        {
+                            let idx Int = p9_parallel_rr_idx(wid, slot, workers)
+                            if idx >= 0 && idx < out.len() {
+                                out[idx] = local[slot]
+                            }
+                            slot += 1
+                        }
+                    }
+                }
+                None => { break }
+            }
+            recv_cnt += 1
+        }
+        out
+    }
+}

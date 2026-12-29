@@ -386,6 +386,7 @@ fn run_scan(argv List[Text]) Int
 
     var filter_arch Option[Arch] = None
     var verbose = false
+    var jobs = 1
     var i = 3
     while i < argv.len()
         invariant 3 <= i && i <= argv.len()
@@ -402,6 +403,23 @@ fn run_scan(argv List[Text]) Int
                         io.eprintln(f"ERR: unknown arch `{v}`")
                         return 1
                     }
+                }
+            }
+            i += 2
+        } else if (a == "--jobs" || a == "-j") && i + 1 < argv.len() {
+            let jstr = argv[i + 1]
+            match jstr.parse_int() {
+                Ok(n) => {
+                    if n >= 1 && n <= 64 {
+                        jobs = n
+                    } else {
+                        io.eprintln(f"ERR: --jobs must be in 1..=64, got `{jstr}`")
+                        return 1
+                    }
+                }
+                Err(_) => {
+                    io.eprintln(f"ERR: invalid --jobs value `{jstr}`")
+                    return 1
                 }
             }
             i += 2
@@ -426,10 +444,10 @@ fn run_scan(argv List[Text]) Int
         ArchScanAgg.new(Arch.Wasm),
     ]
 
+    var batch_inputs List[p9ir.BatchFileInput] = []
     var fi = 0
     while fi < files.len()
         invariant 0 <= fi && fi <= files.len()
-        invariant aggs.len() == 6
     {
         let path = files[fi]
         let Some(arch) = infer_arch_from_path(path) else {
@@ -452,8 +470,24 @@ fn run_scan(argv List[Text]) Int
                 continue
             }
         }
-        let rep = p9ir.ScanFileReport.scan(arch, path, src)
+        batch_inputs.push(p9ir.BatchFileInput { file_name = path, module_name = path, arch, src })
+        fi += 1
+    }
+
+    let reports = p9ir.ScanFileReport.scan_batch(batch_inputs, jobs)
+    var ri = 0
+    while ri < reports.len()
+        invariant 0 <= ri && ri <= reports.len()
+        invariant aggs.len() == 6
+    {
+        let rep = reports[ri]
+        let arch = rep.arch
+        let path = rep.file_name
         let idx = arch.tag().as(Int)
+        if idx < 0 || idx >= aggs.len() {
+            ri += 1
+            continue
+        }
         var agg = aggs[idx]
         if agg.files_total >= 0 && agg.files_total < 1000000000 { agg.files_total += 1 }
         if rep.parsed && agg.files_parsed >= 0 && agg.files_parsed < 1000000000 { agg.files_parsed += 1 }
@@ -518,7 +552,7 @@ fn run_scan(argv List[Text]) Int
                 u_i += 1
             }
         }
-        fi += 1
+        ri += 1
     }
 
     io.println(f"p9ir {p9ir.P9IR_VERSION} GOROOT Plan 9 `.s` Coverage Scan: {root_dir}")

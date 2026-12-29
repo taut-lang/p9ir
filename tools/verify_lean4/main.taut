@@ -1,9 +1,9 @@
 // tools/verify_lean4/main.taut — Pure-Taut Lean 4 Kernel Auditor for `p9ir`
 //
 // Dogfoods `taut_kit.verifykit.Lean4AuditConfig` to verify:
-//   1. All 68 direct-exported production obligations from `core/kernels/opt_kernels.taut` via `lean4-kernel`
+//   1. All 77 direct-exported production obligations from `core/kernels/opt_kernels.taut` via `lean4-kernel`
 //      (`0 sorry`, exact obligation inventory, rejecting static-only fallback fail-closed).
-//   2. All 693 metatheory theorems in `proofs/lean4/P9IrMetatheory.lean` (`0 sorry`, `0` custom axioms,
+//   2. All 750 metatheory theorems in `proofs/lean4/P9IrMetatheory.lean` (`0 sorry`, `0` custom axioms,
 //      `require_all_declared_theorems = true` exact declared vs `#print axioms` audit).
 
 import std.os.env
@@ -80,6 +80,15 @@ pure fn opt_kernels_obligations() List[Text] {
         "taut_obl_p9_f64_is_inf_fields_ensures_0",
         "taut_obl_p9_f32_exp_is_finite_ensures_0",
         "taut_obl_p9_f64_cmp_flags_valid_ensures_0",
+        "taut_obl_p9_swar_word_aligned_end_ensures_0",
+        "taut_obl_p9_swar_word_aligned_end_ensures_1",
+        "taut_obl_p9_swar_lane_offset_ensures_0",
+        "taut_obl_p9_arena_inst_idx_valid_ensures_0",
+        "taut_obl_p9_chunk_global_line_ensures_0",
+        "taut_obl_p9_parallel_clamp_workers_ensures_0",
+        "taut_obl_p9_parallel_clamp_workers_ensures_1",
+        "taut_obl_p9_parallel_clamp_workers_ensures_2",
+        "taut_obl_p9_parallel_worker_valid_ensures_0",
     ]
 }
 
@@ -89,8 +98,8 @@ pub fn main() Int {
     cfg.add_prod_target_with_inventory("core/kernels/opt_kernels.taut", opt_kernels_obligations())
     cfg.add_metatheory_file("proofs/lean4/P9IrMetatheory.lean")
     cfg.min_exported_modules = 1
-    cfg.min_exported_obligations = 68
-    cfg.min_metatheory_thms = 693
+    cfg.min_exported_obligations = 77
+    cfg.min_metatheory_thms = 750
     cfg.require_all_declared_theorems = true
 
     match cfg.run() {

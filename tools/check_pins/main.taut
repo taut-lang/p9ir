@@ -8,9 +8,9 @@ import std.os.env
 import taut_kit.verifykit as vk
 
 pure fn min_required_pins() Int
-    ensures result >= 150
+    ensures result >= 165
 {
-    155
+    167
 }
 
 pub fn main() Int {
@@ -575,6 +575,57 @@ pub fn main() Int {
         "Lean4:P9IrMetatheory.p9_arch_gpr_slots_exact_table"
     )
     manifest.add("driver.taut", "single_tailjump_target", "Lean4:P9IrMetatheory.tailjmp_preserves_sp_depth_retstack")
+
+    // 16. Tier-3 Extreme Velocity Kernels: SWAR64, Tag Packing, Flat Arena, Chunking & Parallel Determinism
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_swar_word_aligned_end",
+        "Lean4:DirectExport+P9IrMetatheory.p9_swar_aligned_end_div8"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_swar_lane_offset",
+        "Lean4:DirectExport+P9IrMetatheory.p9_swar_lane_offset_bounds"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_arena_inst_idx_valid",
+        "Lean4:DirectExport+P9IrMetatheory.p9_arena_inst_idx_valid_iff"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_chunk_global_line",
+        "Lean4:DirectExport+P9IrMetatheory.p9_chunk_global_line_strict_mono"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_parallel_clamp_workers",
+        "Lean4:DirectExport+P9IrMetatheory.p9_parallel_clamp_workers_bounds"
+    )
+    manifest.add(
+        "core/kernels/opt_kernels.taut",
+        "p9_parallel_worker_valid",
+        "Lean4:DirectExport+P9IrMetatheory.p9_parallel_rr_injective"
+    )
+    manifest.add(
+        "core/swar_scan.taut",
+        "p9_parallel_rr_idx",
+        "Lean4:P9IrMetatheory.p9_parallel_rr_injective"
+    )
+    manifest.add("core/swar_scan.taut", "swar_broadcast_u8", "Lean4:P9IrMetatheory.p9_swar_broadcast_lane_exact")
+    manifest.add("core/swar_scan.taut", "swar_has_zero_byte", "Lean4:P9IrMetatheory.p9_swar_scan_eq_scalar_scan")
+    manifest.add("core/swar_scan.taut", "swar_has_byte", "Lean4:P9IrMetatheory.p9_swar_scan_eq_scalar_scan")
+    manifest.add(
+        "core/swar_scan.taut",
+        "swar_first_hit_lane",
+        "Lean4:P9IrMetatheory.p9_swar_first_hit_word_matches_scalar8"
+    )
+    manifest.add("core/swar_scan.taut", "pack_ascii_tag4", "Lean4:P9IrMetatheory.p9_packTag4_injective")
+    manifest.add(
+        "core/swar_scan.taut",
+        "pack_ascii_tag8",
+        "Lean4:P9IrMetatheory.p9_packTag8_nonzero_prefix_distinct"
+    )
 
     var update_mode = (env.Env.get("P9IR_PINS_UPDATE") ?? "0") == "1"
     var self_test = true

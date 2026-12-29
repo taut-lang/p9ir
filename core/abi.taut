@@ -138,80 +138,111 @@ pub record Amd64RegInfo {
 }
 
 impl Amd64RegInfo {
-    /// AMD64 GPR index & sub-register width (`AX`=0, `CX`=1, `DX`=2, `BX`=3, `SP`=4, `BP`=5, `SI`=6, `DI`=7, `R8..R15`=8..15).
-    /// Note: `Amd64RegInfo.idx` statically enforces `Amd64GprId` (`where -1 <= self <= 15`) on every branch.
+    /// O(1) AMD64 GPR index & sub-register width dispatcher (zero string comparisons, `@verify.checkfree`):
+    /// `AX`=0, `CX`=1, `DX`=2, `BX`=3, `SP`=4, `BP`=5, `SI`=6, `DI`=7, `R8..R15`=8..15.
     @verify.checkfree
-    pub pure fn parse(name Text) Amd64RegInfo {
-        match name {
-            "AX" => Amd64RegInfo { idx = Amd64GprId.from(0), width = 8, is_high8 = false }
-            "CX" => Amd64RegInfo { idx = Amd64GprId.from(1), width = 8, is_high8 = false }
-            "DX" => Amd64RegInfo { idx = Amd64GprId.from(2), width = 8, is_high8 = false }
-            "BX" => Amd64RegInfo { idx = Amd64GprId.from(3), width = 8, is_high8 = false }
-            "SP" | "RSP" => Amd64RegInfo { idx = Amd64GprId.from(4), width = 8, is_high8 = false }
-            "BP" => Amd64RegInfo { idx = Amd64GprId.from(5), width = 8, is_high8 = false }
-            "SI" => Amd64RegInfo { idx = Amd64GprId.from(6), width = 8, is_high8 = false }
-            "DI" => Amd64RegInfo { idx = Amd64GprId.from(7), width = 8, is_high8 = false }
-            // 32-bit 386 aliases
-            "EAX" => Amd64RegInfo { idx = Amd64GprId.from(0), width = 4, is_high8 = false }
-            "ECX" => Amd64RegInfo { idx = Amd64GprId.from(1), width = 4, is_high8 = false }
-            "EDX" => Amd64RegInfo { idx = Amd64GprId.from(2), width = 4, is_high8 = false }
-            "EBX" => Amd64RegInfo { idx = Amd64GprId.from(3), width = 4, is_high8 = false }
-            "ESP" => Amd64RegInfo { idx = Amd64GprId.from(4), width = 4, is_high8 = false }
-            "EBP" => Amd64RegInfo { idx = Amd64GprId.from(5), width = 4, is_high8 = false }
-            "ESI" => Amd64RegInfo { idx = Amd64GprId.from(6), width = 4, is_high8 = false }
-            "EDI" => Amd64RegInfo { idx = Amd64GprId.from(7), width = 4, is_high8 = false }
-            "R8" => Amd64RegInfo { idx = Amd64GprId.from(8), width = 8, is_high8 = false }
-            "R9" => Amd64RegInfo { idx = Amd64GprId.from(9), width = 8, is_high8 = false }
-            "R10" => Amd64RegInfo { idx = Amd64GprId.from(10), width = 8, is_high8 = false }
-            "R11" => Amd64RegInfo { idx = Amd64GprId.from(11), width = 8, is_high8 = false }
-            "R12" => Amd64RegInfo { idx = Amd64GprId.from(12), width = 8, is_high8 = false }
-            "R13" => Amd64RegInfo { idx = Amd64GprId.from(13), width = 8, is_high8 = false }
-            "R14" => Amd64RegInfo { idx = Amd64GprId.from(14), width = 8, is_high8 = false }
-            "R15" => Amd64RegInfo { idx = Amd64GprId.from(15), width = 8, is_high8 = false }
-
-            // Low 8-bit aliases
-            "AL" => Amd64RegInfo { idx = Amd64GprId.from(0), width = 1, is_high8 = false }
-            "CL" => Amd64RegInfo { idx = Amd64GprId.from(1), width = 1, is_high8 = false }
-            "DL" => Amd64RegInfo { idx = Amd64GprId.from(2), width = 1, is_high8 = false }
-            "BL" => Amd64RegInfo { idx = Amd64GprId.from(3), width = 1, is_high8 = false }
-            "SPL" => Amd64RegInfo { idx = Amd64GprId.from(4), width = 1, is_high8 = false }
-            "BPL" => Amd64RegInfo { idx = Amd64GprId.from(5), width = 1, is_high8 = false }
-            "SIL" => Amd64RegInfo { idx = Amd64GprId.from(6), width = 1, is_high8 = false }
-            "DIL" => Amd64RegInfo { idx = Amd64GprId.from(7), width = 1, is_high8 = false }
-            "R8B" => Amd64RegInfo { idx = Amd64GprId.from(8), width = 1, is_high8 = false }
-            "R9B" => Amd64RegInfo { idx = Amd64GprId.from(9), width = 1, is_high8 = false }
-            "R10B" => Amd64RegInfo { idx = Amd64GprId.from(10), width = 1, is_high8 = false }
-            "R11B" => Amd64RegInfo { idx = Amd64GprId.from(11), width = 1, is_high8 = false }
-            "R12B" => Amd64RegInfo { idx = Amd64GprId.from(12), width = 1, is_high8 = false }
-            "R13B" => Amd64RegInfo { idx = Amd64GprId.from(13), width = 1, is_high8 = false }
-            "R14B" => Amd64RegInfo { idx = Amd64GprId.from(14), width = 1, is_high8 = false }
-            "R15B" => Amd64RegInfo { idx = Amd64GprId.from(15), width = 1, is_high8 = false }
-
-            // High 8-bit aliases
-            "AH" => Amd64RegInfo { idx = Amd64GprId.from(0), width = 1, is_high8 = true }
-            "CH" => Amd64RegInfo { idx = Amd64GprId.from(1), width = 1, is_high8 = true }
-            "DH" => Amd64RegInfo { idx = Amd64GprId.from(2), width = 1, is_high8 = true }
-            "BH" => Amd64RegInfo { idx = Amd64GprId.from(3), width = 1, is_high8 = true }
-
-            // 16-bit / 32-bit R8..R15 aliases
-            "R8W" => Amd64RegInfo { idx = Amd64GprId.from(8), width = 2, is_high8 = false }
-            "R9W" => Amd64RegInfo { idx = Amd64GprId.from(9), width = 2, is_high8 = false }
-            "R10W" => Amd64RegInfo { idx = Amd64GprId.from(10), width = 2, is_high8 = false }
-            "R11W" => Amd64RegInfo { idx = Amd64GprId.from(11), width = 2, is_high8 = false }
-            "R12W" => Amd64RegInfo { idx = Amd64GprId.from(12), width = 2, is_high8 = false }
-            "R13W" => Amd64RegInfo { idx = Amd64GprId.from(13), width = 2, is_high8 = false }
-            "R14W" => Amd64RegInfo { idx = Amd64GprId.from(14), width = 2, is_high8 = false }
-            "R15W" => Amd64RegInfo { idx = Amd64GprId.from(15), width = 2, is_high8 = false }
-            "R8L" => Amd64RegInfo { idx = Amd64GprId.from(8), width = 4, is_high8 = false }
-            "R9L" => Amd64RegInfo { idx = Amd64GprId.from(9), width = 4, is_high8 = false }
-            "R10L" => Amd64RegInfo { idx = Amd64GprId.from(10), width = 4, is_high8 = false }
-            "R11L" => Amd64RegInfo { idx = Amd64GprId.from(11), width = 4, is_high8 = false }
-            "R12L" => Amd64RegInfo { idx = Amd64GprId.from(12), width = 4, is_high8 = false }
-            "R13L" => Amd64RegInfo { idx = Amd64GprId.from(13), width = 4, is_high8 = false }
-            "R14L" => Amd64RegInfo { idx = Amd64GprId.from(14), width = 4, is_high8 = false }
-            "R15L" => Amd64RegInfo { idx = Amd64GprId.from(15), width = 4, is_high8 = false }
-            _ => Amd64RegInfo { idx = Amd64GprId.none(), width = 8, is_high8 = false }
+    pub pure fn parse(name Text) Amd64RegInfo
+        ensures result.width >= 0 && result.width <= 8
+    {
+        let n = name.len()
+        if n == 2 {
+            let b0 = name.byte_at(0)
+            let b1 = name.byte_at(1)
+            if b0 == 65 {
+                if b1 == 88 { return Amd64RegInfo { idx = Amd64GprId.from(0), width = 8, is_high8 = false } }
+                if b1 == 76 { return Amd64RegInfo { idx = Amd64GprId.from(0), width = 1, is_high8 = false } }
+                if b1 == 72 { return Amd64RegInfo { idx = Amd64GprId.from(0), width = 1, is_high8 = true } }
+            } else if b0 == 66 {
+                if b1 == 88 { return Amd64RegInfo { idx = Amd64GprId.from(3), width = 8, is_high8 = false } }
+                if b1 == 80 { return Amd64RegInfo { idx = Amd64GprId.from(5), width = 8, is_high8 = false } }
+                if b1 == 76 { return Amd64RegInfo { idx = Amd64GprId.from(3), width = 1, is_high8 = false } }
+                if b1 == 72 { return Amd64RegInfo { idx = Amd64GprId.from(3), width = 1, is_high8 = true } }
+            } else if b0 == 67 {
+                if b1 == 88 { return Amd64RegInfo { idx = Amd64GprId.from(1), width = 8, is_high8 = false } }
+                if b1 == 76 { return Amd64RegInfo { idx = Amd64GprId.from(1), width = 1, is_high8 = false } }
+                if b1 == 72 { return Amd64RegInfo { idx = Amd64GprId.from(1), width = 1, is_high8 = true } }
+            } else if b0 == 68 {
+                if b1 == 88 { return Amd64RegInfo { idx = Amd64GprId.from(2), width = 8, is_high8 = false } }
+                if b1 == 73 { return Amd64RegInfo { idx = Amd64GprId.from(7), width = 8, is_high8 = false } }
+                if b1 == 76 { return Amd64RegInfo { idx = Amd64GprId.from(2), width = 1, is_high8 = false } }
+                if b1 == 72 { return Amd64RegInfo { idx = Amd64GprId.from(2), width = 1, is_high8 = true } }
+            } else if b0 == 82 {
+                if b1 == 56 { return Amd64RegInfo { idx = Amd64GprId.from(8), width = 8, is_high8 = false } }
+                if b1 == 57 { return Amd64RegInfo { idx = Amd64GprId.from(9), width = 8, is_high8 = false } }
+            } else if b0 == 83 {
+                if b1 == 80 { return Amd64RegInfo { idx = Amd64GprId.from(4), width = 8, is_high8 = false } }
+                if b1 == 73 { return Amd64RegInfo { idx = Amd64GprId.from(6), width = 8, is_high8 = false } }
+            }
+        } else if n == 3 {
+            let b0 = name.byte_at(0)
+            let b1 = name.byte_at(1)
+            let b2 = name.byte_at(2)
+            if b0 == 82 {
+                if b1 == 49 && b2 >= 48 && b2 <= 53 {
+                    let r = 10 + (b2 - 48)
+                    return Amd64RegInfo { idx = Amd64GprId.from(r), width = 8, is_high8 = false }
+                }
+                if b1 == 83 && b2 == 80 {
+                    return Amd64RegInfo { idx = Amd64GprId.from(4), width = 8, is_high8 = false }
+                }
+                if b1 == 56 || b1 == 57 {
+                    let r = b1 - 48
+                    if b2 == 66 { return Amd64RegInfo { idx = Amd64GprId.from(r), width = 1, is_high8 = false } }
+                    if b2 == 87 { return Amd64RegInfo { idx = Amd64GprId.from(r), width = 2, is_high8 = false } }
+                    if b2 == 76 { return Amd64RegInfo { idx = Amd64GprId.from(r), width = 4, is_high8 = false } }
+                }
+            } else if b0 == 69 {
+                if b1 == 65 && b2 == 88 {
+                    return Amd64RegInfo { idx = Amd64GprId.from(0), width = 4, is_high8 = false }
+                }
+                if b1 == 67 && b2 == 88 {
+                    return Amd64RegInfo { idx = Amd64GprId.from(1), width = 4, is_high8 = false }
+                }
+                if b1 == 68 && b2 == 88 {
+                    return Amd64RegInfo { idx = Amd64GprId.from(2), width = 4, is_high8 = false }
+                }
+                if b1 == 66 && b2 == 88 {
+                    return Amd64RegInfo { idx = Amd64GprId.from(3), width = 4, is_high8 = false }
+                }
+                if b1 == 83 && b2 == 80 {
+                    return Amd64RegInfo { idx = Amd64GprId.from(4), width = 4, is_high8 = false }
+                }
+                if b1 == 66 && b2 == 80 {
+                    return Amd64RegInfo { idx = Amd64GprId.from(5), width = 4, is_high8 = false }
+                }
+                if b1 == 83 && b2 == 73 {
+                    return Amd64RegInfo { idx = Amd64GprId.from(6), width = 4, is_high8 = false }
+                }
+                if b1 == 68 && b2 == 73 {
+                    return Amd64RegInfo { idx = Amd64GprId.from(7), width = 4, is_high8 = false }
+                }
+            } else if b2 == 76 {
+                if b0 == 83 && b1 == 80 {
+                    return Amd64RegInfo { idx = Amd64GprId.from(4), width = 1, is_high8 = false }
+                }
+                if b0 == 66 && b1 == 80 {
+                    return Amd64RegInfo { idx = Amd64GprId.from(5), width = 1, is_high8 = false }
+                }
+                if b0 == 83 && b1 == 73 {
+                    return Amd64RegInfo { idx = Amd64GprId.from(6), width = 1, is_high8 = false }
+                }
+                if b0 == 68 && b1 == 73 {
+                    return Amd64RegInfo { idx = Amd64GprId.from(7), width = 1, is_high8 = false }
+                }
+            }
+        } else if n == 4 {
+            let b0 = name.byte_at(0)
+            let b1 = name.byte_at(1)
+            let b2 = name.byte_at(2)
+            let b3 = name.byte_at(3)
+            if b0 == 82 && b1 == 49 && b2 >= 48 && b2 <= 53 {
+                let r = 10 + (b2 - 48)
+                if b3 == 66 { return Amd64RegInfo { idx = Amd64GprId.from(r), width = 1, is_high8 = false } }
+                if b3 == 87 { return Amd64RegInfo { idx = Amd64GprId.from(r), width = 2, is_high8 = false } }
+                if b3 == 76 { return Amd64RegInfo { idx = Amd64GprId.from(r), width = 4, is_high8 = false } }
+            }
         }
+        Amd64RegInfo { idx = Amd64GprId.none(), width = 8, is_high8 = false }
     }
 }
 
@@ -330,57 +361,45 @@ impl Amd64GprId {
 }
 
 impl Riscv64GprId {
-    /// RISC-V64 GPR index: `X0..X31` + Go/RISC-V ABI aliases (`ZERO`=0, `RA`=1, `SP`=2, `A0..A7`=10..17, `g`=27).
+    /// O(1) RISC-V64 GPR index: `X0..X31` + Go/RISC-V ABI aliases (`ZERO`=0, `RA`=1, `SP`=2, `A0..A7`=10..17, `g`=27).
     @verify.checkfree
     pub pure fn parse(name Text) Riscv64GprId
         ensures result.raw() >= -1 && result.raw() <= 31
     {
-        let raw = match name {
-            "ZERO" => 0
-            "RA" => 1
-            "SP" => 2
-            "GP" => 3
-            "TP" => 4
-            "T0" => 5
-            "T1" => 6
-            "T2" => 7
-            "S0" | "FP" => 8
-            "S1" => 9
-            "A0" => 10
-            "A1" => 11
-            "A2" => 12
-            "A3" => 13
-            "A4" => 14
-            "A5" => 15
-            "A6" => 16
-            "A7" => 17
-            "S2" => 18
-            "S3" => 19
-            "S4" => 20
-            "S5" => 21
-            "S6" => 22
-            "S7" => 23
-            "S8" => 24
-            "S9" => 25
-            "S10" | "CTXT" => 26
-            "S11" | "g" => 27
-            "T3" => 28
-            "T4" => 29
-            "T5" => 30
-            "T6" => 31
-            _ => {
-                if name.len() >= 2 && name.byte_at(0) == 88 {
-                    let idx = parse_small_reg_num(name, 1, 31)
-                    let r = Riscv64GprId.from(idx)
-                    return r
-                }
-                -1
-            }
+        let n = name.len()
+        if n == 0 || n > 4 {
+            return Riscv64GprId.none()
         }
-        if raw >= 0 && raw <= 31 {
-            let r = Riscv64GprId.from(raw)
-            return r
+        let b0 = name.byte_at(0)
+        if b0 == 88 && n >= 2 {
+            let idx = parse_small_reg_num(name, 1, 31)
+            return Riscv64GprId.from(idx)
         }
+        if b0 == 65 && n == 2 {
+            let d = parse_small_reg_num(name, 1, 7)
+            if d >= 0 { return Riscv64GprId.from(10 + d) }
+            return Riscv64GprId.none()
+        }
+        if b0 == 84 && n == 2 {
+            if name.byte_at(1) == 80 { return Riscv64GprId.from(4) }
+            let d = parse_small_reg_num(name, 1, 6)
+            if d >= 0 && d <= 2 { return Riscv64GprId.from(5 + d) }
+            if d >= 3 && d <= 6 { return Riscv64GprId.from(25 + d) }
+            return Riscv64GprId.none()
+        }
+        if b0 == 83 && n >= 2 {
+            if n == 2 && name.byte_at(1) == 80 { return Riscv64GprId.from(2) }
+            let d = parse_small_reg_num(name, 1, 11)
+            if d >= 0 && d <= 1 { return Riscv64GprId.from(8 + d) }
+            if d >= 2 && d <= 11 { return Riscv64GprId.from(16 + d) }
+            return Riscv64GprId.none()
+        }
+        if b0 == 103 && n == 1 { return Riscv64GprId.from(27) }
+        if b0 == 82 && n == 2 && name.byte_at(1) == 65 { return Riscv64GprId.from(1) }
+        if b0 == 71 && n == 2 && name.byte_at(1) == 80 { return Riscv64GprId.from(3) }
+        if b0 == 70 && n == 2 && name.byte_at(1) == 80 { return Riscv64GprId.from(8) }
+        if b0 == 90 && name == "ZERO" { return Riscv64GprId.from(0) }
+        if b0 == 67 && name == "CTXT" { return Riscv64GprId.from(26) }
         Riscv64GprId.none()
     }
 
@@ -394,33 +413,36 @@ impl Riscv64GprId {
 }
 
 impl Riscv64FpId {
-    /// RISC-V64 FP register index `F0..F31` + ABI aliases (`FA0..FA7`=10..17, `FT*`, `FS*`).
+    /// O(1) RISC-V64 FP register index `F0..F31` + ABI aliases (`FA0..FA7`=10..17, `FT*`, `FS*`).
     @verify.checkfree
     pub pure fn parse(name Text) Riscv64FpId
         ensures result.raw() >= -1 && result.raw() <= 31
     {
-        let raw = match name {
-            "FT0" => 0, "FT1" => 1, "FT2" => 2, "FT3" => 3
-            "FT4" => 4, "FT5" => 5, "FT6" => 6, "FT7" => 7
-            "FS0" => 8, "FS1" => 9
-            "FA0" => 10, "FA1" => 11, "FA2" => 12, "FA3" => 13
-            "FA4" => 14, "FA5" => 15, "FA6" => 16, "FA7" => 17
-            "FS2" => 18, "FS3" => 19, "FS4" => 20, "FS5" => 21
-            "FS6" => 22, "FS7" => 23, "FS8" => 24, "FS9" => 25
-            "FS10" => 26, "FS11" => 27
-            "FT8" => 28, "FT9" => 29, "FT10" => 30, "FT11" => 31
-            _ => {
-                if name.len() >= 2 && name.byte_at(0) == 70 {
-                    let idx = parse_small_reg_num(name, 1, 31)
-                    let r = Riscv64FpId.from(idx)
-                    return r
-                }
-                -1
-            }
+        let n = name.len()
+        if n < 2 || n > 4 || name.byte_at(0) != 70 {
+            return Riscv64FpId.none()
         }
-        if raw >= 0 && raw <= 31 {
-            let r = Riscv64FpId.from(raw)
-            return r
+        let b1 = name.byte_at(1)
+        if b1 >= 48 && b1 <= 57 {
+            let idx = parse_small_reg_num(name, 1, 31)
+            return Riscv64FpId.from(idx)
+        }
+        if b1 == 65 && n == 3 {
+            let d = parse_small_reg_num(name, 2, 7)
+            if d >= 0 { return Riscv64FpId.from(10 + d) }
+            return Riscv64FpId.none()
+        }
+        if b1 == 84 && n >= 3 {
+            let d = parse_small_reg_num(name, 2, 11)
+            if d >= 0 && d <= 7 { return Riscv64FpId.from(d) }
+            if d >= 8 && d <= 11 { return Riscv64FpId.from(20 + d) }
+            return Riscv64FpId.none()
+        }
+        if b1 == 83 && n >= 3 {
+            let d = parse_small_reg_num(name, 2, 11)
+            if d >= 0 && d <= 1 { return Riscv64FpId.from(8 + d) }
+            if d >= 2 && d <= 11 { return Riscv64FpId.from(16 + d) }
+            return Riscv64FpId.none()
         }
         Riscv64FpId.none()
     }
@@ -877,18 +899,21 @@ impl TextDecl {
                     let op = ins.operands[oi]
                     let is_dst = is_wasm_write || (!is_cmp_or_br && nops >= 2 && oi == nops - 1
                         && (op.kind == OperandKind.Reg || op.kind == OperandKind.RegPair))
-                    if !is_dst {
-                        let rnames = op.collect_regs()
-                        var ri = 0
-                        while ri < rnames.len()
-                            invariant 0 <= ri && ri <= rnames.len()
-                        {
-                            let ridx = AbiRegId.for_arch(rnames[ri], arch)
+                    if !is_dst
+                        && op.kind.match(OperandKind.Reg | OperandKind.RegShift | OperandKind.Mem | OperandKind.RegPair) {
+                        if op.reg.len() > 0 {
+                            let ridx = AbiRegId.for_arch(op.reg, arch)
                             if ridx.is_valid() && !written_regs.contains(ridx) {
                                 let arg_pos = ridx.abi_internal_arg_pos(arch, max_arg_regs)
                                 if arg_pos > max_param { max_param = arg_pos }
                             }
-                            ri += 1
+                        }
+                        if op.reg2.len() > 0 {
+                            let ridx2 = AbiRegId.for_arch(op.reg2, arch)
+                            if ridx2.is_valid() && !written_regs.contains(ridx2) {
+                                let arg_pos2 = ridx2.abi_internal_arg_pos(arch, max_arg_regs)
+                                if arg_pos2 > max_param { max_param = arg_pos2 }
+                            }
                         }
                     }
                     oi += 1
@@ -1131,6 +1156,7 @@ pub record KirDataBlob {
 
 impl AsmFile {
     /// Assemble all `GLOBL` and `DATA` directives from `self` into Kova KIR data/bss blobs.
+    /// Uses single-pass O(D) symbol grouping, `Bytes.zeroed`, and direct little-endian bulk writes.
     pub pure fn assemble_data_blobs(self, pkg_prefix Text) Result[List[KirDataBlob], P9Error]
         ensures match result {
         Ok(_) => true
@@ -1158,26 +1184,46 @@ impl AsmFile {
             gi += 1
         }
 
-        // Group DATA entries by sanitized symbol name
-        var data_syms = collections.Set[Text].new()
+        // Single-pass O(D) grouping: map each sanitized symbol -> flat list of indices into `self.datas`
+        var sym_to_bucket = collections.Map[Text, Int].new()
+        var bucket_head = List.filled(self.datas.len(), -1)
+        var bucket_tail = List.filled(self.datas.len(), -1)
+        var n_buckets = 0
+        var data_next = List.filled(self.datas.len(), -1)
         var di = 0
         while di < self.datas.len()
             invariant 0 <= di && di <= self.datas.len()
+            invariant 0 <= n_buckets && n_buckets <= di
         {
             let d = self.datas[di]
             let sym = sanitize_kir_sym(d.raw_sym, d.is_local, pkg_prefix)
-            data_syms.insert(sym)
             if !seen.contains(sym) {
                 seen.insert(sym)
                 order.push(sym)
             }
+            let existing_bid Int = sym_to_bucket.get(sym) ?? -1
+            if existing_bid >= 0 && existing_bid < bucket_tail.len() {
+                let prev = bucket_tail[existing_bid]
+                if prev >= 0 && prev < data_next.len() {
+                    data_next[prev] = di
+                }
+                bucket_tail[existing_bid] = di
+            } else if n_buckets < bucket_head.len() && n_buckets < bucket_tail.len() {
+                let bid = n_buckets
+                sym_to_bucket.set(sym, bid)
+                bucket_head[bid] = di
+                bucket_tail[bid] = di
+                n_buckets += 1
+            }
             di += 1
         }
 
+        let ndatas = self.datas.len()
         var blobs List[KirDataBlob] = []
         var oi = 0
         while oi < order.len()
             invariant 0 <= oi && oi <= order.len()
+            invariant self.globls.len() > 0 || self.datas.len() > 0
         {
             let sym = order[oi]
             var is_rodata = false
@@ -1192,7 +1238,8 @@ impl AsmFile {
                 None => {}
             }
 
-            if !data_syms.contains(sym) {
+            let bid Int = sym_to_bucket.get(sym) ?? -1
+            if bid < 0 || bid >= n_buckets || bid >= bucket_head.len() {
                 // Pure uninitialized BSS global!
                 let bsz = if decl_size > 0 { decl_size } else { 8 }
                 blobs.push(KirDataBlob {
@@ -1209,93 +1256,118 @@ impl AsmFile {
                 continue
             }
 
-            // Compute required size across all DATA entries for `sym`
+            // Compute required size across this symbol's DATA entries in O(D_sym)
             var total_size = decl_size
-            di = 0
-            while di < self.datas.len()
-                invariant 0 <= di && di <= self.datas.len()
+            let head_idx = if bid >= 0 && bid < bucket_head.len() { bucket_head[bid] } else { -1 }
+            var cur = head_idx
+            var steps = 0
+            while cur >= 0 && cur < ndatas && cur < data_next.len() && steps < ndatas
+                invariant 0 <= steps && steps <= ndatas && ndatas == self.datas.len()
+                invariant self.globls.len() > 0 || self.datas.len() > 0
             {
-                let d = self.datas[di]
-                if sanitize_kir_sym(d.raw_sym, d.is_local, pkg_prefix) == sym {
-                    let doff = d.offset.raw()
-                    if doff < 0 || d.width <= 0 || doff > MAX_DATA_SIZE - d.width {
-                        return Err(P9Error.abi(self.file_name, d.line, f"DATA offset/width out of range for `{sym}`"))
-                    }
-                    let end_off = doff + d.width
-                    if end_off > total_size { total_size = end_off }
+                let d = self.datas[cur]
+                let doff = d.offset.raw()
+                if doff < 0 || d.width <= 0 || d.width > MAX_DATA_SIZE || doff > MAX_DATA_SIZE - d.width {
+                    return Err(P9Error.abi(self.file_name, d.line, f"DATA offset/width out of range for `{sym}`"))
                 }
-                di += 1
+                let end_off = doff + d.width
+                if end_off > total_size { total_size = end_off }
+                cur = data_next[cur]
+                steps += 1
             }
-            if total_size <= 0 { total_size = 1 }
+            let alloc_sz = if total_size <= 0 {
+                1
+            } else if total_size > MAX_DATA_SIZE {
+                MAX_DATA_SIZE
+            } else {
+                total_size
+            }
 
-            // Allocate zero-initialized byte buffer and fill entries in little-endian order
-            var buf = Bytes.new(0)
-            var zi = 0
-            while zi < total_size
-                invariant 0 <= zi && zi <= total_size && buf.len() == zi
-            {
-                buf.push(0u8)
-                zi += 1
-            }
+            // Allocate zero-initialized byte buffer in one call and fill entries via direct LE bulk writes
+            var buf = Bytes.zeroed(alloc_sz)
             var relocs List[KirDataReloc] = []
 
-            di = 0
-            while di < self.datas.len()
-                invariant 0 <= di && di <= self.datas.len()
+            cur = head_idx
+            steps = 0
+            while cur >= 0 && cur < ndatas && cur < data_next.len() && steps < ndatas
+                invariant 0 <= steps && steps <= ndatas && ndatas == self.datas.len()
+                invariant self.globls.len() > 0 || self.datas.len() > 0
             {
-                let d = self.datas[di]
-                if sanitize_kir_sym(d.raw_sym, d.is_local, pkg_prefix) == sym {
-                    let doff = d.offset.raw()
-                    let buf_len = buf.len()
-                    if doff >= 0 && doff <= buf_len && buf_len <= 1048576 {
-                        let avail = buf_len - doff
-                        match d.val_kind {
-                            DataValKind.IntVal => {
+                let d = self.datas[cur]
+                let doff = d.offset.raw()
+                if doff >= 0 && doff <= buf.len() && buf.len() <= MAX_DATA_SIZE {
+                    let avail = buf.len() - doff
+                    match d.val_kind {
+                        DataValKind.IntVal => {
+                            if d.width == 8 && buf.len() >= 8 && doff <= buf.len() - 8 {
+                                buf.write_u64_le(doff, d.int_val.wrapping_as(UInt64))
+                            } else if d.width == 4 && buf.len() >= 4 && doff <= buf.len() - 4 {
+                                buf.write_u32_le(doff, (d.int_val & 0xFFFFFFFF).wrapping_as(UInt32))
+                            } else if d.width == 2 && buf.len() >= 2 && doff <= buf.len() - 2 {
+                                buf.write_u16_le(doff, (d.int_val & 0xFFFF).wrapping_as(UInt16))
+                            } else if d.width == 1 && doff >= 0 && doff < buf.len() {
+                                buf[doff] = (d.int_val & 255).wrapping_as(UInt8)
+                            } else {
                                 var bi = 0
                                 while bi < d.width && bi < avail
-                                    invariant 0 <= bi && bi <= avail && 0 <= doff && doff <= 1048576 && avail <= 1048576
+                                    invariant 0 <= bi && bi <= avail && 0 <= doff && doff <= MAX_DATA_SIZE
+                                    && avail <= MAX_DATA_SIZE
                                 {
-                                    let shift = (bi & 7) * 8
+                                    let shift = ((bi & 7) * 8) & 63
                                     let byte_v = (d.int_val >> shift) & 255
-                                    buf[doff + bi] = byte_v.wrapping_as(UInt8)
+                                    let p = doff + bi
+                                    if p >= 0 && p < buf.len() {
+                                        buf[p] = byte_v.wrapping_as(UInt8)
+                                    }
                                     bi += 1
                                 }
                             }
-                            DataValKind.StrVal => {
-                                let sbytes = d.str_val.to_bytes()
-                                var bi = 0
-                                while bi < d.width && bi < sbytes.len() && bi < avail
-                                    invariant 0 <= bi && bi <= avail && 0 <= doff && doff <= 1048576 && avail <= 1048576
-                                    && bi <= sbytes.len()
-                                {
-                                    buf[doff + bi] = sbytes[bi]
-                                    bi += 1
+                        }
+                        DataValKind.StrVal => {
+                            let sbytes = d.str_val.to_bytes()
+                            var bi = 0
+                            while bi < d.width && bi < sbytes.len() && bi < avail
+                                invariant 0 <= bi && bi <= avail && 0 <= doff && doff <= MAX_DATA_SIZE
+                                && avail <= MAX_DATA_SIZE && bi <= sbytes.len()
+                            {
+                                let p = doff + bi
+                                if p >= 0 && p < buf.len() {
+                                    buf[p] = sbytes[bi]
                                 }
+                                bi += 1
                             }
-                            DataValKind.SymRef => {
-                                let target = sanitize_kir_sym(d.sym_val, false, pkg_prefix)
-                                relocs.push(KirDataReloc { offset = d.offset, target_sym = target })
+                        }
+                        DataValKind.SymRef => {
+                            let target = sanitize_kir_sym(d.sym_val, false, pkg_prefix)
+                            relocs.push(KirDataReloc { offset = d.offset, target_sym = target })
+                        }
+                        DataValKind.FloatVal => {
+                            let bits = match try_parse_f64_lit_bits(d.str_val) {
+                                Ok(b) => b
+                                Err(msg) => return Err(P9Error.abi(self.file_name, d.line, msg))
                             }
-                            DataValKind.FloatVal => {
-                                let bits = match try_parse_f64_lit_bits(d.str_val) {
-                                    Ok(b) => b
-                                    Err(msg) => return Err(P9Error.abi(self.file_name, d.line, msg))
-                                }
+                            if d.width == 8 && buf.len() >= 8 && doff <= buf.len() - 8 {
+                                buf.write_u64_le(doff, bits.wrapping_as(UInt64))
+                            } else {
                                 var bi = 0
                                 while bi < d.width && bi < 8 && bi < avail
-                                    invariant 0 <= bi && bi <= 8 && bi <= avail && 0 <= doff && doff <= 1048576
-                                    && avail <= 1048576
+                                    invariant 0 <= bi && bi <= 8 && bi <= avail && 0 <= doff && doff <= MAX_DATA_SIZE
+                                    && avail <= MAX_DATA_SIZE
                                 {
                                     let shift = (bi * 8) & 63
                                     let byte_v = (bits >> shift) & 255
-                                    buf[doff + bi] = byte_v.wrapping_as(UInt8)
+                                    let p = doff + bi
+                                    if p >= 0 && p < buf.len() {
+                                        buf[p] = byte_v.wrapping_as(UInt8)
+                                    }
                                     bi += 1
                                 }
                             }
                         }
                     }
                 }
-                di += 1
+                cur = data_next[cur]
+                steps += 1
             }
 
             blobs.push(KirDataBlob {

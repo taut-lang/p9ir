@@ -603,3 +603,71 @@ pub pure fn p9_f64_cmp_flags_valid(code Int) Bool
 {
     code >= 0 && code <= 15
 }
+
+// =========================================================================
+// 8. Tier-3 Extreme Velocity Kernels: SWAR64 Bounds, Flat Arena & Parallel Determinism
+// =========================================================================
+
+/// Exact 8-byte SWAR aligned end offset in `[start, end]`: guarantees `result in [start, end]`
+/// and tail remainder `0 <= end - result < 8` (full divisibility proved in `P9IrMetatheory.lean#p9_swar_aligned_end_div8`).
+@verify.checkfree
+pub pure fn p9_swar_word_aligned_end(start Int, end Int) Int
+    requires start >= 0 && start <= end && end <= 1000000000
+    ensures result >= start && result <= end
+    ensures end - result < 8
+{
+    let span = end - start
+    let rem = span % 8
+    if rem >= 0 && rem <= span { end - rem } else { start }
+}
+
+/// Exact bounded SWAR hit position `min(base + lane, end)` for `0 <= lane <= 8`.
+@verify.checkfree
+pub pure fn p9_swar_lane_offset(base Int, lane Int, end Int) Int
+    requires base >= 0 && base <= end && end <= 1000000000 && lane >= 0 && lane <= 8
+    ensures result >= base && result <= end
+{
+    if base + lane <= end { base + lane } else { end }
+}
+
+/// Flat-arena instruction pool index bounds predicate (`0 <= idx < pool_len`).
+@verify.checkfree
+pub pure fn p9_arena_inst_idx_valid(idx Int, pool_len Int) Bool
+    ensures result == (idx >= 0 && idx < pool_len)
+{
+    idx >= 0 && idx < pool_len
+}
+
+/// Global 1-based line-number reconstruction for chunked Plan 9 parsing (`chunk_line_off + local_line`).
+@verify.checkfree
+pub pure fn p9_chunk_global_line(chunk_line_off Int, local_line Int) Int
+    requires chunk_line_off >= 0 && chunk_line_off <= 1000000000
+    requires local_line >= 1 && local_line <= 1000000000
+    ensures result >= 1 && result == chunk_line_off + local_line
+{
+    chunk_line_off + local_line
+}
+
+/// Deterministic worker-count clamp for parallel multi-file Plan 9 compilation (`1..=min(64, max(1, n_items))`).
+@verify.checkfree
+pub pure fn p9_parallel_clamp_workers(req_threads Int, n_items Int) Int
+    requires n_items >= 0
+    ensures result >= 1 && result <= 64
+    ensures n_items <= 1 || result <= n_items
+    ensures n_items > 1 || result == 1
+{
+    if n_items <= 1 || req_threads <= 1 {
+        1
+    } else {
+        let c = if req_threads > 64 { 64 } else { req_threads }
+        if c > n_items { n_items } else { c }
+    }
+}
+
+/// Parallel worker-ID bounds predicate (`1 <= n_workers <= 64 && 0 <= worker_id < n_workers`).
+@verify.checkfree
+pub pure fn p9_parallel_worker_valid(worker_id Int, n_workers Int) Bool
+    ensures result == (n_workers >= 1 && n_workers <= 64 && worker_id >= 0 && worker_id < n_workers)
+{
+    n_workers >= 1 && n_workers <= 64 && worker_id >= 0 && worker_id < n_workers
+}
