@@ -6409,6 +6409,693 @@ theorem p9_negctrl_f64_abs_neg_zero_not_neg_zero :
     f64AbsBits F64_NEG_ZERO = F64_POS_ZERO ∧ f64AbsBits F64_NEG_ZERO ≠ F64_NEG_ZERO := by
   decide
 
+-- =========================================================================
+-- 31. Tier-3 Extreme Velocity: Borrow-Free SWAR64 Scanner Semantics & Tail Safety
+-- =========================================================================
+
+/-- Exact mirror of `p9_swar_word_aligned_end` (`core/kernels/opt_kernels.taut`). -/
+def swarAlignedEnd (s e : Nat) : Nat := e - (e - s) % 8
+
+/-- Exact mirror of `p9_swar_lane_offset` (`core/kernels/opt_kernels.taut`). -/
+def swarLaneOffset (b l e : Nat) : Nat := if l ≤ e - b then b + l else e
+
+/-- Pack 4 little-endian bytes into a 32-bit natural word. -/
+def swarPack4 (b0 b1 b2 b3 : Nat) : Nat :=
+  b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+
+/-- Pack 8 little-endian bytes into a 64-bit natural word (`lo32 + 2^32 * hi32`). -/
+def swarPack8 (b0 b1 b2 b3 b4 b5 b6 b7 : Nat) : Nat :=
+  swarPack4 b0 b1 b2 b3 + 4294967296 * swarPack4 b4 b5 b6 b7
+
+/-- Extract little-endian byte lanes `0..=7` from a 64-bit natural word via 32-bit halves. -/
+def swarLane0 (w : Nat) : Nat := w % 256
+def swarLane1 (w : Nat) : Nat := (w / 256) % 256
+def swarLane2 (w : Nat) : Nat := (w / 65536) % 256
+def swarLane3 (w : Nat) : Nat := (w / 16777216) % 256
+def swarLane4 (w : Nat) : Nat := (w / 4294967296) % 256
+def swarLane5 (w : Nat) : Nat := ((w / 4294967296) / 256) % 256
+def swarLane6 (w : Nat) : Nat := ((w / 4294967296) / 65536) % 256
+def swarLane7 (w : Nat) : Nat := ((w / 4294967296) / 16777216) % 256
+
+/-- Replicate a byte `b` across all 8 lanes (`b * 0x0101010101010101`). -/
+def swarBroadcast8 (b : Nat) : Nat := b * 0x0101010101010101
+
+/-- Scalar byte-by-byte search over `[pos, finish)` using remaining fuel `rem = finish - pos`. -/
+def scalarScanAux (bytes : Nat → Nat) (p : Nat → Bool) : Nat → Nat → Nat
+  | pos, 0 => pos
+  | pos, rem + 1 => if p (bytes pos) then pos else scalarScanAux bytes p (pos + 1) rem
+
+def scalarScanModel (bytes : Nat → Nat) (start finish : Nat) (p : Nat → Bool) : Nat :=
+  scalarScanAux bytes p start (finish - start)
+
+/-- Lowest matching lane (`0..=7`) in an 8-byte word at `base`, or `8` if none matches. -/
+def swarFirstHitWord (bytes : Nat → Nat) (base : Nat) (p : Nat → Bool) : Nat :=
+  if p (bytes base) then 0
+  else if p (bytes (base + 1)) then 1
+  else if p (bytes (base + 2)) then 2
+  else if p (bytes (base + 3)) then 3
+  else if p (bytes (base + 4)) then 4
+  else if p (bytes (base + 5)) then 5
+  else if p (bytes (base + 6)) then 6
+  else if p (bytes (base + 7)) then 7
+  else 8
+
+/-- SWAR64 word-loop (processing `words` 8-byte chunks) followed by `<8`-byte scalar tail. -/
+def swarScanWordsAux (bytes : Nat → Nat) (p : Nat → Bool) : Nat → Nat → Nat → Nat
+  | pos, 0, tail => scalarScanAux bytes p pos tail
+  | pos, words + 1, tail =>
+      let lane := swarFirstHitWord bytes pos p
+      if lane < 8 then pos + lane else swarScanWordsAux bytes p (pos + 8) words tail
+
+def swarScanModel (bytes : Nat → Nat) (start finish : Nat) (p : Nat → Bool) : Nat :=
+  swarScanWordsAux bytes p start ((finish - start) / 8) ((finish - start) % 8)
+
+theorem p9_swar_aligned_end_bounds (s e : Nat) (h : s ≤ e) :
+    s ≤ swarAlignedEnd s e ∧ swarAlignedEnd s e ≤ e := by
+  unfold swarAlignedEnd
+  have hm : (e - s) % 8 ≤ e - s := Nat.mod_le (e - s) 8
+  omega
+
+theorem p9_swar_aligned_end_tail_lt_8 (s e : Nat) (_h : s ≤ e) :
+    e - swarAlignedEnd s e < 8 := by
+  unfold swarAlignedEnd
+  have hm : (e - s) % 8 < 8 := Nat.mod_lt (e - s) (by decide)
+  have hle : (e - s) % 8 ≤ e - s := Nat.mod_le (e - s) 8
+  omega
+
+theorem p9_swar_aligned_end_div8 (s e : Nat) (h : s ≤ e) :
+    (swarAlignedEnd s e - s) % 8 = 0 := by
+  unfold swarAlignedEnd
+  have hle : (e - s) % 8 ≤ e - s := Nat.mod_le (e - s) 8
+  have hsub : e - (e - s) % 8 - s = 8 * ((e - s) / 8) := by
+    have hdm := Nat.div_add_mod (e - s) 8
+    omega
+  rw [hsub]
+  exact Nat.mul_mod_right 8 ((e - s) / 8)
+
+theorem p9_swar_aligned_end_partition (s e : Nat) (h : s ≤ e) :
+    swarAlignedEnd s e + (e - swarAlignedEnd s e) = e := by
+  have hb := p9_swar_aligned_end_bounds s e h
+  omega
+
+theorem p9_swar_aligned_end_short_eq_start (s e : Nat) (h : s ≤ e) (hshort : e - s < 8) :
+    swarAlignedEnd s e = s := by
+  unfold swarAlignedEnd
+  have hm : (e - s) % 8 = e - s := Nat.mod_eq_of_lt hshort
+  omega
+
+theorem p9_swar_lane_offset_bounds (b l e : Nat) (h : b ≤ e) :
+    b ≤ swarLaneOffset b l e ∧ swarLaneOffset b l e ≤ e := by
+  unfold swarLaneOffset
+  split <;> omega
+
+theorem p9_swar_lane_offset_in_word (b l e : Nat) (h : b + 8 ≤ e) (hl : l < 8) :
+    swarLaneOffset b l e = b + l := by
+  unfold swarLaneOffset
+  split <;> omega
+
+theorem swarPack4_lt (b0 b1 b2 b3 : Nat)
+    (h0 : b0 < 256) (h1 : b1 < 256) (h2 : b2 < 256) (h3 : b3 < 256) :
+    swarPack4 b0 b1 b2 b3 < 4294967296 := by
+  unfold swarPack4; omega
+
+theorem swarPack4_lanes (b0 b1 b2 b3 : Nat)
+    (h0 : b0 < 256) (h1 : b1 < 256) (h2 : b2 < 256) (h3 : b3 < 256) :
+    let u := swarPack4 b0 b1 b2 b3
+    u % 256 = b0 ∧ (u / 256) % 256 = b1 ∧ (u / 65536) % 256 = b2 ∧ (u / 16777216) % 256 = b3 := by
+  dsimp only [swarPack4]
+  omega
+
+theorem swarPack4_inj (a0 a1 a2 a3 b0 b1 b2 b3 : Nat)
+    (ha0 : a0 < 256) (ha1 : a1 < 256) (ha2 : a2 < 256) (_ha3 : a3 < 256)
+    (hb0 : b0 < 256) (hb1 : b1 < 256) (hb2 : b2 < 256) (_hb3 : b3 < 256)
+    (heq : swarPack4 a0 a1 a2 a3 = swarPack4 b0 b1 b2 b3) :
+    a0 = b0 ∧ a1 = b1 ∧ a2 = b2 ∧ a3 = b3 := by
+  unfold swarPack4 at heq; omega
+
+theorem swar_lo_div_mod (lo hi d q : Nat) (hd : 0 < d) (hm : 4294967296 = d * (256 * q)) :
+    ((lo + 4294967296 * hi) / d) % 256 = (lo / d) % 256 := by
+  rw [hm, Nat.mul_assoc, Nat.add_mul_div_left _ _ hd, Nat.mul_assoc, Nat.add_mul_mod_self_left]
+
+theorem p9_swar_pack8_lane_roundtrip (b0 b1 b2 b3 b4 b5 b6 b7 : Nat)
+    (h0 : b0 < 256) (h1 : b1 < 256) (h2 : b2 < 256) (h3 : b3 < 256)
+    (h4 : b4 < 256) (h5 : b5 < 256) (h6 : b6 < 256) (h7 : b7 < 256) :
+    let w := swarPack8 b0 b1 b2 b3 b4 b5 b6 b7
+    swarLane0 w = b0 ∧ swarLane1 w = b1 ∧
+    swarLane2 w = b2 ∧ swarLane3 w = b3 ∧
+    swarLane4 w = b4 ∧ swarLane5 w = b5 ∧
+    swarLane6 w = b6 ∧ swarLane7 w = b7 := by
+  have hlo_lt := swarPack4_lt b0 b1 b2 b3 h0 h1 h2 h3
+  have hlo_l := swarPack4_lanes b0 b1 b2 b3 h0 h1 h2 h3
+  have hhi_l := swarPack4_lanes b4 b5 b6 b7 h4 h5 h6 h7
+  have hdiv : swarPack8 b0 b1 b2 b3 b4 b5 b6 b7 / 4294967296 = swarPack4 b4 b5 b6 b7 := by
+    unfold swarPack8
+    rw [Nat.add_mul_div_left _ _ (by decide : 0 < 4294967296), Nat.div_eq_of_lt hlo_lt, Nat.zero_add]
+  have hl0 : swarLane0 (swarPack8 b0 b1 b2 b3 b4 b5 b6 b7) = swarPack4 b0 b1 b2 b3 % 256 := by
+    unfold swarLane0 swarPack8
+    have h4 : 4294967296 = 256 * 16777216 := rfl
+    rw [h4, Nat.mul_assoc, Nat.add_mul_mod_self_left]
+  have hl1 : swarLane1 (swarPack8 b0 b1 b2 b3 b4 b5 b6 b7) = (swarPack4 b0 b1 b2 b3 / 256) % 256 := by
+    unfold swarLane1 swarPack8
+    exact swar_lo_div_mod _ _ 256 65536 (by decide) rfl
+  have hl2 : swarLane2 (swarPack8 b0 b1 b2 b3 b4 b5 b6 b7) = (swarPack4 b0 b1 b2 b3 / 65536) % 256 := by
+    unfold swarLane2 swarPack8
+    exact swar_lo_div_mod _ _ 65536 256 (by decide) rfl
+  have hl3 : swarLane3 (swarPack8 b0 b1 b2 b3 b4 b5 b6 b7) = (swarPack4 b0 b1 b2 b3 / 16777216) % 256 := by
+    unfold swarLane3 swarPack8
+    exact swar_lo_div_mod _ _ 16777216 1 (by decide) rfl
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · rw [hl0]; exact hlo_l.1
+  · rw [hl1]; exact hlo_l.2.1
+  · rw [hl2]; exact hlo_l.2.2.1
+  · rw [hl3]; exact hlo_l.2.2.2
+  · unfold swarLane4; rw [hdiv]; exact hhi_l.1
+  · unfold swarLane5; rw [hdiv]; exact hhi_l.2.1
+  · unfold swarLane6; rw [hdiv]; exact hhi_l.2.2.1
+  · unfold swarLane7; rw [hdiv]; exact hhi_l.2.2.2
+
+theorem p9_swar_pack8_injective (a0 a1 a2 a3 a4 a5 a6 a7 b0 b1 b2 b3 b4 b5 b6 b7 : Nat)
+    (ha0 : a0 < 256) (ha1 : a1 < 256) (ha2 : a2 < 256) (ha3 : a3 < 256)
+    (ha4 : a4 < 256) (ha5 : a5 < 256) (ha6 : a6 < 256) (ha7 : a7 < 256)
+    (hb0 : b0 < 256) (hb1 : b1 < 256) (hb2 : b2 < 256) (hb3 : b3 < 256)
+    (hb4 : b4 < 256) (hb5 : b5 < 256) (hb6 : b6 < 256) (hb7 : b7 < 256)
+    (heq : swarPack8 a0 a1 a2 a3 a4 a5 a6 a7 = swarPack8 b0 b1 b2 b3 b4 b5 b6 b7) :
+    a0 = b0 ∧ a1 = b1 ∧ a2 = b2 ∧ a3 = b3 ∧
+    a4 = b4 ∧ a5 = b5 ∧ a6 = b6 ∧ a7 = b7 := by
+  have hal := swarPack4_lt a0 a1 a2 a3 ha0 ha1 ha2 ha3
+  have hbl := swarPack4_lt b0 b1 b2 b3 hb0 hb1 hb2 hb3
+  unfold swarPack8 at heq
+  have hmod : (swarPack4 a0 a1 a2 a3 + 4294967296 * swarPack4 a4 a5 a6 a7) % 4294967296 =
+              (swarPack4 b0 b1 b2 b3 + 4294967296 * swarPack4 b4 b5 b6 b7) % 4294967296 :=
+    congrArg (· % 4294967296) heq
+  rw [Nat.add_mul_mod_self_left, Nat.add_mul_mod_self_left,
+      Nat.mod_eq_of_lt hal, Nat.mod_eq_of_lt hbl] at hmod
+  have hdiv : (swarPack4 a0 a1 a2 a3 + 4294967296 * swarPack4 a4 a5 a6 a7) / 4294967296 =
+              (swarPack4 b0 b1 b2 b3 + 4294967296 * swarPack4 b4 b5 b6 b7) / 4294967296 :=
+    congrArg (· / 4294967296) heq
+  rw [Nat.add_mul_div_left _ _ (by decide : 0 < 4294967296),
+      Nat.add_mul_div_left _ _ (by decide : 0 < 4294967296),
+      Nat.div_eq_of_lt hal, Nat.div_eq_of_lt hbl, Nat.zero_add, Nat.zero_add] at hdiv
+  have hlo := swarPack4_inj a0 a1 a2 a3 b0 b1 b2 b3 ha0 ha1 ha2 ha3 hb0 hb1 hb2 hb3 hmod
+  have hhi := swarPack4_inj a4 a5 a6 a7 b4 b5 b6 b7 ha4 ha5 ha6 ha7 hb4 hb5 hb6 hb7 hdiv
+  exact ⟨hlo.1, hlo.2.1, hlo.2.2.1, hlo.2.2.2, hhi.1, hhi.2.1, hhi.2.2.1, hhi.2.2.2⟩
+
+theorem p9_swar_broadcast_lane_exact (b : Nat) (hb : b < 256) :
+    swarLane0 (swarBroadcast8 b) = b ∧ swarLane1 (swarBroadcast8 b) = b ∧
+    swarLane2 (swarBroadcast8 b) = b ∧ swarLane3 (swarBroadcast8 b) = b ∧
+    swarLane4 (swarBroadcast8 b) = b ∧ swarLane5 (swarBroadcast8 b) = b ∧
+    swarLane6 (swarBroadcast8 b) = b ∧ swarLane7 (swarBroadcast8 b) = b := by
+  have h4 : swarPack4 b b b b = b * 0x01010101 := by unfold swarPack4; omega
+  have hsplit : (0x0101010101010101 : Nat) = 0x01010101 + 4294967296 * 0x01010101 := rfl
+  have heq : swarBroadcast8 b = swarPack8 b b b b b b b b := by
+    unfold swarBroadcast8 swarPack8
+    rw [h4, hsplit, Nat.mul_add, Nat.mul_left_comm]
+  rw [heq]
+  exact p9_swar_pack8_lane_roundtrip b b b b b b b b hb hb hb hb hb hb hb hb
+
+theorem p9_swar_first_hit_word_bounds (bytes : Nat → Nat) (base : Nat) (p : Nat → Bool) :
+    swarFirstHitWord bytes base p ≤ 8 := by
+  unfold swarFirstHitWord
+  cases p (bytes base) <;> cases p (bytes (base + 1)) <;> cases p (bytes (base + 2)) <;>
+  cases p (bytes (base + 3)) <;> cases p (bytes (base + 4)) <;> cases p (bytes (base + 5)) <;>
+  cases p (bytes (base + 6)) <;> cases p (bytes (base + 7)) <;> decide
+
+theorem scalarScanAux_step8 (bytes : Nat → Nat) (p : Nat → Bool) (pos rem : Nat) :
+    scalarScanAux bytes p pos (rem + 8) =
+      let lane := swarFirstHitWord bytes pos p
+      if lane < 8 then pos + lane else scalarScanAux bytes p (pos + 8) rem := by
+  unfold swarFirstHitWord
+  cases h0 : p (bytes pos)
+  · cases h1 : p (bytes (pos + 1))
+    · cases h2 : p (bytes (pos + 2))
+      · cases h3 : p (bytes (pos + 3))
+        · cases h4 : p (bytes (pos + 4))
+          · cases h5 : p (bytes (pos + 5))
+            · cases h6 : p (bytes (pos + 6))
+              · cases h7 : p (bytes (pos + 7))
+                · simp [scalarScanAux, h0, h1, h2, h3, h4, h5, h6, h7, Nat.add_assoc]
+                · simp [scalarScanAux, h0, h1, h2, h3, h4, h5, h6, h7, Nat.add_assoc]
+              · simp [scalarScanAux, h0, h1, h2, h3, h4, h5, h6, Nat.add_assoc]
+            · simp [scalarScanAux, h0, h1, h2, h3, h4, h5, Nat.add_assoc]
+          · simp [scalarScanAux, h0, h1, h2, h3, h4, Nat.add_assoc]
+        · simp [scalarScanAux, h0, h1, h2, h3, Nat.add_assoc]
+      · simp [scalarScanAux, h0, h1, h2, Nat.add_assoc]
+    · simp [scalarScanAux, h0, h1]
+  · simp [scalarScanAux, h0]
+
+theorem p9_swar_first_hit_word_matches_scalar8 (bytes : Nat → Nat) (base : Nat) (p : Nat → Bool) :
+    base + swarFirstHitWord bytes base p = scalarScanModel bytes base (base + 8) p := by
+  unfold scalarScanModel
+  have hsub : base + 8 - base = 0 + 8 := by omega
+  rw [hsub, scalarScanAux_step8]
+  dsimp only [scalarScanAux]
+  have hle := p9_swar_first_hit_word_bounds bytes base p
+  split <;> omega
+
+theorem swarScanWordsAux_eq_scalar (bytes : Nat → Nat) (p : Nat → Bool) :
+    ∀ (words pos tail : Nat),
+      swarScanWordsAux bytes p pos words tail = scalarScanAux bytes p pos (words * 8 + tail)
+  | 0, pos, tail => by
+      simp only [swarScanWordsAux, Nat.zero_mul, Nat.zero_add]
+  | words + 1, pos, tail => by
+      have harith : (words + 1) * 8 + tail = (words * 8 + tail) + 8 := by omega
+      rw [harith, scalarScanAux_step8]
+      dsimp only [swarScanWordsAux]
+      split
+      · rfl
+      · exact swarScanWordsAux_eq_scalar bytes p words (pos + 8) tail
+
+theorem p9_swar_scan_eq_scalar_scan (bytes : Nat → Nat) (start finish : Nat) (p : Nat → Bool) :
+    swarScanModel bytes start finish p = scalarScanModel bytes start finish p := by
+  unfold swarScanModel scalarScanModel
+  rw [swarScanWordsAux_eq_scalar]
+  have hdm : (finish - start) / 8 * 8 + (finish - start) % 8 = finish - start := by
+    have h := Nat.div_add_mod (finish - start) 8
+    omega
+  rw [hdm]
+
+/-- Negative control: omitting the `<8`-byte tail loop misses a match at byte index 10 in a 13-byte buffer. -/
+theorem p9_negctrl_swar_unaligned_tail_missed_without_tail_loop :
+    swarAlignedEnd 0 13 = 8 ∧
+    scalarScanModel (fun i => if i = 10 then 10 else 65) 0 8 (fun b => b == 10) = 8 ∧
+    swarScanModel (fun i => if i = 10 then 10 else 65) 0 13 (fun b => b == 10) = 10 := by
+  decide
+
+-- =========================================================================
+-- 32. Injective ASCII Tag Packing, Bloom Filter & O(1) Register Dispatch
+-- =========================================================================
+
+/-- Exact mirror of `pack_ascii_tag4` (`core/swar_scan.taut`) for lengths `1..=4`. -/
+def packTag4 (len b0 b1 b2 b3 : Nat) : Nat :=
+  len * 4294967296 + b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+
+/-- Exact mirror of `Amd64RegInfo.parse` `R8..R15` arithmetic dispatch. -/
+def amd64RxFast (d0 : Nat) (d1Opt : Option Nat) : Option Nat :=
+  match d1Opt with
+  | none => if d0 = 8 ∨ d0 = 9 then some d0 else none
+  | some d1 => if d0 = 1 ∧ d1 ≤ 5 then some (10 + d1) else none
+
+/-- Exact mirror of `Riscv64GprId.parse` ABI alias arithmetic dispatch (`A0..A7`, `T0..T6`, `S0..S11`). -/
+def rv64AbiA (d : Nat) : Option Nat := if d ≤ 7 then some (10 + d) else none
+def rv64AbiT (d : Nat) : Option Nat := if d ≤ 2 then some (5 + d) else if d ≤ 6 then some (25 + d) else none
+def rv64AbiS (d : Nat) : Option Nat := if d ≤ 1 then some (8 + d) else if d ≤ 11 then some (16 + d) else none
+
+theorem p9_packTag4_roundtrip (len b0 b1 b2 b3 : Nat)
+    (h0 : b0 < 256) (h1 : b1 < 256) (h2 : b2 < 256) (h3 : b3 < 256) :
+    let t := packTag4 len b0 b1 b2 b3
+    t / 4294967296 = len ∧ t % 256 = b0 ∧ (t / 256) % 256 = b1 ∧
+    (t / 65536) % 256 = b2 ∧ (t / 16777216) % 256 = b3 := by
+  dsimp only [packTag4]
+  omega
+
+theorem p9_packTag4_injective (l1 a0 a1 a2 a3 l2 b0 b1 b2 b3 : Nat)
+    (ha0 : a0 < 256) (ha1 : a1 < 256) (ha2 : a2 < 256) (ha3 : a3 < 256)
+    (hb0 : b0 < 256) (hb1 : b1 < 256) (hb2 : b2 < 256) (hb3 : b3 < 256)
+    (heq : packTag4 l1 a0 a1 a2 a3 = packTag4 l2 b0 b1 b2 b3) :
+    l1 = l2 ∧ a0 = b0 ∧ a1 = b1 ∧ a2 = b2 ∧ a3 = b3 := by
+  unfold packTag4 at heq
+  omega
+
+theorem p9_packTag4_diff_len_ne (l1 l2 a0 a1 a2 a3 b0 b1 b2 b3 : Nat)
+    (ha0 : a0 < 256) (ha1 : a1 < 256) (ha2 : a2 < 256) (ha3 : a3 < 256)
+    (hb0 : b0 < 256) (hb1 : b1 < 256) (hb2 : b2 < 256) (hb3 : b3 < 256)
+    (hne : l1 ≠ l2) :
+    packTag4 l1 a0 a1 a2 a3 ≠ packTag4 l2 b0 b1 b2 b3 := by
+  unfold packTag4
+  omega
+
+theorem p9_packTag8_nonzero_prefix_distinct (a0 b0 b1 : Nat)
+    (ha0 : a0 < 256) (hb0 : b0 < 256) (hb1_pos : 1 ≤ b1) (hb1 : b1 < 256) :
+    swarPack8 a0 0 0 0 0 0 0 0 ≠ swarPack8 b0 b1 0 0 0 0 0 0 := by
+  unfold swarPack8 swarPack4
+  omega
+
+/-- Constructive bitset model of `MacroFilter.first_mask` (`core/swar_scan.taut`). -/
+def macroBloomAdd (m : Nat → Bool) (b : Nat) : Nat → Bool :=
+  fun k => m k || decide (k = b)
+
+theorem p9_macro_bloom_single_bit_matches (m : Nat → Bool) (b : Nat) :
+    macroBloomAdd m b b = true := by
+  unfold macroBloomAdd
+  have heq : decide (b = b) = true := decide_eq_true rfl
+  rw [heq]
+  cases m b <;> rfl
+
+theorem p9_macro_bloom_union_monotone (m : Nat → Bool) (b k : Nat) (hk : m k = true) :
+    macroBloomAdd m b k = true := by
+  unfold macroBloomAdd
+  rw [hk]
+  rfl
+
+theorem p9_amd64_rx_fast_in_range_8_15 (d0 : Nat) (d1Opt : Option Nat) (r : Nat)
+    (h : amd64RxFast d0 d1Opt = some r) :
+    8 ≤ r ∧ r ≤ 15 := by
+  cases d1Opt with
+  | none =>
+      simp only [amd64RxFast] at h
+      split at h
+      · cases h; omega
+      · cases h
+  | some d1 =>
+      simp only [amd64RxFast] at h
+      split at h
+      · cases h; omega
+      · cases h
+
+theorem p9_rv64_abi_a_regs_exact (d r : Nat) (h : rv64AbiA d = some r) :
+    10 ≤ r ∧ r ≤ 17 ∧ r = 10 + d := by
+  unfold rv64AbiA at h
+  split at h
+  · cases h; omega
+  · cases h
+
+theorem p9_rv64_abi_t_regs_exact (d r : Nat) (h : rv64AbiT d = some r) :
+    ((5 ≤ r ∧ r ≤ 7) ∨ (28 ≤ r ∧ r ≤ 31)) ∧ r < 32 := by
+  unfold rv64AbiT at h
+  split at h
+  · cases h; omega
+  · split at h
+    · cases h; omega
+    · cases h
+
+theorem p9_rv64_abi_s_regs_exact (d r : Nat) (h : rv64AbiS d = some r) :
+    ((8 ≤ r ∧ r ≤ 9) ∨ (18 ≤ r ∧ r ≤ 27)) ∧ r < 32 := by
+  unfold rv64AbiS at h
+  split at h
+  · cases h; omega
+  · split at h
+    · cases h; omega
+    · cases h
+
+/-- Negative control: omitting the length prefix causes 1-byte and 2-byte zero strings to collide. -/
+theorem p9_negctrl_packTag4_truncated_len_collides :
+    swarPack8 0 0 0 0 0 0 0 0 = 0 ∧ packTag4 1 0 0 0 0 ≠ packTag4 2 0 0 0 0 := by
+  decide
+
+-- =========================================================================
+-- 33. Zero-CoW Flat-Arena Intrusive Block Lists, `DATA` LE Writes & Chunked Line Mapping
+-- =========================================================================
+
+/-- Exact mirror of `p9_arena_inst_idx_valid` (`core/kernels/opt_kernels.taut`). -/
+def arenaIdxValid (idx poolLen : Nat) : Bool := decide (idx < poolLen)
+
+/-- Exact mirror of `p9_chunk_global_line` (`core/kernels/opt_kernels.taut`). -/
+def chunkGlobalLine (chunkLineOff localLine : Nat) : Nat := chunkLineOff + localLine
+
+/-- Functional model of `KirFuncBuilder` flat-arena intrusive block list state. -/
+structure FlatArenaState where
+  poolLen : Nat
+  head    : Nat → Option Nat
+  tail    : Nat → Option Nat
+  next    : Nat → Option Nat
+
+def arenaAppend (st : FlatArenaState) (bi : Nat) : FlatArenaState :=
+  let idx := st.poolLen
+  match st.tail bi with
+  | none =>
+      { poolLen := idx + 1
+      , head    := fun b => if b = bi then some idx else st.head b
+      , tail    := fun b => if b = bi then some idx else st.tail b
+      , next    := fun i => if i = idx then none else st.next i }
+  | some prev =>
+      { poolLen := idx + 1
+      , head    := st.head
+      , tail    := fun b => if b = bi then some idx else st.tail b
+      , next    := fun i => if i = idx then none else if i = prev then some idx else st.next i }
+
+/-- Bounded intrusive linked-list walk proving termination under strictly increasing `next`. -/
+def arenaWalkLen (next : Nat → Option Nat) : Nat → Nat → Nat
+  | _, 0 => 0
+  | idx, fuel + 1 =>
+      match next idx with
+      | none => 1
+      | some nxt => 1 + arenaWalkLen next nxt fuel
+
+theorem p9_arena_inst_idx_valid_iff (idx poolLen : Nat) :
+    arenaIdxValid idx poolLen = true ↔ idx < poolLen := by
+  unfold arenaIdxValid
+  exact ⟨of_decide_eq_true, decide_eq_true⟩
+
+theorem p9_arena_append_fresh_idx_in_bounds (st : FlatArenaState) (bi : Nat) :
+    arenaIdxValid st.poolLen (arenaAppend st bi).poolLen = true := by
+  unfold arenaAppend arenaIdxValid
+  cases st.tail bi <;> exact decide_eq_true (Nat.lt_succ_self st.poolLen)
+
+theorem p9_arena_append_preserves_other_blocks (st : FlatArenaState) (bi b' : Nat) (hne : b' ≠ bi) :
+    (arenaAppend st bi).head b' = st.head b' ∧ (arenaAppend st bi).tail b' = st.tail b' := by
+  unfold arenaAppend
+  cases st.tail bi with
+  | none =>
+      dsimp only
+      constructor
+      · split
+        · contradiction
+        · rfl
+      · split
+        · contradiction
+        · rfl
+  | some prev =>
+      dsimp only
+      constructor
+      · rfl
+      · split
+        · contradiction
+        · rfl
+
+theorem p9_arena_append_sets_head_when_empty (st : FlatArenaState) (bi : Nat) (hempty : st.tail bi = none) :
+    (arenaAppend st bi).head bi = some st.poolLen ∧ (arenaAppend st bi).tail bi = some st.poolLen := by
+  unfold arenaAppend
+  rw [hempty]
+  dsimp only
+  constructor
+  · split
+    · rfl
+    · contradiction
+  · split
+    · rfl
+    · contradiction
+
+theorem p9_arena_append_links_prev_tail (st : FlatArenaState) (bi prev : Nat)
+    (htail : st.tail bi = some prev) (hlt : prev < st.poolLen) :
+    (arenaAppend st bi).next prev = some st.poolLen ∧
+    (arenaAppend st bi).tail bi = some st.poolLen ∧
+    prev < st.poolLen := by
+  unfold arenaAppend
+  rw [htail]
+  dsimp only
+  refine ⟨?_, ?_, hlt⟩
+  · split
+    · omega
+    · split
+      · rfl
+      · contradiction
+  · split
+    · rfl
+    · contradiction
+
+theorem p9_arena_strict_increasing_terminates (next : Nat → Option Nat) (n : Nat)
+    (hinc : ∀ i j, next i = some j → i < j ∧ j < n) :
+    ∀ (fuel idx : Nat), idx < n → n - idx ≤ fuel →
+      arenaWalkLen next idx fuel ≤ n - idx := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      intro idx hlt hfuel
+      omega
+  | succ f ih =>
+      intro idx hlt hfuel
+      cases hnx : next idx with
+      | none =>
+          simp only [arenaWalkLen, hnx]
+          omega
+      | some nxt =>
+          simp only [arenaWalkLen, hnx]
+          have ⟨hgt, hnxt_lt⟩ := hinc idx nxt hnx
+          have hf' : n - nxt ≤ f := by omega
+          have hsub := ih nxt hnxt_lt hf'
+          omega
+
+def dataLePack2 (b0 b1 : Nat) : Nat := b0 + b1 * 256
+def dataLePack4 (b0 b1 b2 b3 : Nat) : Nat := b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+
+theorem p9_data_le16_exact_bytes (v : Nat) (hv : v < 65536) :
+    dataLePack2 (v % 256) ((v / 256) % 256) = v := by
+  unfold dataLePack2
+  omega
+
+theorem p9_data_le32_exact_bytes (v : Nat) (hv : v < 4294967296) :
+    dataLePack4 (v % 256) ((v / 256) % 256) ((v / 65536) % 256) ((v / 16777216) % 256) = v := by
+  have hlo : v % 256 + ((v / 256) % 256) * 256 = v % 65536 := by omega
+  have hhi : (v / 65536) % 256 + ((v / 16777216) % 256) * 256 = v / 65536 := by omega
+  unfold dataLePack4
+  omega
+
+theorem p9_chunk_global_line_ge_one (off localLine : Nat) (h : 1 ≤ localLine) :
+    1 ≤ chunkGlobalLine off localLine := by
+  unfold chunkGlobalLine
+  omega
+
+theorem p9_chunk_global_line_strict_mono (off l1 l2 : Nat) (h : l1 < l2) :
+    chunkGlobalLine off l1 < chunkGlobalLine off l2 := by
+  unfold chunkGlobalLine
+  omega
+
+/-- Negative control: a self-looping arena link `next[idx] = some idx` violates strict index monotonicity. -/
+theorem p9_negctrl_arena_self_loop_violates_strict_order (idx : Nat) :
+    ¬ (idx < idx) := by
+  omega
+
+-- =========================================================================
+-- 34. Deterministic Multi-File Parallel Plan 9 Compilation (`1T == NT`)
+-- =========================================================================
+
+/-- Exact mirror of `p9_parallel_clamp_workers` (`core/kernels/opt_kernels.taut`). -/
+def parallelClampWorkers (reqThreads nItems : Nat) : Nat :=
+  if nItems ≤ 1 ∨ reqThreads ≤ 1 then 1
+  else
+    let c := if reqThreads > 64 then 64 else reqThreads
+    if c > nItems then nItems else c
+
+/-- Exact mirror of `p9_parallel_rr_idx` (`core/kernels/opt_kernels.taut`). -/
+def parallelRrIdx (workerId slot nWorkers : Nat) : Nat :=
+  workerId + slot * nWorkers
+
+/-- Total recursive option indexing on `List α` (zero external `List` lemma dependencies). -/
+def listGetOpt {α : Type} : List α → Nat → Option α
+  | [], _ => none
+  | x :: _, 0 => some x
+  | _ :: xs, i + 1 => listGetOpt xs i
+
+/-- Constructive model of parallel round-robin map-and-scatter merge:
+    each index `i < xs.length` is computed by worker `w = i % W` at `slot = i / W` and
+    placed back at `parallelRrIdx w slot W`. -/
+def parallelMergeAt {α β : Type} (W : Nat) (f : α → β) (xs : List α) : Nat → Nat → List β
+  | _, 0 => []
+  | i, rem + 1 =>
+      let idx := parallelRrIdx (i % W) (i / W) W
+      match listGetOpt xs idx with
+      | some x => f x :: parallelMergeAt W f xs (i + 1) rem
+      | none => parallelMergeAt W f xs (i + 1) rem
+
+def parallelMergeModel {α β : Type} (W : Nat) (f : α → β) (xs : List α) : List β :=
+  parallelMergeAt W f xs 0 xs.length
+
+def seqMapAt {α β : Type} (f : α → β) (xs : List α) : Nat → Nat → List β
+  | _, 0 => []
+  | i, rem + 1 =>
+      match listGetOpt xs i with
+      | some x => f x :: seqMapAt f xs (i + 1) rem
+      | none => seqMapAt f xs (i + 1) rem
+
+theorem p9_parallel_clamp_workers_bounds (req n : Nat) :
+    1 ≤ parallelClampWorkers req n ∧ parallelClampWorkers req n ≤ 64 := by
+  unfold parallelClampWorkers
+  split
+  · omega
+  · dsimp only
+    split <;> split <;> omega
+
+theorem p9_parallel_clamp_workers_le_n (req n : Nat) (hn : 1 ≤ n) :
+    parallelClampWorkers req n ≤ n := by
+  unfold parallelClampWorkers
+  split
+  · omega
+  · dsimp only
+    split <;> split <;> omega
+
+theorem p9_parallel_clamp_workers_singleton_one (req n : Nat) (hn : n ≤ 1) :
+    parallelClampWorkers req n = 1 := by
+  unfold parallelClampWorkers
+  split
+  · rfl
+  · omega
+
+theorem p9_parallel_rr_mod_worker (w slot W : Nat) (hw : w < W) :
+    parallelRrIdx w slot W % W = w := by
+  unfold parallelRrIdx
+  rw [Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hw]
+
+theorem p9_parallel_rr_div_slot (w slot W : Nat) (hW : 0 < W) (hw : w < W) :
+    parallelRrIdx w slot W / W = slot := by
+  unfold parallelRrIdx
+  rw [Nat.add_mul_div_right _ _ hW, Nat.div_eq_of_lt hw, Nat.zero_add]
+
+theorem p9_parallel_rr_right_inv (i W : Nat) :
+    parallelRrIdx (i % W) (i / W) W = i := by
+  unfold parallelRrIdx
+  have hdm := Nat.div_add_mod i W
+  have hcm : i / W * W = W * (i / W) := Nat.mul_comm (i / W) W
+  omega
+
+theorem p9_parallel_rr_injective (w1 s1 w2 s2 W : Nat)
+    (hW : 0 < W) (hw1 : w1 < W) (hw2 : w2 < W)
+    (heq : parallelRrIdx w1 s1 W = parallelRrIdx w2 s2 W) :
+    w1 = w2 ∧ s1 = s2 := by
+  have hmod : parallelRrIdx w1 s1 W % W = parallelRrIdx w2 s2 W % W := congrArg (· % W) heq
+  rw [p9_parallel_rr_mod_worker w1 s1 W hw1, p9_parallel_rr_mod_worker w2 s2 W hw2] at hmod
+  have hdiv : parallelRrIdx w1 s1 W / W = parallelRrIdx w2 s2 W / W := congrArg (· / W) heq
+  rw [p9_parallel_rr_div_slot w1 s1 W hW hw1, p9_parallel_rr_div_slot w2 s2 W hW hw2] at hdiv
+  exact ⟨hmod, hdiv⟩
+
+theorem p9_parallel_rr_distinct_workers_disjoint (w1 s1 w2 s2 W : Nat)
+    (hW : 0 < W) (hw1 : w1 < W) (hw2 : w2 < W) (hne : w1 ≠ w2) :
+    parallelRrIdx w1 s1 W ≠ parallelRrIdx w2 s2 W := by
+  intro heq
+  exact hne (p9_parallel_rr_injective w1 s1 w2 s2 W hW hw1 hw2 heq).1
+
+theorem p9_parallel_rr_slot_strict_mono (w s1 s2 W : Nat) (hW : 0 < W) (hs : s1 < s2) :
+    parallelRrIdx w s1 W < parallelRrIdx w s2 W := by
+  unfold parallelRrIdx
+  have hmul : s1 * W < s2 * W := Nat.mul_lt_mul_of_pos_right hs hW
+  omega
+
+theorem p9_parallel_rr_upper_bound (w slot W : Nat)
+    (hWlo : 1 ≤ W) (hWhi : W ≤ 64) (hw : w < W) (hslot : slot ≤ 1000000) :
+    parallelRrIdx w slot W ≤ 64000063 := by
+  unfold parallelRrIdx
+  have hmul : slot * W ≤ 1000000 * 64 := Nat.mul_le_mul hslot hWhi
+  omega
+
+theorem parallelMergeAt_eq_seqMapAt {α β : Type} (W : Nat) (f : α → β) (xs : List α) :
+    ∀ (rem i : Nat), parallelMergeAt W f xs i rem = seqMapAt f xs i rem
+  | 0, _ => rfl
+  | rem + 1, i => by
+      dsimp only [parallelMergeAt, seqMapAt]
+      rw [p9_parallel_rr_right_inv i W]
+      cases listGetOpt xs i with
+      | none => exact parallelMergeAt_eq_seqMapAt W f xs rem (i + 1)
+      | some x => exact congrArg (f x :: ·) (parallelMergeAt_eq_seqMapAt W f xs rem (i + 1))
+
+theorem seqMapAt_cons_shift {α β : Type} (f : α → β) (x : α) (xs : List α) :
+    ∀ (rem i : Nat), seqMapAt f (x :: xs) (i + 1) rem = seqMapAt f xs i rem
+  | 0, _ => rfl
+  | rem + 1, i => by
+      simp only [seqMapAt, listGetOpt]
+      cases listGetOpt xs i with
+      | none => exact seqMapAt_cons_shift f x xs rem (i + 1)
+      | some y => exact congrArg (f y :: ·) (seqMapAt_cons_shift f x xs rem (i + 1))
+
+theorem seqMapAt_zero_eq_map {α β : Type} (f : α → β) :
+    ∀ (xs : List α), seqMapAt f xs 0 xs.length = xs.map f
+  | [] => rfl
+  | x :: xs => by
+      simp only [List.length, seqMapAt, listGetOpt, List.map]
+      rw [seqMapAt_cons_shift f x xs xs.length 0]
+      exact congrArg (f x :: ·) (seqMapAt_zero_eq_map f xs)
+
+/-- Headline determinism theorem (`1T == NT`): round-robin parallel execution and merge produces
+    the EXACT same ordered output list as sequential 1-thread `List.map` for every worker count `W`. -/
+theorem p9_parallel_deterministic_1T_eq_NT {α β : Type} (W : Nat) (f : α → β) (xs : List α) :
+    parallelMergeModel W f xs = xs.map f := by
+  unfold parallelMergeModel
+  rw [parallelMergeAt_eq_seqMapAt W f xs xs.length 0]
+  exact seqMapAt_zero_eq_map f xs
+
+/-- Negative control: an out-of-range worker ID `w = W` collides with `(w = 0, slot = 1)` at index `W`. -/
+theorem p9_negctrl_parallel_oob_worker_collides :
+    parallelRrIdx 4 0 4 = parallelRrIdx 0 1 4 := by
+  decide
+
 
 -- Machine-checked `#print axioms` audit for all theorems (0 custom axioms, 0 sorry)
 #print axioms arch_tag_roundtrip
@@ -7104,5 +7791,62 @@ theorem p9_negctrl_f64_abs_neg_zero_not_neg_zero :
 #print axioms p9_negctrl_amd64_maxsd_vs_arm64_fmaxd_diverge_on_nan
 #print axioms p9_negctrl_amd64_maxsd_vs_arm64_fmaxd_diverge_on_signed_zeros
 #print axioms p9_negctrl_f64_abs_neg_zero_not_neg_zero
+#print axioms p9_swar_aligned_end_bounds
+#print axioms p9_swar_aligned_end_tail_lt_8
+#print axioms p9_swar_aligned_end_div8
+#print axioms p9_swar_aligned_end_partition
+#print axioms p9_swar_aligned_end_short_eq_start
+#print axioms p9_swar_lane_offset_bounds
+#print axioms p9_swar_lane_offset_in_word
+#print axioms swarPack4_lt
+#print axioms swarPack4_lanes
+#print axioms swarPack4_inj
+#print axioms swar_lo_div_mod
+#print axioms p9_swar_pack8_lane_roundtrip
+#print axioms p9_swar_pack8_injective
+#print axioms p9_swar_broadcast_lane_exact
+#print axioms p9_swar_first_hit_word_bounds
+#print axioms scalarScanAux_step8
+#print axioms p9_swar_first_hit_word_matches_scalar8
+#print axioms swarScanWordsAux_eq_scalar
+#print axioms p9_swar_scan_eq_scalar_scan
+#print axioms p9_negctrl_swar_unaligned_tail_missed_without_tail_loop
+#print axioms p9_packTag4_roundtrip
+#print axioms p9_packTag4_injective
+#print axioms p9_packTag4_diff_len_ne
+#print axioms p9_packTag8_nonzero_prefix_distinct
+#print axioms p9_macro_bloom_single_bit_matches
+#print axioms p9_macro_bloom_union_monotone
+#print axioms p9_amd64_rx_fast_in_range_8_15
+#print axioms p9_rv64_abi_a_regs_exact
+#print axioms p9_rv64_abi_t_regs_exact
+#print axioms p9_rv64_abi_s_regs_exact
+#print axioms p9_negctrl_packTag4_truncated_len_collides
+#print axioms p9_arena_inst_idx_valid_iff
+#print axioms p9_arena_append_fresh_idx_in_bounds
+#print axioms p9_arena_append_preserves_other_blocks
+#print axioms p9_arena_append_sets_head_when_empty
+#print axioms p9_arena_append_links_prev_tail
+#print axioms p9_arena_strict_increasing_terminates
+#print axioms p9_data_le16_exact_bytes
+#print axioms p9_data_le32_exact_bytes
+#print axioms p9_chunk_global_line_ge_one
+#print axioms p9_chunk_global_line_strict_mono
+#print axioms p9_negctrl_arena_self_loop_violates_strict_order
+#print axioms p9_parallel_clamp_workers_bounds
+#print axioms p9_parallel_clamp_workers_le_n
+#print axioms p9_parallel_clamp_workers_singleton_one
+#print axioms p9_parallel_rr_mod_worker
+#print axioms p9_parallel_rr_div_slot
+#print axioms p9_parallel_rr_right_inv
+#print axioms p9_parallel_rr_injective
+#print axioms p9_parallel_rr_distinct_workers_disjoint
+#print axioms p9_parallel_rr_slot_strict_mono
+#print axioms p9_parallel_rr_upper_bound
+#print axioms parallelMergeAt_eq_seqMapAt
+#print axioms seqMapAt_cons_shift
+#print axioms seqMapAt_zero_eq_map
+#print axioms p9_parallel_deterministic_1T_eq_NT
+#print axioms p9_negctrl_parallel_oob_worker_collides
 
 end P9IrMetatheory

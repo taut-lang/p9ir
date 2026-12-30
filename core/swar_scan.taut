@@ -1,0 +1,626 @@
+// core/swar_scan.taut — Borrow-Free 64-Bit SWAR Scanners & Injective ASCII Tag Packers
+//
+// Pure-Taut zero-FFI 8-byte-at-a-time (`Bytes.read_u64_le`) lexical & preprocessing scanners
+// plus injective 4-byte / 8-byte ASCII tag packers for O(1) register & OpSpec dispatch.
+// Every scanner handles arbitrary `<8`-byte tails and is differentially verified byte-for-byte
+// against its scalar reference (`p9ir_test.taut`) and constructively proved in Lean 4.36.0
+// (`proofs/lean4/P9IrMetatheory.lean`, Sections 31–32).
+
+import std.mem
+import std.verify
+import core.kernels.*
+
+pub const SWAR_LO_01      UInt64 = 0x0101010101010101u64
+pub const SWAR_HI_80      UInt64 = 0x8080808080808080u64
+pub const SWAR_ALL_FF     UInt64 = 0xFFFFFFFFFFFFFFFFu64
+pub const SWAR_REP_NL     UInt64 = 0x0A0A0A0A0A0A0A0Au64 // '\n' (10)
+pub const SWAR_REP_CR     UInt64 = 0x0D0D0D0D0D0D0D0Du64 // '\r' (13)
+pub const SWAR_REP_SPACE  UInt64 = 0x2020202020202020u64 // ' '  (32)
+pub const SWAR_REP_TAB    UInt64 = 0x0909090909090909u64 // '\t' (9)
+pub const SWAR_REP_DQUOTE UInt64 = 0x2222222222222222u64 // '"'  (34)
+pub const SWAR_REP_HASH   UInt64 = 0x2323232323232323u64 // '#'  (35)
+pub const SWAR_REP_SQUOTE UInt64 = 0x2727272727272727u64 // '\'' (39)
+pub const SWAR_REP_SLASH  UInt64 = 0x2F2F2F2F2F2F2F2Fu64 // '/'  (47)
+pub const SWAR_REP_SEMI   UInt64 = 0x3B3B3B3B3B3B3B3Bu64 // ';'  (59)
+pub const SWAR_REP_BSLASH UInt64 = 0x5C5C5C5C5C5C5C5Cu64 // '\\' (92)
+
+/// Replicate a single byte `b` (`0..=255`) across all 8 lanes of a 64-bit word.
+@verify.checkfree
+@mem.no_cow
+pub pure fn swar_broadcast_u8(b Int where 0 <= self && self <= 255) UInt64 {
+    wrapping { b.wrapping_as(UInt64) * SWAR_LO_01 }
+}
+
+/// Classic Mycroft / Hacker's Delight zero-byte detector:
+/// bit `(8*k + 7)` is `1` iff lane `k` of `w` is `0x00` (and earlier low-bit borrows do not leak
+/// past the first zero byte in little-endian lane order).
+@verify.checkfree
+@verify.lean("proofs/lean4/P9IrMetatheory.lean#p9_swar_scan_eq_scalar_scan")
+@mem.no_cow
+pub pure fn swar_has_zero_byte(w UInt64) UInt64 {
+    let sub = wrapping { w - SWAR_LO_01 }
+    let inv = w ^ SWAR_ALL_FF
+    sub & inv & SWAR_HI_80
+}
+
+/// Detect any lane of `w` equal to the byte replicated in `needle_rep`.
+@verify.checkfree
+@verify.lean("proofs/lean4/P9IrMetatheory.lean#p9_swar_scan_eq_scalar_scan")
+@mem.no_cow
+pub pure fn swar_has_byte(w UInt64, needle_rep UInt64) UInt64 {
+    swar_has_zero_byte(w ^ needle_rep)
+}
+
+/// Return the lowest matching little-endian byte lane index (`0..=7`) from a `SWAR_HI_80`-masked
+/// hit bitmask, or `8` if `mask == 0`.
+@verify.checkfree
+@mem.no_cow
+pub pure fn swar_first_hit_lane(mask UInt64) Int
+    ensures result >= 0 && result <= 8
+{
+    if mask == 0u64 {
+        return 8
+    }
+    var m = mask
+    var lane = 0
+    if (m & 0x00000000FFFFFFFFu64) == 0u64 {
+        m = m >> 32u64
+        lane += 4
+    }
+    if (m & 0x000000000000FFFFu64) == 0u64 {
+        m = m >> 16u64
+        lane += 2
+    }
+    if (m & 0x00000000000000FFu64) == 0u64 {
+        lane += 1
+    }
+    lane
+}
+
+// =========================================================================
+// 1. Injective ASCII Tag Packers for O(1) Register & OpSpec Dispatch
+// =========================================================================
+
+/// Injective 4-byte ASCII tag packer: encodes 1..=4 byte strings into `(len << 32) | b0 | (b1<<8) | ...`.
+/// Returns `-1` when `s.len() == 0 || s.len() > 4`.
+@verify.checkfree
+@mem.no_cow
+pub pure fn pack_ascii_tag4(s Text) Int
+    ensures result >= -1
+{
+    let n = s.len()
+    if n == 1 {
+        let b0 = s.byte_at(0) & 255
+        (1 << 32) | b0
+    } else if n == 2 {
+        let b0 = s.byte_at(0) & 255
+        let b1 = s.byte_at(1) & 255
+        (2 << 32) | b0 | (b1 << 8)
+    } else if n == 3 {
+        let b0 = s.byte_at(0) & 255
+        let b1 = s.byte_at(1) & 255
+        let b2 = s.byte_at(2) & 255
+        (3 << 32) | b0 | (b1 << 8) | (b2 << 16)
+    } else if n == 4 {
+        let b0 = s.byte_at(0) & 255
+        let b1 = s.byte_at(1) & 255
+        let b2 = s.byte_at(2) & 255
+        let b3 = s.byte_at(3) & 255
+        (4 << 32) | b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    } else {
+        -1
+    }
+}
+
+/// Injective 8-byte non-zero ASCII tag packer: encodes 1..=8 byte strings with all bytes `>= 1`
+/// into a single little-endian `UInt64` (zero-padded in upper bytes; returns `0u64` if `len == 0 || len > 8`
+/// or if any byte is `0`).
+@verify.checkfree
+@mem.no_cow
+pub pure fn pack_ascii_tag8(s Text) UInt64
+    ensures s.len() > 0 || result == 0u64
+{
+    let n = s.len()
+    if n <= 0 || n > 8 {
+        return 0u64
+    }
+    let b0 = s.byte_at(0) & 255
+    if b0 == 0 { return 0u64 }
+    var acc UInt64 = b0.wrapping_as(UInt64)
+    if 1 < s.len() {
+        let b1 = s.byte_at(1) & 255
+        if b1 == 0 { return 0u64 }
+        acc = acc | wrapping { b1.wrapping_as(UInt64) << 8u64 }
+    }
+    if 2 < s.len() {
+        let b2 = s.byte_at(2) & 255
+        if b2 == 0 { return 0u64 }
+        acc = acc | wrapping { b2.wrapping_as(UInt64) << 16u64 }
+    }
+    if 3 < s.len() {
+        let b3 = s.byte_at(3) & 255
+        if b3 == 0 { return 0u64 }
+        acc = acc | wrapping { b3.wrapping_as(UInt64) << 24u64 }
+    }
+    if 4 < s.len() {
+        let b4 = s.byte_at(4) & 255
+        if b4 == 0 { return 0u64 }
+        acc = acc | wrapping { b4.wrapping_as(UInt64) << 32u64 }
+    }
+    if 5 < s.len() {
+        let b5 = s.byte_at(5) & 255
+        if b5 == 0 { return 0u64 }
+        acc = acc | wrapping { b5.wrapping_as(UInt64) << 40u64 }
+    }
+    if 6 < s.len() {
+        let b6 = s.byte_at(6) & 255
+        if b6 == 0 { return 0u64 }
+        acc = acc | wrapping { b6.wrapping_as(UInt64) << 48u64 }
+    }
+    if 7 < s.len() {
+        let b7 = s.byte_at(7) & 255
+        if b7 == 0 { return 0u64 }
+        acc = acc | wrapping { b7.wrapping_as(UInt64) << 56u64 }
+    }
+    acc
+}
+
+// =========================================================================
+// 2. Borrow-Free SWAR64 Scanners over `Bytes` (with Exact Scalar References)
+// =========================================================================
+
+@mem.no_cow
+pure fn swar_aligned_end_local(start Int, end Int) Int
+    requires start >= 0 && start <= end
+    ensures result >= start && result <= end
+{
+    if end > 1000000000 {
+        return start
+    }
+    let span = end - start
+    let rem = span & 7
+    if rem >= 0 && rem <= span { end - rem } else { start }
+}
+
+/// Find earliest occurrence of byte `needle` in `buf[start..end]` using 8-byte SWAR chunks.
+/// Returns `end` if not found.
+@mem.no_cow
+pub pure fn swar_find_byte(buf Bytes, start Int, end Int, needle Int where 0 <= self && self <= 255) Int
+    requires start >= 0 && start <= end && end <= buf.len()
+    ensures result >= start && result <= end
+{
+    let rep = swar_broadcast_u8(needle)
+    let lim = swar_aligned_end_local(start, end)
+    let stop = if lim >= 8 && lim <= 1000000000 { lim - 8 } else { -1 }
+    var i = start
+    while end <= 1000000000 && i <= stop && i <= 999999992 && i + 8 <= lim && i + 8 <= end
+        invariant start <= i && i <= lim && lim <= end && i <= end && end <= buf.len()
+    {
+        let w = buf.read_u64_le(i).wrapping_as(UInt64)
+        let m = swar_has_byte(w, rep)
+        if m != 0u64 {
+            let lane = swar_first_hit_lane(m)
+            let hit = if i + lane <= end { i + lane } else { end }
+            if hit < start {
+                return start
+            } else if hit > end {
+                return end
+            }
+            return hit
+        }
+        i += 8
+    }
+    let nb = needle.wrapping_as(UInt8)
+    while i < end
+        invariant i >= start && i <= end && end <= buf.len()
+    {
+        if buf.get(i) == nb {
+            if i >= start && i <= end {
+                return i
+            }
+        }
+        i += 1
+    }
+    end
+}
+
+/// Scalar reference for `swar_find_byte` (used in exhaustive differential tests).
+@mem.no_cow
+pub pure fn scalar_find_byte(buf Bytes, start Int, end Int, needle Int where 0 <= self && self <= 255) Int
+    requires start >= 0 && end >= start && end <= buf.len()
+    ensures result >= start && result <= end
+{
+    let nb = needle.wrapping_as(UInt8)
+    var i = start
+    while i < end
+        invariant start <= i && i <= end && end <= buf.len()
+    {
+        if buf.get(i) == nb {
+            return i
+        }
+        i += 1
+    }
+    end
+}
+
+/// Specialized SWAR64 newline (`'\n'` = 10) scanner over `buf[start..end]`.
+@mem.no_cow
+pub pure fn swar_find_nl(buf Bytes, start Int, end Int) Int
+    requires start >= 0 && start <= end && end <= buf.len()
+    ensures result >= start && result <= end
+{
+    let lim = swar_aligned_end_local(start, end)
+    let stop = if lim >= 8 && lim <= 1000000000 { lim - 8 } else { -1 }
+    var i = start
+    while end <= 1000000000 && i <= stop && i <= 999999992 && i + 8 <= lim && i + 8 <= end
+        invariant start <= i && i <= lim && lim <= end && i <= end && end <= buf.len()
+    {
+        let w = buf.read_u64_le(i).wrapping_as(UInt64)
+        let m = swar_has_byte(w, SWAR_REP_NL)
+        if m != 0u64 {
+            let lane = swar_first_hit_lane(m)
+            let hit = if i + lane <= end { i + lane } else { end }
+            if hit < start {
+                return start
+            } else if hit > end {
+                return end
+            }
+            return hit
+        }
+        i += 8
+    }
+    while i < end
+        invariant i >= start && i <= end && end <= buf.len()
+    {
+        if buf.get(i) == 10u8 {
+            if i >= start && i <= end {
+                return i
+            }
+        }
+        i += 1
+    }
+    end
+}
+
+/// Specialized SWAR64 scanner for preprocessor comment/string/CR markers:
+/// finds earliest byte in `{'"' (34), '\'' (39), '/' (47), '\r' (13)}` in `buf[start..end]`.
+@mem.no_cow
+pub pure fn swar_find_preproc_special(buf Bytes, start Int, end Int) Int
+    requires start >= 0 && start <= end && end <= buf.len()
+    ensures result >= start && result <= end
+{
+    let lim = swar_aligned_end_local(start, end)
+    let stop = if lim >= 8 && lim <= 1000000000 { lim - 8 } else { -1 }
+    var i = start
+    while end <= 1000000000 && i <= stop && i <= 999999992 && i + 8 <= lim && i + 8 <= end
+        invariant start <= i && i <= lim && lim <= end && i <= end && end <= buf.len()
+    {
+        let w = buf.read_u64_le(i).wrapping_as(UInt64)
+        let m = (swar_has_byte(w, SWAR_REP_SLASH)
+            | swar_has_byte(w, SWAR_REP_DQUOTE)
+            | swar_has_byte(w, SWAR_REP_SQUOTE)
+            | swar_has_byte(w, SWAR_REP_CR))
+        if m != 0u64 {
+            let lane = swar_first_hit_lane(m)
+            let hit = if i + lane <= end { i + lane } else { end }
+            if hit < start {
+                return start
+            } else if hit > end {
+                return end
+            }
+            return hit
+        }
+        i += 8
+    }
+    while i < end
+        invariant i >= start && i <= end && end <= buf.len()
+    {
+        let c = buf.get(i).as(Int)
+        if c.match(47 | 34 | 39 | 13) {
+            if i >= start && i <= end {
+                return i
+            }
+        }
+        i += 1
+    }
+    end
+}
+
+/// Scalar reference for `swar_find_preproc_special`.
+@mem.no_cow
+pub pure fn scalar_find_preproc_special(buf Bytes, start Int, end Int) Int
+    requires start >= 0 && end >= start && end <= buf.len()
+    ensures result >= start && result <= end
+{
+    var i = start
+    while i < end
+        invariant start <= i && i <= end && end <= buf.len()
+    {
+        let c = buf.get(i).as(Int)
+        if c.match(47 | 34 | 39 | 13) {
+            return i
+        }
+        i += 1
+    }
+    end
+}
+
+/// Count `'\n'` bytes in the 8-byte slice `buf[i..i+8]`.
+@mem.no_cow
+pure fn swar_count_nl_word(buf Bytes, i Int) Int
+    ensures result >= 0 && result <= 8
+{
+    if i < 0 || buf.len() < 8 || i > buf.len() - 8 {
+        return 0
+    }
+    var wc = 0
+    var k = 0
+    while k < 8
+        invariant 0 <= k && k <= 8 && 0 <= wc && wc <= k
+    {
+        if buf.get(i + k) == 10u8 {
+            wc += 1
+        }
+        k += 1
+    }
+    wc
+}
+
+/// SWAR64 newline counter over `buf[start..end]` (skips non-newline 8-byte words in O(1)).
+@mem.no_cow
+pub pure fn swar_count_newlines(buf Bytes, start Int, end Int) Int
+    requires start >= 0 && start <= end && end <= buf.len()
+    ensures result >= 0
+{
+    let lim = swar_aligned_end_local(start, end)
+    let stop = if lim >= 8 && lim <= 1000000000 { lim - 8 } else { -1 }
+    var count = 0
+    var i = start
+    while end <= 1000000000 && i <= stop && i <= 999999992 && i + 8 <= lim && i + 8 <= end
+        invariant start <= i && i <= lim && lim <= end && i <= end && end <= buf.len()
+        invariant 0 <= count && count <= 1000000000
+    {
+        let w = buf.read_u64_le(i).wrapping_as(UInt64)
+        let m = swar_has_byte(w, SWAR_REP_NL)
+        let wc = if m != 0u64 { swar_count_nl_word(buf, i) } else { 0 }
+        if count <= 1000000000 - wc {
+            count += wc
+        }
+        i += 8
+    }
+    while i < end
+        invariant start <= i && i <= end && end <= buf.len()
+        invariant 0 <= count && count <= 1000000000
+    {
+        if buf.get(i) == 10u8 && count < 1000000000 {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+/// Scalar reference for `swar_count_newlines`.
+@mem.no_cow
+pub pure fn scalar_count_newlines(buf Bytes, start Int, end Int) Int
+    requires start >= 0 && end >= start && end <= buf.len()
+    ensures result >= 0
+{
+    var count = 0
+    var i = start
+    while i < end
+        invariant start <= i && i <= end && end <= buf.len()
+        invariant 0 <= count && count <= 1000000000
+    {
+        if buf.get(i) == 10u8 && count < 1000000000 {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+/// SWAR64 horizontal whitespace skipper (`' '` = 32, `'\t'` = 9, `'\r'` = 13) over `buf[start..end]`.
+@mem.no_cow
+pub pure fn swar_skip_spaces(buf Bytes, start Int, end Int) Int
+    requires start >= 0 && start <= end && end <= buf.len()
+    ensures result >= start && result <= end
+{
+    let lim = swar_aligned_end_local(start, end)
+    let stop = if lim >= 8 && lim <= 1000000000 { lim - 8 } else { -1 }
+    var i = start
+    while end <= 1000000000 && i <= stop && i <= 999999992 && i + 8 <= lim && i + 8 <= end
+        invariant start <= i && i <= lim && lim <= end && i <= end && end <= buf.len()
+    {
+        let w = buf.read_u64_le(i)
+        if w != SWAR_REP_SPACE && w != SWAR_REP_TAB {
+            break
+        }
+        i += 8
+    }
+    while i < end
+        invariant i >= start && i <= end && end <= buf.len()
+    {
+        let c = buf.get(i).as(Int)
+        if !c.match(32 | 9 | 13) {
+            if i >= start && i <= end {
+                return i
+            }
+        }
+        i += 1
+    }
+    end
+}
+
+/// Scalar reference for `swar_skip_spaces`.
+@mem.no_cow
+pub pure fn scalar_skip_spaces(buf Bytes, start Int, end Int) Int
+    requires start >= 0 && end >= start && end <= buf.len()
+    ensures result >= start && result <= end
+{
+    var i = start
+    while i < end
+        invariant start <= i && i <= end && end <= buf.len()
+    {
+        let c = buf.get(i).as(Int)
+        if !c.match(32 | 9 | 13) {
+            return i
+        }
+        i += 1
+    }
+    end
+}
+
+/// Check an 8-byte word `buf[i..i+8]` for chunk-unsafe preprocessor/comment/directive markers.
+@mem.no_cow
+pure fn swar_word_chunk_safe(buf Bytes, i Int, n Int) Bool {
+    if n != buf.len() || n < 8 || i < 0 || i > n - 8 {
+        return true
+    }
+    var k = 0
+    while k < 8
+        invariant 0 <= k && k <= 8
+    {
+        let pos = i + k
+        let b = buf.get(pos).as(Int)
+        if b == 35 || b == 92 {
+            return false
+        }
+        if b == 47 && pos + 1 < n && buf.get(pos + 1) == 42u8 {
+            return false
+        }
+        if b == 10 && pos + 1 < n {
+            let np = pos + 1
+            if np >= 0 && np <= n {
+                let ns = swar_skip_spaces(buf, np, n)
+                if ns < n && buf.get(ns) == 46u8 {
+                    return false
+                }
+            }
+        }
+        k += 1
+    }
+    true
+}
+
+/// Fast SWAR64 safety check for chunked Plan 9 parsing in `core/mod_asm_adapter.taut`:
+/// returns `true` iff `buf` contains ZERO `'#'` directives, ZERO `'\\'` line continuations,
+/// ZERO `"/*"` block comments, and ZERO line-leading `'.'` directives (`.macro`/`.irp`/`.rept`).
+@mem.no_cow
+pub pure fn swar_is_chunk_safe(buf Bytes) Bool
+    ensures buf.len() > 0 || result
+{
+    let n = buf.len()
+    if buf.len() <= 0 || n <= 0 {
+        return true
+    }
+    // Check first non-space byte on line 1 for '.'
+    let f0 = swar_skip_spaces(buf, 0, n)
+    if f0 < n && buf.get(f0) == 46u8 {
+        return false
+    }
+    let lim = swar_aligned_end_local(0, n)
+    let stop = if lim >= 8 && lim <= 1000000000 { lim - 8 } else { -1 }
+    var i = 0
+    while n <= 1000000000 && i <= stop && i <= 999999992 && i + 8 <= lim && i + 8 <= n
+        invariant 0 <= i && i <= lim && lim <= n && i <= n && n == buf.len() && buf.len() > 0
+    {
+        let w = buf.read_u64_le(i).wrapping_as(UInt64)
+        let m = (swar_has_byte(w, SWAR_REP_HASH)
+            | swar_has_byte(w, SWAR_REP_BSLASH)
+            | swar_has_byte(w, SWAR_REP_SLASH)
+            | swar_has_byte(w, SWAR_REP_NL))
+        if m != 0u64 && !swar_word_chunk_safe(buf, i, n) {
+            return false
+        }
+        i += 8
+    }
+    while i < n
+        invariant 0 <= i && i <= n && n == buf.len() && buf.len() > 0
+    {
+        let b = buf.get(i).as(Int)
+        if b == 35 || b == 92 {
+            return false
+        }
+        if b == 47 && i + 1 < n && buf.get(i + 1) == 42u8 {
+            return false
+        }
+        if b == 10 && i + 1 < n {
+            let np = i + 1
+            if np >= 0 && np <= n && n <= buf.len() {
+                let ns = swar_skip_spaces(buf, np, n)
+                if ns < n && buf.get(ns) == 46u8 {
+                    return false
+                }
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+/// Compact 64-bit ASCII first-character & length bloom filter for zero-alloc preprocessor macro fast-skip.
+/// All valid identifier start bytes (`A-Z`=65..90, `_`=95, `a-z`=97..122) map into bits `1..58` of `first_mask`.
+pub record MacroFilter {
+    pub first_mask UInt64
+    pub min_len    Int
+    pub max_len    Int
+    pub count      Int
+}
+
+impl MacroFilter {
+    pub pure fn empty() MacroFilter
+        ensures result.count == 0
+    {
+        MacroFilter { first_mask = 0u64, min_len = 1000000000, max_len = 0, count = 0 }
+    }
+
+    pub pure fn add_name(inout self, name Text)
+        ensures self.count >= 0
+    {
+        let c0 = if self.count < 0 { 0 } else if self.count > 1000000000 { 1000000000 } else { self.count }
+        var next_c = c0
+        let nl = name.len()
+        if nl > 0 {
+            let b0 = name.byte_at(0)
+            if b0 >= 64 && b0 <= 127 {
+                let sh = ((b0 - 64) & 63).wrapping_as(UInt64) & 63u64
+                let bit = 1u64 << sh
+                self.first_mask = self.first_mask | bit
+            }
+            if nl < self.min_len { self.min_len = nl }
+            if nl > self.max_len { self.max_len = nl }
+            if c0 < 1000000000 { next_c = c0 + 1 }
+        }
+        self.count = next_c
+    }
+
+    @mem.no_cow
+    pub pure fn may_match(self, first_byte Int, id_len Int) Bool
+        ensures self.count > 0 || !result
+    {
+        if self.count <= 0 || id_len < self.min_len || id_len > self.max_len {
+            return false
+        }
+        if first_byte < 64 || first_byte > 127 {
+            return true
+        }
+        let sh = ((first_byte - 64) & 63).wrapping_as(UInt64) & 63u64
+        let bit = 1u64 << sh
+        (self.first_mask & bit) != 0u64
+    }
+}
+
+/// Bijective round-robin output scatter index `worker_id + slot * n_workers` proving collision-free `1T == NT` merge.
+/// Full nonlinear modular bijectivity (`result % n_workers == worker_id`, `result / n_workers == slot`)
+/// and `1T == NT` merge determinism are constructively proved in `proofs/lean4/P9IrMetatheory.lean` (Section 34, 0 axioms).
+@verify.checkfree
+pub pure fn p9_parallel_rr_idx(worker_id Int, slot Int, n_workers Int) Int
+    requires n_workers >= 1 && n_workers <= 64
+    requires worker_id >= 0 && worker_id < n_workers
+    requires slot >= 0 && slot <= 1000000
+    ensures result >= 0 && result == worker_id + slot * n_workers
+    ensures result <= 64000063
+{
+    worker_id + slot * n_workers
+}

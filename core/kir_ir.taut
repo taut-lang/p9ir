@@ -449,104 +449,279 @@ impl KirInst {
     pure fn render_text(self, tb text.TextBuilder) {
         match self.kind {
             KirInstKind.ConstInt => {
-                tb.push(f"    %v{self.dst.raw()} = const.{self.ty.kir_name()} {self.imm}\n")
+                tb.push("    %v")
+                tb.push_int(self.dst.raw())
+                tb.push(" = const.")
+                tb.push(self.ty.kir_name())
+                tb.push(" ")
+                tb.push_int(self.imm)
+                tb.push("\n")
             }
             KirInstKind.SymAddr => {
-                tb.push(f"    %v{self.dst.raw()} = sym_addr.ptr<as0> @{self.sym}\n")
+                tb.push("    %v")
+                tb.push_int(self.dst.raw())
+                tb.push(" = sym_addr.ptr<as0> @")
+                tb.push(self.sym)
+                tb.push("\n")
             }
             KirInstKind.Bitcast => {
-                tb.push(f"    %v{self.dst.raw()} = bitcast.{self.ty.kir_name()} %v{self.a0.raw()}\n")
+                tb.push("    %v")
+                tb.push_int(self.dst.raw())
+                tb.push(" = bitcast.")
+                tb.push(self.ty.kir_name())
+                tb.push(" %v")
+                tb.push_int(self.a0.raw())
+                tb.push("\n")
             }
             KirInstKind.Zext => {
-                tb.push(f"    %v{self.dst.raw()} = zext.{self.ty.kir_name()} %v{self.a0.raw()}\n")
+                tb.push("    %v")
+                tb.push_int(self.dst.raw())
+                tb.push(" = zext.")
+                tb.push(self.ty.kir_name())
+                tb.push(" %v")
+                tb.push_int(self.a0.raw())
+                tb.push("\n")
             }
             KirInstKind.Sext => {
-                tb.push(f"    %v{self.dst.raw()} = sext.{self.ty.kir_name()} %v{self.a0.raw()}\n")
+                tb.push("    %v")
+                tb.push_int(self.dst.raw())
+                tb.push(" = sext.")
+                tb.push(self.ty.kir_name())
+                tb.push(" %v")
+                tb.push_int(self.a0.raw())
+                tb.push("\n")
             }
             KirInstKind.Trunc => {
-                tb.push(f"    %v{self.dst.raw()} = trunc.{self.ty.kir_name()} %v{self.a0.raw()}\n")
+                tb.push("    %v")
+                tb.push_int(self.dst.raw())
+                tb.push(" = trunc.")
+                tb.push(self.ty.kir_name())
+                tb.push(" %v")
+                tb.push_int(self.a0.raw())
+                tb.push("\n")
             }
             KirInstKind.Sitofp => {
-                tb.push(f"    %v{self.dst.raw()} = sitofp.{self.ty.kir_name()} %v{self.a0.raw()}\n")
+                tb.push("    %v")
+                tb.push_int(self.dst.raw())
+                tb.push(" = sitofp.")
+                tb.push(self.ty.kir_name())
+                tb.push(" %v")
+                tb.push_int(self.a0.raw())
+                tb.push("\n")
             }
             KirInstKind.Uitofp => {
-                tb.push(f"    %v{self.dst.raw()} = uitofp.{self.ty.kir_name()} %v{self.a0.raw()}\n")
+                tb.push("    %v")
+                tb.push_int(self.dst.raw())
+                tb.push(" = uitofp.")
+                tb.push(self.ty.kir_name())
+                tb.push(" %v")
+                tb.push_int(self.a0.raw())
+                tb.push("\n")
             }
             KirInstKind.Fptosi => {
-                tb.push(f"    %v{self.dst.raw()} = fptosi.{self.ty.kir_name()} %v{self.a0.raw()}\n")
+                tb.push("    %v")
+                tb.push_int(self.dst.raw())
+                tb.push(" = fptosi.")
+                tb.push(self.ty.kir_name())
+                tb.push(" %v")
+                tb.push_int(self.a0.raw())
+                tb.push("\n")
             }
             KirInstKind.Fptoui => {
-                tb.push(f"    %v{self.dst.raw()} = fptoui.{self.ty.kir_name()} %v{self.a0.raw()}\n")
+                tb.push("    %v")
+                tb.push_int(self.dst.raw())
+                tb.push(" = fptoui.")
+                tb.push(self.ty.kir_name())
+                tb.push(" %v")
+                tb.push_int(self.a0.raw())
+                tb.push("\n")
             }
             KirInstKind.Fext => {
-                tb.push(f"    %v{self.dst.raw()} = fext.{self.ty.kir_name()} %v{self.a0.raw()}\n")
+                tb.push("    %v")
+                tb.push_int(self.dst.raw())
+                tb.push(" = fext.")
+                tb.push(self.ty.kir_name())
+                tb.push(" %v")
+                tb.push_int(self.a0.raw())
+                tb.push("\n")
             }
             KirInstKind.Ftrunc => {
-                tb.push(f"    %v{self.dst.raw()} = ftrunc.{self.ty.kir_name()} %v{self.a0.raw()}\n")
+                tb.push("    %v")
+                tb.push_int(self.dst.raw())
+                tb.push(" = ftrunc.")
+                tb.push(self.ty.kir_name())
+                tb.push(" %v")
+                tb.push_int(self.a0.raw())
+                tb.push("\n")
             }
             KirInstKind.NegWrap => {
-                tb.push(f"    %v{self.dst.raw()} = neg.wrap.{self.ty.kir_name()} %v{self.a0.raw()}\n")
+                tb.push("    %v")
+                tb.push_int(self.dst.raw())
+                tb.push(" = neg.wrap.")
+                tb.push(self.ty.kir_name())
+                tb.push(" %v")
+                tb.push_int(self.a0.raw())
+                tb.push("\n")
             }
             KirInstKind.Fneg => {
-                tb.push(f"    %v{self.dst.raw()} = fneg.{self.ty.kir_name()} %v{self.a0.raw()}\n")
+                tb.push("    %v")
+                tb.push_int(self.dst.raw())
+                tb.push(" = fneg.")
+                tb.push(self.ty.kir_name())
+                tb.push(" %v")
+                tb.push_int(self.a0.raw())
+                tb.push("\n")
             }
             KirInstKind.BinOp => {
-                tb.push(
-                    f"    %v{self.dst.raw()} = {self.bin_op.kir_name()}.{self.ty.kir_name()} %v{self.a0.raw()}, %v{self.a1.raw()}\n"
-                )
+                tb.push("    %v")
+                tb.push_int(self.dst.raw())
+                tb.push(" = ")
+                tb.push(self.bin_op.kir_name())
+                tb.push(".")
+                tb.push(self.ty.kir_name())
+                tb.push(" %v")
+                tb.push_int(self.a0.raw())
+                tb.push(", %v")
+                tb.push_int(self.a1.raw())
+                tb.push("\n")
             }
             KirInstKind.Icmp => {
-                tb.push(f"    %v{self.dst.raw()} = icmp.{self.icmp_pred.kir_name()}.i1 %v{self.a0.raw()}, %v{self.a1.raw()}\n")
+                tb.push("    %v")
+                tb.push_int(self.dst.raw())
+                tb.push(" = icmp.")
+                tb.push(self.icmp_pred.kir_name())
+                tb.push(".i1 %v")
+                tb.push_int(self.a0.raw())
+                tb.push(", %v")
+                tb.push_int(self.a1.raw())
+                tb.push("\n")
             }
             KirInstKind.Fcmp => {
-                tb.push(f"    %v{self.dst.raw()} = fcmp.{self.fcmp_pred.kir_name()}.i1 %v{self.a0.raw()}, %v{self.a1.raw()}\n")
+                tb.push("    %v")
+                tb.push_int(self.dst.raw())
+                tb.push(" = fcmp.")
+                tb.push(self.fcmp_pred.kir_name())
+                tb.push(".i1 %v")
+                tb.push_int(self.a0.raw())
+                tb.push(", %v")
+                tb.push_int(self.a1.raw())
+                tb.push("\n")
             }
             KirInstKind.Select => {
-                tb.push(
-                    f"    %v{self.dst.raw()} = select.{self.ty.kir_name()} %v{self.a0.raw()}, %v{self.a1.raw()}, %v{self.a2.raw()}\n"
-                )
+                tb.push("    %v")
+                tb.push_int(self.dst.raw())
+                tb.push(" = select.")
+                tb.push(self.ty.kir_name())
+                tb.push(" %v")
+                tb.push_int(self.a0.raw())
+                tb.push(", %v")
+                tb.push_int(self.a1.raw())
+                tb.push(", %v")
+                tb.push_int(self.a2.raw())
+                tb.push("\n")
             }
             KirInstKind.Load => {
-                tb.push(f"    %v{self.dst.raw()} = load.{self.ty.kir_name()} %v{self.a0.raw()}, align {self.imm}\n")
+                tb.push("    %v")
+                tb.push_int(self.dst.raw())
+                tb.push(" = load.")
+                tb.push(self.ty.kir_name())
+                tb.push(" %v")
+                tb.push_int(self.a0.raw())
+                tb.push(", align ")
+                tb.push_int(self.imm)
+                tb.push("\n")
             }
             KirInstKind.Store => {
-                tb.push(f"    store %v{self.a0.raw()}, %v{self.a1.raw()}, align {self.imm}\n")
+                tb.push("    store %v")
+                tb.push_int(self.a0.raw())
+                tb.push(", %v")
+                tb.push_int(self.a1.raw())
+                tb.push(", align ")
+                tb.push_int(self.imm)
+                tb.push("\n")
             }
             KirInstKind.PtrAdd => {
-                tb.push(f"    %v{self.dst.raw()} = ptr_add.ptr<as0> %v{self.a0.raw()}, %v{self.a1.raw()}\n")
+                tb.push("    %v")
+                tb.push_int(self.dst.raw())
+                tb.push(" = ptr_add.ptr<as0> %v")
+                tb.push_int(self.a0.raw())
+                tb.push(", %v")
+                tb.push_int(self.a1.raw())
+                tb.push("\n")
             }
             KirInstKind.AtomicLoad => {
-                tb.push(
-                    f"    %v{self.dst.raw()} = atomic_load.{self.mem_ord.kir_name()}.{self.ty.kir_name()} %v{self.a0.raw()}\n"
-                )
+                tb.push("    %v")
+                tb.push_int(self.dst.raw())
+                tb.push(" = atomic_load.")
+                tb.push(self.mem_ord.kir_name())
+                tb.push(".")
+                tb.push(self.ty.kir_name())
+                tb.push(" %v")
+                tb.push_int(self.a0.raw())
+                tb.push("\n")
             }
             KirInstKind.AtomicStore => {
-                tb.push(
-                    f"    atomic_store.{self.mem_ord.kir_name()}.{self.ty.kir_name()} %v{self.a0.raw()}, %v{self.a1.raw()}\n"
-                )
+                tb.push("    atomic_store.")
+                tb.push(self.mem_ord.kir_name())
+                tb.push(".")
+                tb.push(self.ty.kir_name())
+                tb.push(" %v")
+                tb.push_int(self.a0.raw())
+                tb.push(", %v")
+                tb.push_int(self.a1.raw())
+                tb.push("\n")
             }
             KirInstKind.AtomicRmw => {
-                tb.push(
-                    f"    %v{self.dst.raw()} = {self.rmw_op.kir_name()}.{self.mem_ord.kir_name()}.{self.ty.kir_name()} %v{self.a0.raw()}, %v{self.a1.raw()}\n"
-                )
+                tb.push("    %v")
+                tb.push_int(self.dst.raw())
+                tb.push(" = ")
+                tb.push(self.rmw_op.kir_name())
+                tb.push(".")
+                tb.push(self.mem_ord.kir_name())
+                tb.push(".")
+                tb.push(self.ty.kir_name())
+                tb.push(" %v")
+                tb.push_int(self.a0.raw())
+                tb.push(", %v")
+                tb.push_int(self.a1.raw())
+                tb.push("\n")
             }
             KirInstKind.AtomicCas => {
-                tb.push(
-                    f"    %v{self.dst.raw()} = atomic_cas.{self.mem_ord.kir_name()}.{self.ty.kir_name()} %v{self.a0.raw()}, %v{self.a1.raw()}, %v{self.a2.raw()}\n"
-                )
+                tb.push("    %v")
+                tb.push_int(self.dst.raw())
+                tb.push(" = atomic_cas.")
+                tb.push(self.mem_ord.kir_name())
+                tb.push(".")
+                tb.push(self.ty.kir_name())
+                tb.push(" %v")
+                tb.push_int(self.a0.raw())
+                tb.push(", %v")
+                tb.push_int(self.a1.raw())
+                tb.push(", %v")
+                tb.push_int(self.a2.raw())
+                tb.push("\n")
             }
             KirInstKind.Intrin => {
                 if self.ty == KirTy.Void {
-                    tb.push(f"    intrin.{self.intrin_op.kir_name()}")
+                    tb.push("    intrin.")
+                    tb.push(self.intrin_op.kir_name())
                 } else {
-                    tb.push(f"    %v{self.dst.raw()} = intrin.{self.intrin_op.kir_name()}.{self.ty.kir_name()}")
+                    tb.push("    %v")
+                    tb.push_int(self.dst.raw())
+                    tb.push(" = intrin.")
+                    tb.push(self.intrin_op.kir_name())
+                    tb.push(".")
+                    tb.push(self.ty.kir_name())
                 }
                 if self.args.len() > 0 {
                     tb.push(" ")
                     var i = 0
-                    while i < self.args.len() {
+                    while i < self.args.len()
+                        invariant 0 <= i && i <= self.args.len()
+                    {
                         if i > 0 { tb.push(", ") }
-                        tb.push(f"%v{self.args[i].raw()}")
+                        tb.push("%v")
+                        tb.push_int(self.args[i].raw())
                         i += 1
                     }
                 }
@@ -554,28 +729,50 @@ impl KirInst {
             }
             KirInstKind.Call => {
                 if self.ty == KirTy.Void {
-                    tb.push(f"    call.void @{self.sym}(")
+                    tb.push("    call.void @")
+                    tb.push(self.sym)
+                    tb.push("(")
                 } else {
-                    tb.push(f"    %v{self.dst.raw()} = call.{self.ty.kir_name()} @{self.sym}(")
+                    tb.push("    %v")
+                    tb.push_int(self.dst.raw())
+                    tb.push(" = call.")
+                    tb.push(self.ty.kir_name())
+                    tb.push(" @")
+                    tb.push(self.sym)
+                    tb.push("(")
                 }
                 var i = 0
-                while i < self.args.len() {
+                while i < self.args.len()
+                    invariant 0 <= i && i <= self.args.len()
+                {
                     if i > 0 { tb.push(", ") }
-                    tb.push(f"%v{self.args[i].raw()}")
+                    tb.push("%v")
+                    tb.push_int(self.args[i].raw())
                     i += 1
                 }
                 tb.push(")\n")
             }
             KirInstKind.CallIndirect => {
                 if self.ty == KirTy.Void {
-                    tb.push(f"    call_indirect.void %v{self.a0.raw()}(")
+                    tb.push("    call_indirect.void %v")
+                    tb.push_int(self.a0.raw())
+                    tb.push("(")
                 } else {
-                    tb.push(f"    %v{self.dst.raw()} = call_indirect.{self.ty.kir_name()} %v{self.a0.raw()}(")
+                    tb.push("    %v")
+                    tb.push_int(self.dst.raw())
+                    tb.push(" = call_indirect.")
+                    tb.push(self.ty.kir_name())
+                    tb.push(" %v")
+                    tb.push_int(self.a0.raw())
+                    tb.push("(")
                 }
                 var i = 0
-                while i < self.args.len() {
+                while i < self.args.len()
+                    invariant 0 <= i && i <= self.args.len()
+                {
                     if i > 0 { tb.push(", ") }
-                    tb.push(f"%v{self.args[i].raw()}")
+                    tb.push("%v")
+                    tb.push_int(self.args[i].raw())
                     i += 1
                 }
                 tb.push(")\n")
@@ -618,10 +815,18 @@ impl KirTerm {
                 }
             }
             KirTermKind.Jmp => {
-                tb.push(f"    jmp bb{self.bb0.raw()}()\n")
+                tb.push("    jmp bb")
+                tb.push_int(self.bb0.raw())
+                tb.push("()\n")
             }
             KirTermKind.Br => {
-                tb.push(f"    br %v{self.cond.raw()}, bb{self.bb0.raw()}(), bb{self.bb1.raw()}()\n")
+                tb.push("    br %v")
+                tb.push_int(self.cond.raw())
+                tb.push(", bb")
+                tb.push_int(self.bb0.raw())
+                tb.push("(), bb")
+                tb.push_int(self.bb1.raw())
+                tb.push("()\n")
             }
             KirTermKind.Ret => {
                 if self.args.len() == 0 {
@@ -629,26 +834,36 @@ impl KirTerm {
                 } else {
                     tb.push("    ret ")
                     var i = 0
-                    while i < self.args.len() {
+                    while i < self.args.len()
+                        invariant 0 <= i && i <= self.args.len()
+                    {
                         if i > 0 { tb.push(", ") }
-                        tb.push(f"%v{self.args[i].raw()}")
+                        tb.push("%v")
+                        tb.push_int(self.args[i].raw())
                         i += 1
                     }
                     tb.push("\n")
                 }
             }
             KirTermKind.Tailcall => {
-                tb.push(f"    tailcall @{self.sym}(")
+                tb.push("    tailcall @")
+                tb.push(self.sym)
+                tb.push("(")
                 var i = 0
-                while i < self.args.len() {
+                while i < self.args.len()
+                    invariant 0 <= i && i <= self.args.len()
+                {
                     if i > 0 { tb.push(", ") }
-                    tb.push(f"%v{self.args[i].raw()}")
+                    tb.push("%v")
+                    tb.push_int(self.args[i].raw())
                     i += 1
                 }
                 tb.push(")\n")
             }
             KirTermKind.Trap => {
-                tb.push(f"    trap {self.code}\n")
+                tb.push("    trap ")
+                tb.push_int(self.code)
+                tb.push("\n")
             }
         }
     }
@@ -657,7 +872,6 @@ impl KirTerm {
 pub record KirBlock {
     pub id    KirBlockId
     pub label Text
-    pub insts List[KirInst]
     pub term  KirTerm
     pub succs List[KirBlockId]
 }

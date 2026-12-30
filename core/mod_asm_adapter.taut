@@ -4,6 +4,7 @@
 
 import std.verify
 import kova.asm_parse as kasm
+import core.kernels.*
 
 impl Arch {
     @deny(wildcard_match)
@@ -195,8 +196,226 @@ pub pure fn is_likely_reg_name(s Text) Bool
     ok_w
 }
 
+pure fn line_may_be_prefix_only(buf Bytes, st Int, end Int) Bool
+    requires 0 <= st && st <= end && end <= buf.len()
+{
+    let p = swar_skip_spaces(buf, st, end)
+    if p >= end {
+        return false
+    }
+    let b0 = buf.get(p).as(Int)
+    // Conservative check: lines starting with 'L'/'l' (`LOCK`) or 'R'/'r' (`REP*`) are kept with next line.
+    if b0.match(76 | 108 | 82 | 114) {
+        let rem = end - p
+        if rem >= 3 {
+            let b1 = buf.get(p + 1).as(Int)
+            let b2 = buf.get(p + 2).as(Int)
+            if (b0 == 76 || b0 == 108) && (b1 == 79 || b1 == 111) && (b2 == 67 || b2 == 99) {
+                return true
+            }
+            if (b0 == 82 || b0 == 114) && (b1 == 69 || b1 == 101) && (b2 == 80 || b2 == 112) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pure fn safe_global_line(chunk_line_off Int, raw_line Int) LineNo {
+    let off_c = if chunk_line_off >= 0 && chunk_line_off <= 1000000000 { chunk_line_off } else { 0 }
+    let loc_c = if raw_line >= 1 && raw_line <= 1000000000 { raw_line } else { 1 }
+    LineNo.from(p9_chunk_global_line(off_c, loc_c))
+}
+
+pure fn safe_text_flags(raw Int) TextFlagMask {
+    if raw >= 0 { TextFlagMask.from(raw) } else { TextFlagMask.empty() }
+}
+
+record ChunkParseState {
+    out              AsmFile
+    has_cur          Bool
+    cur_td           TextDecl
+    skip_entry_label Bool
+}
+
+@deny(wildcard_match)
+@verify.lean("proofs/lean4/P9IrMetatheory.lean#p9_chunk_global_line_ge_one")
+pure fn parse_plan9_chunk_into(
+    file Text,
+    chunk_src Text,
+    arch Arch,
+    karch kasm.AsmArch,
+    chunk_line_off Int,
+    init_st ChunkParseState
+) Result[ChunkParseState, P9Error] {
+    var st = init_st
+    // Pass SVE vector/predicate length constants (`VL=16`, `PL=2`) alongside Plan 9 textflags
+    let m = match kasm.parse_plan9_raw_module(chunk_src, karch, [("VL", "16"), ("PL", "2")]) {
+        Ok(v) => v
+        Err(e) => return Err(P9Error.parse(file, LineNo.first(), e))
+    }
+
+    var di = 0
+    while di < m.p9_datas.len()
+        invariant 0 <= di && di <= m.p9_datas.len()
+    {
+        let d = m.p9_datas[di]
+        let doff = if d.offset >= 0 { d.offset } else { 0 }
+        st.out.datas.push(DataDecl {
+                raw_sym = d.raw_sym,
+                is_local = d.is_local,
+                offset = DataOff.from(doff),
+                width = d.width,
+                val_kind = adapt_data_val_kind(d.val_kind),
+                int_val = d.int_val,
+                str_val = d.str_val,
+                sym_val = d.sym_val,
+                sym_off = d.sym_off,
+                line = safe_global_line(chunk_line_off, d.line),
+        })
+        di += 1
+    }
+
+    var gi = 0
+    while gi < m.p9_globls.len()
+        invariant 0 <= gi && gi <= m.p9_globls.len()
+    {
+        let g = m.p9_globls[gi]
+        let gmask = safe_text_flags(g.flags)
+        st.out.globls.push(GloblDecl {
+                raw_sym = g.raw_sym,
+                is_local = g.is_local,
+                flags = gmask,
+                size = g.size,
+                line = safe_global_line(chunk_line_off, g.line),
+        })
+        gi += 1
+    }
+
+    if m.sections.len() > 0 {
+        let items = m.sections[0].items
+        var ii = 0
+        while ii < items.len()
+            invariant 0 <= ii && ii <= items.len()
+        {
+            let it = items[ii]
+            let ln = safe_global_line(chunk_line_off, it.line)
+            match it.kind {
+                kasm.AsmItemKind.TextHeader => {
+                    if st.has_cur {
+                        st.out.texts.push(st.cur_td)
+                    }
+                    let tidx Int = it.align_bytes
+                    let p9_texts = m.p9_texts
+                    if tidx >= 0 && tidx < p9_texts.len() {
+                        let tm = p9_texts[tidx]
+                        let tmask = safe_text_flags(tm.flags)
+                        st.cur_td = TextDecl {
+                            raw_sym = tm.raw_sym,
+                            is_local = tm.is_local,
+                            abi = adapt_go_abi(tm.abi_tag),
+                            flags = tmask,
+                            frame_size = tm.frame_size,
+                            arg_size = tm.arg_size,
+                            items = [],
+                            line = safe_global_line(chunk_line_off, tm.line),
+                        }
+                        st.has_cur = true
+                        st.skip_entry_label = true
+                    }
+                }
+                kasm.AsmItemKind.Label => {
+                    if st.skip_entry_label {
+                        st.skip_entry_label = false
+                    } else if st.has_cur {
+                        st.cur_td.items.push(AsmItem.make_label(it.label_name, ln))
+                    }
+                }
+                kasm.AsmItemKind.Inst => {
+                    if st.has_cur {
+                        let ins = it.inst
+                        let pref = ins.prefix
+                        if pref.match("REP" | "REPN" | "REPE" | "REPNE") {
+                            st.cur_td.items.push(AsmItem.make_inst(AsmInst {
+                                        mnemonic = pref,
+                                        operands = [],
+                                        has_lock = false,
+                                        line = ln,
+                            }))
+                        }
+                        var ops List[Operand] = []
+                        var oi = 0
+                        while oi < ins.ops.len()
+                            invariant 0 <= oi && oi <= ins.ops.len()
+                        {
+                            ops.push(adapt_operand(ins.ops[oi], arch))
+                            oi += 1
+                        }
+                        let mn = if ins.raw_mnemonic.len() > 0 { ins.raw_mnemonic } else { ins.mnemonic }
+                        st.cur_td.items.push(AsmItem.make_inst(AsmInst {
+                                    mnemonic = mn,
+                                    operands = ops,
+                                    has_lock = ins.has_lock,
+                                    line = ln,
+                        }))
+                    }
+                }
+                kasm.AsmItemKind.Align => {
+                    if st.has_cur {
+                        st.cur_td.items.push(AsmItem.make_inst(AsmInst {
+                                    mnemonic = "PCALIGN",
+                                    operands = [Operand.make_imm(it.align_bytes)],
+                                    has_lock = false,
+                                    line = ln,
+                        }))
+                    }
+                }
+                kasm.AsmItemKind.FuncData => {
+                    if st.has_cur {
+                        st.cur_td.items.push(AsmItem.make_inst(AsmInst {
+                                    mnemonic = "FUNCDATA",
+                                    operands = [
+                                        Operand.make_imm(it.align_bytes),
+                                        Operand.make_sym_ref(it.label_name, false, it.sym_addend, GoAbi.Default),
+                                    ],
+                                    has_lock = false,
+                                    line = ln,
+                        }))
+                    }
+                }
+                kasm.AsmItemKind.PcData => {
+                    if st.has_cur {
+                        st.cur_td.items.push(AsmItem.make_inst(AsmInst {
+                                    mnemonic = "PCDATA",
+                                    operands = [Operand.make_imm(it.align_bytes), Operand.make_imm(it.sym_addend)],
+                                    has_lock = false,
+                                    line = ln,
+                        }))
+                    }
+                }
+                kasm.AsmItemKind.NoLocalPtrs => {
+                    if st.has_cur {
+                        st.cur_td.items.push(AsmItem.make_inst(AsmInst {
+                                    mnemonic = "NO_LOCAL_POINTERS",
+                                    operands = [],
+                                    has_lock = false,
+                                    line = ln,
+                        }))
+                    }
+                }
+                kasm.AsmItemKind.DataBytes | kasm.AsmItemKind.DataZero | kasm.AsmItemKind.DataSym64
+                    | kasm.AsmItemKind.DataExpr | kasm.AsmItemKind.GloblDecl => {}
+            }
+            ii += 1
+        }
+    }
+    Ok(st)
+}
+
 impl AsmFile {
     /// Parse preprocessed Plan 9 assembly source for a specific target `Arch` via `kova.asm_parse`.
+    /// Uses safe SWAR64 newline chunking (`~64` lines/chunk) when `src` is directive/comment-free
+    /// to avoid O(N^2) section-array CoW copies on large files while preserving exact AST & line numbers.
     @deny(wildcard_match)
     @verify.lean("proofs/lean4/P9IrMetatheory.lean#kova_asm_arch_bridge_bijection")
     pub pure fn parse_plan9_for_arch(file Text, src Text, arch Arch) Result[AsmFile, P9Error]
@@ -210,185 +429,64 @@ impl AsmFile {
         }
         let raw_src = src
         let karch = arch.to_kova_asm_arch()
-        // Pass SVE vector/predicate length constants (`VL=16`, `PL=2`) alongside Plan 9 textflags
-        let m = match kasm.parse_plan9_raw_module(raw_src, karch, [("VL", "16"), ("PL", "2")]) {
-            Ok(v) => v
-            Err(e) => return Err(P9Error.parse(file, LineNo.first(), e))
+        var st = ChunkParseState {
+            out = AsmFile.empty(file),
+            has_cur = false,
+            cur_td = TextDecl {
+                raw_sym = "",
+                is_local = false,
+                abi = GoAbi.Default,
+                flags = TextFlagMask.empty(),
+                frame_size = 0,
+                arg_size = -1,
+                items = [],
+                line = LineNo.first(),
+            },
+            skip_entry_label = false,
         }
 
-        var out = AsmFile.empty(file)
-
-        var di = 0
-        while di < m.p9_datas.len()
-            invariant 0 <= di && di <= m.p9_datas.len()
-        {
-            let d = m.p9_datas[di]
-            out.datas.push(DataDecl {
-                    raw_sym = d.raw_sym,
-                    is_local = d.is_local,
-                    offset = DataOff.from(d.offset),
-                    width = d.width,
-                    val_kind = adapt_data_val_kind(d.val_kind),
-                    int_val = d.int_val,
-                    str_val = d.str_val,
-                    sym_val = d.sym_val,
-                    sym_off = d.sym_off,
-                    line = if d.line > 0 { LineNo.from(d.line) } else { LineNo.first() },
-            })
-            di += 1
-        }
-
-        var gi = 0
-        while gi < m.p9_globls.len()
-            invariant 0 <= gi && gi <= m.p9_globls.len()
-        {
-            let g = m.p9_globls[gi]
-            let gmask = if g.flags >= 0 { TextFlagMask.from(g.flags) } else { TextFlagMask.empty() }
-            out.globls.push(GloblDecl {
-                    raw_sym = g.raw_sym,
-                    is_local = g.is_local,
-                    flags = gmask,
-                    size = g.size,
-                    line = if g.line > 0 { LineNo.from(g.line) } else { LineNo.first() },
-            })
-            gi += 1
-        }
-
-        // Reconstruct per-TEXT `TextDecl` streams from `.text` section items
-        var has_cur = false
-        var cur_td = TextDecl {
-            raw_sym = "",
-            is_local = false,
-            abi = GoAbi.Default,
-            flags = TextFlagMask.empty(),
-            frame_size = 0,
-            arg_size = -1,
-            items = [],
-            line = LineNo.first(),
-        }
-        var skip_entry_label = false
-
-        if m.sections.len() > 0 {
-            let items = m.sections[0].items
-            var ii = 0
-            while ii < items.len()
-                invariant 0 <= ii && ii <= items.len()
-            {
-                let it = items[ii]
-                let ln = if it.line > 0 { LineNo.from(it.line) } else { LineNo.first() }
-                match it.kind {
-                    kasm.AsmItemKind.TextHeader => {
-                        if has_cur {
-                            out.texts.push(cur_td)
-                        }
-                        let tidx = it.align_bytes
-                        if tidx >= 0 && tidx < m.p9_texts.len() {
-                            let tm = m.p9_texts[tidx]
-                            let tmask = if tm.flags >= 0 { TextFlagMask.from(tm.flags) } else { TextFlagMask.empty() }
-                            cur_td = TextDecl {
-                                raw_sym = tm.raw_sym,
-                                is_local = tm.is_local,
-                                abi = adapt_go_abi(tm.abi_tag),
-                                flags = tmask,
-                                frame_size = tm.frame_size,
-                                arg_size = tm.arg_size,
-                                items = [],
-                                line = if tm.line > 0 { LineNo.from(tm.line) } else { LineNo.first() },
-                            }
-                            has_cur = true
-                            skip_entry_label = true
+        let n = raw_src.len()
+        if n > 2048 {
+            let src_bytes = Bytes.from_text(raw_src)
+            let bn = src_bytes.len()
+            if bn == n && swar_is_chunk_safe(src_bytes) {
+                var pos = 0
+                var line_off = 0
+                while pos < n
+                    invariant 0 <= pos && pos <= n && 0 <= line_off && line_off <= 1000000000
+                {
+                    let chunk_st = pos
+                    let chunk_lo = line_off
+                    var chunk_lines = 0
+                    while pos < n
+                        invariant 0 <= chunk_st && chunk_st <= pos && pos <= n
+                        invariant 0 <= line_off && line_off <= 1000000000
+                        invariant 0 <= chunk_lines && chunk_lines <= 1000000000
+                    {
+                        let line_st = pos
+                        let nl = swar_find_nl(src_bytes, pos, n)
+                        pos = if nl < n { nl + 1 } else { n }
+                        if line_off < 1000000000 { line_off += 1 }
+                        if chunk_lines < 1000000000 { chunk_lines += 1 }
+                        if chunk_lines >= 32 && !line_may_be_prefix_only(src_bytes, line_st, nl) {
+                            break
                         }
                     }
-                    kasm.AsmItemKind.Label => {
-                        if skip_entry_label {
-                            skip_entry_label = false
-                        } else if has_cur {
-                            cur_td.items.push(AsmItem.make_label(it.label_name, ln))
-                        }
-                    }
-                    kasm.AsmItemKind.Inst => {
-                        if has_cur {
-                            let ins = it.inst
-                            let pref = ins.prefix
-                            if pref.match("REP" | "REPN" | "REPE" | "REPNE") {
-                                cur_td.items.push(AsmItem.make_inst(AsmInst {
-                                            mnemonic = pref,
-                                            operands = [],
-                                            has_lock = false,
-                                            line = ln,
-                                }))
-                            }
-                            var ops List[Operand] = []
-                            var oi = 0
-                            while oi < ins.ops.len()
-                                invariant 0 <= oi && oi <= ins.ops.len()
-                            {
-                                ops.push(adapt_operand(ins.ops[oi], arch))
-                                oi += 1
-                            }
-                            let mn = if ins.raw_mnemonic.len() > 0 { ins.raw_mnemonic } else { ins.mnemonic }
-                            cur_td.items.push(AsmItem.make_inst(AsmInst {
-                                        mnemonic = mn,
-                                        operands = ops,
-                                        has_lock = ins.has_lock,
-                                        line = ln,
-                            }))
-                        }
-                    }
-                    kasm.AsmItemKind.Align => {
-                        if has_cur {
-                            cur_td.items.push(AsmItem.make_inst(AsmInst {
-                                        mnemonic = "PCALIGN",
-                                        operands = [Operand.make_imm(it.align_bytes)],
-                                        has_lock = false,
-                                        line = ln,
-                            }))
-                        }
-                    }
-                    kasm.AsmItemKind.FuncData => {
-                        if has_cur {
-                            cur_td.items.push(AsmItem.make_inst(AsmInst {
-                                        mnemonic = "FUNCDATA",
-                                        operands = [
-                                            Operand.make_imm(it.align_bytes),
-                                            Operand.make_sym_ref(it.label_name, false, it.sym_addend, GoAbi.Default),
-                                        ],
-                                        has_lock = false,
-                                        line = ln,
-                            }))
-                        }
-                    }
-                    kasm.AsmItemKind.PcData => {
-                        if has_cur {
-                            cur_td.items.push(AsmItem.make_inst(AsmInst {
-                                        mnemonic = "PCDATA",
-                                        operands = [Operand.make_imm(it.align_bytes), Operand.make_imm(it.sym_addend)],
-                                        has_lock = false,
-                                        line = ln,
-                            }))
-                        }
-                    }
-                    kasm.AsmItemKind.NoLocalPtrs => {
-                        if has_cur {
-                            cur_td.items.push(AsmItem.make_inst(AsmInst {
-                                        mnemonic = "NO_LOCAL_POINTERS",
-                                        operands = [],
-                                        has_lock = false,
-                                        line = ln,
-                            }))
-                        }
-                    }
-                    kasm.AsmItemKind.DataBytes | kasm.AsmItemKind.DataZero | kasm.AsmItemKind.DataSym64
-                        | kasm.AsmItemKind.DataExpr | kasm.AsmItemKind.GloblDecl => {}
+                    let chunk_txt = raw_src[chunk_st..pos]
+                    st = parse_plan9_chunk_into(file, chunk_txt, arch, karch, chunk_lo, st)?
                 }
-                ii += 1
+                if st.has_cur {
+                    st.out.texts.push(st.cur_td)
+                }
+                return Ok(st.out)
             }
         }
-        if has_cur {
-            out.texts.push(cur_td)
-        }
 
-        Ok(out)
+        st = parse_plan9_chunk_into(file, raw_src, arch, karch, 0, st)?
+        if st.has_cur {
+            st.out.texts.push(st.cur_td)
+        }
+        Ok(st.out)
     }
 
     /// Parse preprocessed Plan 9 assembly source into an `AsmFile` AST (defaults to ARM64 syntax).

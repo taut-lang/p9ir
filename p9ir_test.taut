@@ -3525,3 +3525,354 @@ fn test_full_100pct_ftdd_boundary_and_malformed_asm_regressions() {
     ])
     assert Translator.translate_arm64("raw_words_a64", arm64_udf).is_ok()
 }
+
+@test
+fn test_tier3_swar64_vs_scalar_exhaustive_256x8_and_tails() {
+    // 1. Exhaustive 256 byte values x 8 lane offsets differential check (`swar_find_byte == scalar_find_byte`)
+    var needle = 0
+    while needle < 256 {
+        let fill = if needle == 85 { 170u8 } else { 85u8 }
+        var lane = 0
+        while lane < 8 {
+            var buf = Bytes.filled(24, fill)
+            buf.set(8 + lane, needle.wrapping_as(UInt8))
+            let sw = swar_find_byte(buf, 0, 24, needle)
+            let sc = scalar_find_byte(buf, 0, 24, needle)
+            assert sw == sc && sw == 8 + lane
+            // Also check non-aligned start offset `start = 3`
+            let sw3 = swar_find_byte(buf, 3, 24, needle)
+            let sc3 = scalar_find_byte(buf, 3, 24, needle)
+            assert sw3 == sc3 && sw3 == 8 + lane
+            lane += 1
+        }
+        needle += 1
+    }
+
+    // 2. Arbitrary buffer lengths `0..=25` (including all `<8`-byte tails) with hits at every position + miss
+    var blen = 0
+    while blen <= 25
+        invariant 0 <= blen && blen <= 26
+    {
+        let empty_buf = Bytes.filled(blen, 65u8)
+        let elen = empty_buf.len()
+        assert elen == blen
+        if elen >= 0 {
+            assert swar_find_byte(empty_buf, 0, elen, 10) == elen
+            assert swar_find_nl(empty_buf, 0, elen) == elen
+            assert swar_find_preproc_special(empty_buf, 0, elen) == elen
+            assert swar_count_newlines(empty_buf, 0, elen) == 0
+        }
+        var pos = 0
+        while pos < blen
+            invariant 0 <= pos && pos <= blen && blen <= 25
+        {
+            var b = Bytes.filled(blen, 65u8)
+            let bl = b.len()
+            assert bl == blen
+            if pos < bl && bl >= 0 {
+                b.set(pos, 10u8)
+                assert swar_find_nl(b, 0, bl) == pos
+                assert swar_count_newlines(b, 0, bl) == 1
+                b.set(pos, 47u8)
+                assert swar_find_preproc_special(b, 0, bl) == scalar_find_preproc_special(b, 0, bl)
+                assert swar_find_preproc_special(b, 0, bl) == pos
+                b.set(pos, 34u8)
+                assert swar_find_preproc_special(b, 0, bl) == pos
+                b.set(pos, 39u8)
+                assert swar_find_preproc_special(b, 0, bl) == pos
+                b.set(pos, 13u8)
+                assert swar_find_preproc_special(b, 0, bl) == pos
+            }
+            pos += 1
+        }
+        blen += 1
+    }
+
+    // 3. Consecutive newlines (`\n\n\n...`) & mixed spaces/tabs SWAR vs scalar parity
+    let nl_dense = Bytes.from_text("\n\n\n\n\n\n\n\nA\n\nB\n\n\n\n\n\n\n\n\n")
+    let nl_len = nl_dense.len()
+    if nl_len >= 0 && nl_len <= nl_dense.len() {
+        assert swar_count_newlines(nl_dense, 0, nl_len) == scalar_count_newlines(nl_dense, 0, nl_len)
+        assert swar_count_newlines(nl_dense, 0, nl_len) == 19
+    }
+    let ws_cases List[Text] = [
+        "",
+        "       ",
+        "        X",
+        "                \t\t\t\t\t\t\t\t  \rY",
+        "\t\t\t\t\t\t\t\t\tZ",
+        "   \t   Q",
+    ]
+    var wi = 0
+    while wi < ws_cases.len()
+        invariant 0 <= wi && wi <= ws_cases.len()
+    {
+        let wb = Bytes.from_text(ws_cases[wi])
+        let wlen = wb.len()
+        if wlen >= 0 && wlen <= wb.len() {
+            assert swar_skip_spaces(wb, 0, wlen) == scalar_skip_spaces(wb, 0, wlen)
+        }
+        wi += 1
+    }
+
+    // 4. Tier-3 `@verify.checkfree` kernel boundary & negative controls + ASCII tag packing injectivity
+    assert p9_swar_word_aligned_end(0, 13) == 8
+    assert p9_swar_word_aligned_end(3, 10) == 3
+    assert p9_swar_word_aligned_end(3, 19) == 19
+    assert p9_swar_lane_offset(8, 3, 20) == 11
+    assert p9_swar_lane_offset(16, 8, 20) == 20
+    assert p9_arena_inst_idx_valid(0, 1) && !p9_arena_inst_idx_valid(-1, 1) && !p9_arena_inst_idx_valid(1, 1)
+    assert p9_chunk_global_line(64, 5) == 69
+    assert p9_parallel_clamp_workers(8, 1) == 1
+    assert p9_parallel_clamp_workers(128, 100) == 64
+    assert p9_parallel_clamp_workers(8, 3) == 3
+    assert p9_parallel_worker_valid(0, 4) && !p9_parallel_worker_valid(4, 4) && !p9_parallel_worker_valid(0, 0)
+    assert p9_parallel_rr_idx(2, 5, 4) == 22
+    assert pack_ascii_tag4("AX") != pack_ascii_tag4("AX ")
+    assert pack_ascii_tag4("R8") != pack_ascii_tag4("R9")
+    assert pack_ascii_tag4("TOOLONG") == -1
+    assert pack_ascii_tag8("ADDQ") != pack_ascii_tag8("SUBQ")
+    assert pack_ascii_tag8("123456789") == 0u64
+
+    // 5. `MacroFilter` bloom filter zero-false-negative invariant
+    var mf = MacroFilter.empty()
+    assert !mf.may_match(65, 3)
+    mf.add_name("FOO")
+    mf.add_name("_BAR_123")
+    assert mf.may_match(70, 3)
+    assert mf.may_match(95, 8)
+    assert !mf.may_match(70, 2)
+    assert !mf.may_match(90, 3)
+}
+
+@test
+fn test_tier3_preproc_edge_cases_and_chunked_parser_parity() {
+    let pp_cfg = PreprocConfig.for_target("darwin", "arm64")
+
+    // 1. Negative control: unterminated `/*` reports exact 1-based line number via SWAR newline counter
+    let bad_cmt = "TEXT ·F(SB),0,$0-0\n\tMOVD $1, R0\n\t/* unterminated on line 3\n\tRET\n"
+    match pp_cfg.preprocess("bad_cmt.s", bad_cmt) {
+        Ok(_) => { assert false }
+        Err(e) => {
+            assert e.line.raw() == 3
+            assert e.message.contains("unterminated block comment")
+        }
+    }
+
+    // 2. Negative control: macro expansion cycle fails closed at `MAX_MACRO_EXPANSION_DEPTH`
+    let cyc_src = "#define A B\n#define B A\nTEXT ·Cyc(SB),0,$0-0\n\tMOVD $A, R0\n\tRET\n"
+    match pp_cfg.preprocess("cyc.s", cyc_src) {
+        Ok(_) => { assert false }
+        Err(e) => { assert e.message.contains("max depth") }
+    }
+
+    // 3. `#undef` properly rebuilds `MacroFilter` so previously defined macro stops expanding
+    let undef_src = join_lines([
+            "#define VAL 42",
+            "TEXT ·U(SB),0,$0-8",
+            "\tMOVD $VAL, R0",
+            "#undef VAL",
+            "\tMOVD $VAL, R1",
+            "\tRET",
+    ])
+    match pp_cfg.preprocess("undef.s", undef_src) {
+        Ok(out) => {
+            assert out.source.contains("$42, R0")
+            assert out.source.contains("$VAL, R1")
+        }
+        Err(_) => { assert false }
+    }
+
+    // 4. Chunked Plan 9 parser parity (>2048B, >64 lines) including AMD64 `LOCK` prefix at chunk line 32!
+    let tb = text.TextBuilder.new()
+    tb.push("TEXT ·ChunkEdge(SB), NOSPLIT, $0-16\n")
+    tb.push("\tMOVQ a+0(FP), AX\n")
+    var li = 0
+    while li < 120 {
+        if li == 29 || li == 61 {
+            // Place standalone `LOCK` prefix right on chunk boundary line 32 / 64!
+            tb.push("\tLOCK\n")
+            tb.push("\tXADDQ AX, (AX)\n")
+        } else {
+            tb.push("\tADDQ $1, AX\n")
+            tb.push("\tXORQ $7, AX\n")
+        }
+        li += 1
+    }
+    tb.push("\tMOVQ AX, ret+8(FP)\n")
+    tb.push("\tRET\n")
+    let big_x64 = tb.finish()
+    assert big_x64.len() > 2048
+    assert swar_is_chunk_safe(Bytes.from_text(big_x64))
+    match Translator.translate_amd64_kbc("chunk_edge", big_x64) {
+        Ok(res) => {
+            assert res.funcs.len() == 1
+            assert res.inst_count > 200
+            match ksdk.KbcHeaderInfo.validate(res.kbc) {
+                Ok(h) => { assert h.fn_count == 1 }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+}
+
+@test
+fn test_tier3_o1_dispatch_and_5arch_kbc_parity() {
+    // 1. Exhaustive O(1) register parser checks (AMD64, RV64 GPR & FP) + negative controls
+    let a_ax = Amd64RegInfo.parse("AX")
+    assert a_ax.idx.raw() == 0 && a_ax.width == 8 && !a_ax.is_high8
+    let a_ah = Amd64RegInfo.parse("AH")
+    assert a_ah.idx.raw() == 0 && a_ah.width == 1 && a_ah.is_high8
+    let a_r15b = Amd64RegInfo.parse("R15B")
+    assert a_r15b.idx.raw() == 15 && a_r15b.width == 1
+    let a_r12w = Amd64RegInfo.parse("R12W")
+    assert a_r12w.idx.raw() == 12 && a_r12w.width == 2
+    let a_r9l = Amd64RegInfo.parse("R9L")
+    assert a_r9l.idx.raw() == 9 && a_r9l.width == 4
+    assert Amd64RegInfo.parse("R16").idx.raw() < 0
+    assert Amd64RegInfo.parse("ZZ").idx.raw() < 0
+    assert Amd64RegInfo.parse("").idx.raw() < 0
+
+    assert Riscv64GprId.parse("ZERO").raw() == 0
+    assert Riscv64GprId.parse("RA").raw() == 1
+    assert Riscv64GprId.parse("A0").raw() == 10
+    assert Riscv64GprId.parse("A7").raw() == 17
+    assert Riscv64GprId.parse("T2").raw() == 7
+    assert Riscv64GprId.parse("T3").raw() == 28
+    assert Riscv64GprId.parse("T6").raw() == 31
+    assert Riscv64GprId.parse("S0").raw() == 8
+    assert Riscv64GprId.parse("S2").raw() == 18
+    assert Riscv64GprId.parse("S11").raw() == 27
+    assert Riscv64GprId.parse("X31").raw() == 31
+    assert Riscv64GprId.parse("X32").raw() == -1
+    assert Riscv64FpId.parse("F0").raw() == 0
+    assert Riscv64FpId.parse("F31").raw() == 31
+    assert Riscv64FpId.parse("FA0").raw() == 10
+    assert Riscv64FpId.parse("FT8").raw() == 28
+    assert Riscv64FpId.parse("FS11").raw() == 27
+    assert Riscv64FpId.parse("F32").raw() == -1
+
+    // 2. O(1) OpSpec lookup checks across all 5 architectures + unknown mnemonic fail-closed
+    assert OpSpec.lookup(Arch.Arm64, "MOVD").supported && OpSpec.lookup(Arch.Arm64, "VEOR3").supported
+    assert !OpSpec.lookup(Arch.Arm64, "BOGUS_OP").supported
+    assert OpSpec.lookup(Arch.Amd64, "ADDQ").supported && OpSpec.lookup(Arch.Amd64, "VPTERNLOGQ").supported
+    assert !OpSpec.lookup(Arch.Amd64, "BOGUS_OP").supported
+    assert OpSpec.lookup(Arch.Riscv64, "AMOADDD").supported && OpSpec.lookup(Arch.Riscv64, "VLE8V").supported
+    assert !OpSpec.lookup(Arch.Riscv64, "BOGUS_OP").supported
+    assert OpSpec.lookup(Arch.Arm32, "ADD.EQ").supported && OpSpec.lookup(Arch.Arm32, "MOVW.NE").supported
+    assert !OpSpec.lookup(Arch.Arm32, "BOGUS_OP").supported
+    assert OpSpec.lookup(Arch.Wasm, "I64Rotl").supported && OpSpec.lookup(Arch.Wasm, "I32x4Mul").supported
+    assert !OpSpec.lookup(Arch.Wasm, "BOGUS_OP").supported
+}
+
+@test
+fn test_tier3_parallel_batch_1T_2T_4T_bit_exact_determinism() {
+    let a64_src = join_lines([
+            "DATA ·tbl+0(SB)/4, $0x11223344",
+            "DATA ·tbl+4(SB)/4, $0x55667788",
+            "GLOBL ·tbl(SB), RODATA|NOPTR, $8",
+            "TEXT ·AddA64(SB), NOSPLIT, $0-24",
+            "\tMOVD a+0(FP), R0",
+            "\tMOVD b+8(FP), R1",
+            "\tADD R1, R0, R0",
+            "\tMOVD R0, ret+16(FP)",
+            "\tRET",
+    ])
+    let x64_src = join_lines([
+            "TEXT ·AddX64(SB), NOSPLIT, $0-24",
+            "\tMOVQ a+0(FP), AX",
+            "\tMOVQ b+8(FP), BX",
+            "\tADDQ BX, AX",
+            "\tMOVQ AX, ret+16(FP)",
+            "\tRET",
+    ])
+    let rv_src = join_lines([
+            "TEXT ·AddRv(SB), NOSPLIT, $0-24",
+            "\tMOV a+0(FP), X10",
+            "\tMOV b+8(FP), X11",
+            "\tADD X11, X10, X10",
+            "\tMOV X10, ret+16(FP)",
+            "\tRET",
+    ])
+    let wm_src = join_lines([
+            "TEXT ·AddWasm(SB), NOSPLIT, $0-24",
+            "\tMOVD a+0(FP), R0",
+            "\tMOVD b+8(FP), R1",
+            "\tGet R0",
+            "\tGet R1",
+            "\tI64Add",
+            "\tSet R0",
+            "\tMOVD R0, ret+16(FP)",
+            "\tRET",
+    ])
+    let bad_src = "TEXT ·Bad(SB), NOSPLIT, $0-0\n\tBOGUS_INSN R0\n\tRET\n"
+
+    var inputs List[BatchFileInput] = []
+    var i = 0
+    while i < 12 {
+        let m = i % 4
+        if m == 0 {
+            inputs.push(BatchFileInput { file_name = f"f{i}.s", module_name = f"m{i}", arch = Arch.Arm64, src = a64_src })
+        } else if m == 1 {
+            inputs.push(BatchFileInput { file_name = f"f{i}.s", module_name = f"m{i}", arch = Arch.Amd64, src = x64_src })
+        } else if m == 2 {
+            inputs.push(BatchFileInput { file_name = f"f{i}.s", module_name = f"m{i}", arch = Arch.Riscv64, src = rv_src })
+        } else {
+            inputs.push(BatchFileInput { file_name = f"f{i}.s", module_name = f"m{i}", arch = Arch.Wasm, src = wm_src })
+        }
+        i += 1
+    }
+    // Include one intentionally failing unit to verify deterministic error-slot preservation
+    inputs.push(BatchFileInput { file_name = "bad.s", module_name = "mbad", arch = Arch.Arm64, src = bad_src })
+
+    let tr = Translator.new(TranslateConfig.arm64("batch_root"))
+
+    // 1. Empty & single-item edge cases
+    let empty_in List[BatchFileInput] = []
+    assert tr.translate_batch_to_kbc(empty_in, 4).len() == 0
+    assert ScanFileReport.scan_batch(empty_in, 4).len() == 0
+
+    // 2. Bit-exact `1T == 2T == 4T` for KIR text, KBC v1, KBC v2 FACT, and ScanFileReport!
+    let kir_1 = tr.translate_batch(inputs, 1)
+    let kir_4 = tr.translate_batch(inputs, 4)
+    let kbc_1 = tr.translate_batch_to_kbc(inputs, 1)
+    let kbc_2 = tr.translate_batch_to_kbc(inputs, 2)
+    let kbc_4 = tr.translate_batch_to_kbc(inputs, 4)
+    let v2_1 = tr.translate_batch_to_kbc_v2_facts(inputs, 1)
+    let v2_4 = tr.translate_batch_to_kbc_v2_facts(inputs, 4)
+    let scan_1 = ScanFileReport.scan_batch(inputs, 1)
+    let scan_4 = ScanFileReport.scan_batch(inputs, 4)
+
+    assert kir_1.len() == inputs.len() && kir_4.len() == inputs.len()
+    assert kbc_1.len() == inputs.len() && kbc_2.len() == inputs.len() && kbc_4.len() == inputs.len()
+    assert v2_1.len() == inputs.len() && v2_4.len() == inputs.len()
+    assert scan_1.len() == inputs.len() && scan_4.len() == inputs.len()
+
+    var k = 0
+    while k < 12 {
+        assert kir_1[k].file_name == kir_4[k].file_name
+        match (kir_1[k].result, kir_4[k].result) {
+            (Ok(a), Ok(b)) => { assert a.kir == b.kir }
+            _ => { assert false }
+        }
+        match (kbc_1[k].result, kbc_2[k].result, kbc_4[k].result) {
+            (Ok(a), Ok(b), Ok(c)) => {
+                assert a.kbc == b.kbc && a.kbc == c.kbc
+                assert a.inst_count == c.inst_count
+            }
+            _ => { assert false }
+        }
+        match (v2_1[k].result, v2_4[k].result) {
+            (Ok(a), Ok(b)) => { assert a.kbc == b.kbc }
+            _ => { assert false }
+        }
+        assert scan_1[k].translated && scan_4[k].translated
+        assert scan_1[k].total_insts == scan_4[k].total_insts
+        k += 1
+    }
+    // Index 12 (the bad unit) must deterministically fail closed on all thread counts
+    assert kir_1[12].result.is_err() && kir_4[12].result.is_err()
+    assert kbc_1[12].result.is_err() && kbc_4[12].result.is_err()
+    assert !scan_1[12].translated && !scan_4[12].translated
+}

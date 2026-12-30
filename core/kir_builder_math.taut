@@ -17,7 +17,7 @@ impl KirFuncBuilder {
     {
         let z0 = self.const_i64(0)
         let c1 = self.const_i64(1)
-        let is_z = self.icmp("eq", b, z0)
+        let is_z = self.emit_icmp_raw(KirIcmpPred.Eq, b, z0)
         let safe_b = self.select_i64(is_z, c1, b)
         let q = self.udiv_i64(a, safe_b)
         self.select_i64(is_z, div0_val, q)
@@ -29,7 +29,7 @@ impl KirFuncBuilder {
     {
         let z0 = self.const_i64(0)
         let c1 = self.const_i64(1)
-        let is_z = self.icmp("eq", b, z0)
+        let is_z = self.emit_icmp_raw(KirIcmpPred.Eq, b, z0)
         let safe_b = self.select_i64(is_z, c1, b)
         let r = self.urem_i64(a, safe_b)
         self.select_i64(is_z, div0_val, r)
@@ -43,16 +43,16 @@ impl KirFuncBuilder {
         let c1 = self.const_i64(1)
         let m1 = self.const_i64(-1)
         let imin = self.const_i64(-9223372036854775807 - 1)
-        let is_z = self.icmp("eq", b, z0)
-        let is_min = self.icmp("eq", a, imin)
-        let is_m1 = self.icmp("eq", b, m1)
+        let is_z = self.emit_icmp_raw(KirIcmpPred.Eq, b, z0)
+        let is_min = self.emit_icmp_raw(KirIcmpPred.Eq, a, imin)
+        let is_m1 = self.emit_icmp_raw(KirIcmpPred.Eq, b, m1)
         let v_e0 = self.i1_to_i64(is_min)
         let v_e1 = self.i1_to_i64(is_m1)
         let ovf_i64 = self.and_i64(v_e0, v_e1)
-        let is_ovf = self.icmp("ne", ovf_i64, z0)
+        let is_ovf = self.emit_icmp_raw(KirIcmpPred.Ne, ovf_i64, z0)
         let v_e2 = self.i1_to_i64(is_z)
         let bad_i64 = self.or_i64(v_e2, ovf_i64)
-        let bad = self.icmp("ne", bad_i64, z0)
+        let bad = self.emit_icmp_raw(KirIcmpPred.Ne, bad_i64, z0)
         let safe_b = self.select_i64(bad, c1, b)
         let q = self.sdiv_i64(a, safe_b)
         let q1 = self.select_i64(is_ovf, ovf_val, q)
@@ -67,16 +67,16 @@ impl KirFuncBuilder {
         let c1 = self.const_i64(1)
         let m1 = self.const_i64(-1)
         let imin = self.const_i64(-9223372036854775807 - 1)
-        let is_z = self.icmp("eq", b, z0)
-        let is_min = self.icmp("eq", a, imin)
-        let is_m1 = self.icmp("eq", b, m1)
+        let is_z = self.emit_icmp_raw(KirIcmpPred.Eq, b, z0)
+        let is_min = self.emit_icmp_raw(KirIcmpPred.Eq, a, imin)
+        let is_m1 = self.emit_icmp_raw(KirIcmpPred.Eq, b, m1)
         let v_e3 = self.i1_to_i64(is_min)
         let v_e4 = self.i1_to_i64(is_m1)
         let ovf_i64 = self.and_i64(v_e3, v_e4)
-        let is_ovf = self.icmp("ne", ovf_i64, z0)
+        let is_ovf = self.emit_icmp_raw(KirIcmpPred.Ne, ovf_i64, z0)
         let v_e5 = self.i1_to_i64(is_z)
         let bad_i64 = self.or_i64(v_e5, ovf_i64)
-        let bad = self.icmp("ne", bad_i64, z0)
+        let bad = self.emit_icmp_raw(KirIcmpPred.Ne, bad_i64, z0)
         let safe_b = self.select_i64(bad, c1, b)
         let r = self.srem_i64(a, safe_b)
         let r1 = self.select_i64(is_ovf, ovf_val, r)
@@ -298,7 +298,7 @@ impl KirFuncBuilder {
     pub fn bswap64(inout self, x KirValId) KirValId
         ensures result.raw() >= -1
     {
-        self.intrin1("bswap", "i64", x)
+        self.emit_intrin_op(KirIntrinOp.Bswap, KirTy.I64, [x])
     }
 
     pub fn bswap32_in_i64(inout self, x KirValId) KirValId
@@ -311,13 +311,13 @@ impl KirFuncBuilder {
     pub fn rotl64(inout self, x KirValId, k KirValId) KirValId
         ensures result.raw() >= -1
     {
-        self.intrin2("rotl", "i64", x, k)
+        self.emit_intrin_op(KirIntrinOp.Rotl, KirTy.I64, [x, k])
     }
 
     pub fn rotr64(inout self, x KirValId, k KirValId) KirValId
         ensures result.raw() >= -1
     {
-        self.intrin2("rotr", "i64", x, k)
+        self.emit_intrin_op(KirIntrinOp.Rotr, KirTy.I64, [x, k])
     }
 
     pub fn clz64(inout self, x KirValId) KirValId
@@ -744,11 +744,11 @@ impl KirFuncBuilder {
     {
         match ty {
             KirTy.I64 => val
-            KirTy.I32 | KirTy.I16 | KirTy.I8 | KirTy.I1 => self.zext("i64", val)
-            KirTy.Ptr | KirTy.F64 => self.bitcast("i64", val)
+            KirTy.I32 | KirTy.I16 | KirTy.I8 | KirTy.I1 => self.emit_unary_ty(KirInstKind.Zext, KirTy.I64, val)
+            KirTy.Ptr | KirTy.F64 => self.emit_unary_ty(KirInstKind.Bitcast, KirTy.I64, val)
             KirTy.F32 => {
-                let v_e54 = self.bitcast("i32", val)
-                self.zext("i64", v_e54)
+                let v_e54 = self.emit_unary_ty(KirInstKind.Bitcast, KirTy.I32, val)
+                self.emit_unary_ty(KirInstKind.Zext, KirTy.I64, v_e54)
             }
             KirTy.Void | KirTy.V128 => val
         }
@@ -761,15 +761,15 @@ impl KirFuncBuilder {
     {
         match ty {
             KirTy.I64 => val
-            KirTy.I32 => self.trunc("i32", val)
-            KirTy.I16 => self.trunc("i16", val)
-            KirTy.I8 => self.trunc("i8", val)
+            KirTy.I32 => self.emit_unary_ty(KirInstKind.Trunc, KirTy.I32, val)
+            KirTy.I16 => self.emit_unary_ty(KirInstKind.Trunc, KirTy.I16, val)
+            KirTy.I8 => self.emit_unary_ty(KirInstKind.Trunc, KirTy.I8, val)
             KirTy.I1 => self.i64_to_i1(val)
-            KirTy.Ptr => self.bitcast("ptr<as0>", val)
-            KirTy.F64 => self.bitcast("f64", val)
+            KirTy.Ptr => self.emit_unary_ty(KirInstKind.Bitcast, KirTy.Ptr, val)
+            KirTy.F64 => self.emit_unary_ty(KirInstKind.Bitcast, KirTy.F64, val)
             KirTy.F32 => {
-                let v_e55 = self.trunc("i32", val)
-                self.bitcast("f32", v_e55)
+                let v_e55 = self.emit_unary_ty(KirInstKind.Trunc, KirTy.I32, val)
+                self.emit_unary_ty(KirInstKind.Bitcast, KirTy.F32, v_e55)
             }
             KirTy.Void | KirTy.V128 => val
         }
